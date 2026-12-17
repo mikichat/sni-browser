@@ -37,7 +37,7 @@ impl Source {
     }
 }
 
-/// 호스트를 IPv4 주소로 바꾼다. `use_doh`이면 DoH를 먼저 쓰고, 실패하면 시스템 확인자로 넘어간다.
+/// 호스트를 IPv4 주소 하나로 바꾼다. `use_doh`이면 DoH를 먼저 쓰고, 실패하면 시스템 확인자로 넘어간다.
 #[allow(dead_code)]
 pub fn resolve(
     cfg: &Arc<ClientConfig>,
@@ -45,19 +45,22 @@ pub fn resolve(
     use_doh: bool,
     logs: &mut Vec<String>,
 ) -> Result<Ipv4Addr, String> {
-    resolve_src(cfg, host, use_doh, logs).map(|(ip, _)| ip)
+    resolve_all(cfg, host, use_doh, logs)
+        .and_then(|(ips, src)| first(ips, src))
+        .map(|(ip, _)| ip)
 }
 
-/// `resolve`와 같은 일을 하고, 주소를 얻은 방식도 함께 돌려준다.
-fn resolve_src(
+/// 호스트의 IPv4 주소를 모두 얻는다. DoH 응답의 A 레코드 전부, 시스템 확인자는 IPv4 전부다.
+/// 결과는 비어 있지 않다. 해석 과정의 로그는 `logs`에 쌓는다.
+fn resolve_all(
     cfg: &Arc<ClientConfig>,
     host: &str,
     use_doh: bool,
     logs: &mut Vec<String>,
-) -> Result<(Ipv4Addr, Source), String> {
+) -> Result<(Vec<Ipv4Addr>, Source), String> {
     if let Ok(ip) = host.parse::<Ipv4Addr>() {
         logs.push("주소가 이미 IP입니다".into());
-        return Ok((ip, Source::Literal));
+        return Ok((vec![ip], Source::Literal));
     }
     let mut doh_err = None;
     if use_doh {
@@ -66,8 +69,8 @@ fn resolve_src(
         match tls::doh_query(cfg, &q, logs) {
             Ok(resp) => match doh::parse_answers(&resp, id) {
                 Ok(list) if !list.is_empty() => {
-                    logs.push(format!("DoH(1.1.1.1) 응답: {}개 주소", list.len()));
-                    return Ok((list[0], Source::Doh));
+                    logs.push(format!("DoH 응답: {}개 주소", list.len()));
+                    return Ok((list, Source::Doh));
                 }
                 Ok(_) => {
                     logs.push("DoH 응답에 A 레코드가 없습니다".into());
@@ -86,27 +89,71 @@ fn resolve_src(
     } else {
         logs.push("암호화 DNS가 꺼져 있어 시스템 확인자를 사용합니다".into());
     }
-    // 시스템 확인자로 대신 해석한다.
-    let addrs: Vec<_> = (host, 0u16)
+    // 시스템 확인자로 대신 해석한다. 중복은 첫 등장 순서를 지키며 뺀다.
+    let mut addrs: Vec<Ipv4Addr> = Vec::new();
+    let system = (host, 0u16)
         .to_socket_addrs()
-        .map_err(|e| format!("시스템 DNS 확인 실패: {e}"))?
-        .collect();
-    for a in addrs {
+        .map_err(|e| format!("시스템 DNS 확인 실패: {e}"))?;
+    for a in system {
         if let IpAddr::V4(v4) = a.ip() {
-            logs.push(format!("시스템 확인자 결과: {v4}"));
-            return Ok((v4, Source::System));
+            if !addrs.contains(&v4) {
+                addrs.push(v4);
+            }
         }
     }
-    Err(doh_err.unwrap_or_else(|| "주소를 찾지 못했습니다".to_string()))
+    if addrs.is_empty() {
+        return Err(doh_err.unwrap_or_else(|| "주소를 찾지 못했습니다".to_string()));
+    }
+    logs.push(format!("시스템 확인자 결과: {}개 주소", addrs.len()));
+    Ok((addrs, Source::System))
 }
 
-/// (호스트 소문자, DoH 사용 여부) → (주소, 만료 시각).
-type Cache = HashMap<(String, bool), (Ipv4Addr, Instant)>;
+/// 목록의 첫 주소를 골라 단일 주소 결과로 바꾼다.
+fn first(ips: Vec<Ipv4Addr>, src: Source) -> Result<(Ipv4Addr, Source), String> {
+    ips.first()
+        .copied()
+        .map(|ip| (ip, src))
+        .ok_or_else(|| "주소를 찾지 못했습니다".to_string())
+}
+
+/// (호스트 소문자, DoH 사용 여부) → (주소 목록, 만료 시각).
+type Cache = HashMap<(String, bool), (Vec<Ipv4Addr>, Instant)>;
 
 static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
 
-/// `resolve`에 5분 TTL 캐시를 더한 것. 캐시에서 찾으면 `Source::Cache`를 돌려준다.
+/// `resolve_all`에 5분 TTL 캐시를 더한 것. 캐시에서 찾으면 `Source::Cache`를 돌려준다.
 /// IP 리터럴은 캐시하지 않는다.
+#[allow(dead_code)]
+pub fn resolve_all_cached(
+    cfg: &Arc<ClientConfig>,
+    host: &str,
+    use_doh: bool,
+    logs: &mut Vec<String>,
+) -> Result<(Vec<Ipv4Addr>, Source), String> {
+    let key = (host.to_ascii_lowercase(), use_doh);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        map.retain(|_, (_, until)| *until > now);
+        if let Some((ips, _)) = map.get(&key) {
+            logs.push(format!("캐시에서 {host} → {}개 주소", ips.len()));
+            return Ok((ips.clone(), Source::Cache));
+        }
+    }
+    // 네트워크 해석 중에는 잠금을 풀어 둔다.
+    let (ips, src) = resolve_all(cfg, host, use_doh, logs)?;
+    if src != Source::Literal {
+        let until = Instant::now() + CACHE_TTL;
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, (ips.clone(), until));
+    }
+    Ok((ips, src))
+}
+
+/// `resolve_all_cached`의 첫 주소만 돌려준다.
 #[allow(dead_code)]
 pub fn resolve_cached(
     cfg: &Arc<ClientConfig>,
@@ -114,27 +161,7 @@ pub fn resolve_cached(
     use_doh: bool,
     logs: &mut Vec<String>,
 ) -> Result<(Ipv4Addr, Source), String> {
-    let key = (host.to_ascii_lowercase(), use_doh);
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    {
-        let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        map.retain(|_, (_, until)| *until > now);
-        if let Some((ip, _)) = map.get(&key) {
-            logs.push(format!("캐시에서 {host} → {ip}"));
-            return Ok((*ip, Source::Cache));
-        }
-    }
-    // 네트워크 해석 중에는 잠금을 풀어 둔다.
-    let (ip, src) = resolve_src(cfg, host, use_doh, logs)?;
-    if src != Source::Literal {
-        let until = Instant::now() + CACHE_TTL;
-        cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, (ip, until));
-    }
-    Ok((ip, src))
+    resolve_all_cached(cfg, host, use_doh, logs).and_then(|(ips, src)| first(ips, src))
 }
 
 /// DNS 질의 id를 현재 시각의 하위 비트로 만든다.

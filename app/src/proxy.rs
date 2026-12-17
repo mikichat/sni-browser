@@ -1,32 +1,43 @@
 //! 로컬 HTTP 프록시. CONNECT는 첫 TLS 레코드(ClientHello)를 SNI 근처에서 나눠 보내고, 평문 HTTP는 absolute-form을 origin-form으로 바꿔 중계한다.
 
-use std::io::{Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::ClientConfig;
 
 use crate::dns::{self, Source};
 use crate::hello::find_sni;
-use crate::tls::{find_sub, CHUNK, SNI_HEAD_BYTES};
+use crate::tls::{find_sub, split_plan};
 
 /// 요청 헤더의 최대 크기.
 const HEAD_LIMIT: usize = 16 * 1024;
-/// 클라이언트가 헤더와 첫 레코드를 보내기까지 기다리는 시간.
+/// 클라이언트가 요청 헤더를 보내기까지 기다리는 시간(읽기마다).
 const CLIENT_WAIT: Duration = Duration::from_secs(15);
-/// 업스트림 연결 대기 시간.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// 업스트림 연결 한 번의 제한 시간. 주소가 여럿이면 각각에 적용한다.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// 업스트림 연결 뒤 클라이언트가 첫 레코드를 보내야 하는 총 제한 시간.
+const FIRST_RECORD_WAIT: Duration = Duration::from_secs(30);
 /// 조각 사이 간격. tls.rs와 같은 값이다.
 const PIECE_GAP: Duration = Duration::from_millis(2);
+/// 중계 버퍼 크기.
+const RELAY_BUF: usize = 64 * 1024;
 
-/// 호스트를 IPv4 주소로 바꾸는 함수. (호스트, DoH 사용 여부, 로그 버퍼) → (주소, 출처).
+/// 받은 연결 수, 분할한 연결 수, 오류 수. 프로세스 시작 뒤 누적한다.
+static CONNS: AtomicU64 = AtomicU64::new(0);
+static SPLITS: AtomicU64 = AtomicU64::new(0);
+static ERRORS: AtomicU64 = AtomicU64::new(0);
+/// 지금 살아 있는 연결 처리 스레드 수. 테스트가 스레드가 남지 않았는지 확인할 때 쓴다.
+static LIVE: AtomicU64 = AtomicU64::new(0);
+
+/// 호스트를 IPv4 주소 목록으로 바꾸는 함수. (호스트, DoH 사용 여부, 로그 버퍼) → (주소 목록, 출처).
 type Resolver =
-    dyn Fn(&str, bool, &mut Vec<String>) -> Result<(Ipv4Addr, Source), String> + Send + Sync;
+    dyn Fn(&str, bool, &mut Vec<String>) -> Result<(Vec<Ipv4Addr>, Source), String> + Send + Sync;
 
 /// 실행 중에도 바꿀 수 있는 설정. UI와 프록시가 `Arc`로 함께 든다.
 #[allow(dead_code)]
@@ -45,9 +56,19 @@ pub fn start(
 ) -> Result<(u16, JoinHandle<()>), String> {
     let resolver: Arc<Resolver> =
         Arc::new(move |host: &str, use_doh: bool, logs: &mut Vec<String>| {
-            dns::resolve_cached(&cfg, host, use_doh, logs)
+            dns::resolve_all_cached(&cfg, host, use_doh, logs)
         });
     start_with_resolver(port, resolver, settings, log)
+}
+
+/// (받은 연결 수, 분할한 연결 수, 오류 수)를 돌려준다. 프로세스 시작 뒤 누적값이다.
+#[allow(dead_code)]
+pub fn stats() -> (u64, u64, u64) {
+    (
+        CONNS.load(Ordering::Relaxed),
+        SPLITS.load(Ordering::Relaxed),
+        ERRORS.load(Ordering::Relaxed),
+    )
 }
 
 /// `start`와 같지만 해석기를 바꿔 넣을 수 있다. 테스트가 가짜 해석기로 쓴다.
@@ -71,6 +92,8 @@ fn start_with_resolver(
                     let (resolver, settings, log) =
                         (resolver.clone(), settings.clone(), log.clone());
                     thread::spawn(move || {
+                        let _live = LiveGuard::new();
+                        CONNS.fetch_add(1, Ordering::Relaxed);
                         let tag = stream
                             .peer_addr()
                             .map(|a| a.to_string())
@@ -85,12 +108,29 @@ fn start_with_resolver(
                     });
                 }
                 Err(e) => {
+                    ERRORS.fetch_add(1, Ordering::Relaxed);
                     let _ = log.send(format!("연결 수락 실패: {e}"));
                 }
             }
         }
     });
     Ok((actual, handle))
+}
+
+/// 연결 처리 스레드가 살아 있는 동안 `LIVE`를 센다. 패닉으로 끝나도 줄어든다.
+struct LiveGuard;
+
+impl LiveGuard {
+    fn new() -> Self {
+        LIVE.fetch_add(1, Ordering::SeqCst);
+        LiveGuard
+    }
+}
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        LIVE.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// 연결 하나의 문맥. 로그 줄마다 연결 주소를 붙인다.
@@ -102,8 +142,15 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
+    /// 정상 진행 로그. 연결마다 요약 한 줄만 남긴다.
     fn say(&self, msg: impl std::fmt::Display) {
         let _ = self.log.send(format!("[{}] {msg}", self.tag));
+    }
+
+    /// 오류 로그. 오류 수를 세고 남긴다.
+    fn fail(&self, msg: impl std::fmt::Display) {
+        ERRORS.fetch_add(1, Ordering::Relaxed);
+        self.say(format!("오류 · {msg}"));
     }
 }
 
@@ -112,8 +159,10 @@ fn handle_client(mut client: TcpStream, ctx: &Ctx) {
     let _ = client.set_read_timeout(Some(CLIENT_WAIT));
     let _ = client.set_nodelay(true);
     let (head, rest) = match read_head(&mut client) {
-        Ok(v) => v,
-        Err(e) => return ctx.say(format!("요청 읽기 실패: {e}")),
+        Ok(Some(v)) => v,
+        // 아무 바이트도 보내지 않고 닫은 연결(미리 맺어 둔 소켓)은 오류가 아니다.
+        Ok(None) => return,
+        Err(e) => return ctx.fail(format!("요청 읽기 실패: {e}")),
     };
     let text = String::from_utf8_lossy(&head);
     let line = text.lines().next().unwrap_or("");
@@ -129,16 +178,12 @@ fn handle_client(mut client: TcpStream, ctx: &Ctx) {
     }
 }
 
-/// CONNECT 터널: 해석과 연결 → 200 응답 → 첫 TLS 레코드를 나눠 보냄 → 양방향 중계.
+/// CONNECT 터널: 주소 확인과 연결 → 200 응답 → 첫 TLS 레코드를 나눠 보냄 → 양방향 중계.
 fn tunnel(mut client: TcpStream, target: &str, rest: Vec<u8>, ctx: &Ctx) {
-    let parsed = target
-        .rsplit_once(':')
-        .and_then(|(h, p)| Some((h, p.parse::<u16>().ok()?)))
-        .filter(|(h, _)| !h.is_empty());
-    let Some((host, port)) = parsed else {
+    let Some((host, port)) = parse_authority(target) else {
         return reply(&mut client, ctx, "400 Bad Request", "CONNECT 대상은 host:port 형식이어야 합니다");
     };
-    let (mut upstream, ip, src) = match open_upstream(host, port, ctx) {
+    let (mut upstream, addr, src) = match open_upstream(host, port, ctx) {
         Ok(v) => v,
         Err(e) => return reply(&mut client, ctx, "502 Bad Gateway", &e),
     };
@@ -146,26 +191,31 @@ fn tunnel(mut client: TcpStream, target: &str, rest: Vec<u8>, ctx: &Ctx) {
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .is_err()
     {
-        return ctx.say("200 응답 전송 실패");
+        return ctx.fail("200 응답 전송 실패");
     }
-    let (hello, extra, is_tls) = match read_first_record(&mut client, rest) {
+    let deadline = Instant::now() + FIRST_RECORD_WAIT;
+    let (first, extra, is_tls) = match read_first_record(&mut client, rest, deadline) {
         Ok(v) => v,
-        Err(e) => return ctx.say(format!("첫 TLS 레코드 읽기 실패: {e}")),
+        Err(e) => return ctx.fail(format!("첫 TLS 레코드 읽기 실패: {e}")),
     };
     let split_on = ctx.settings.split_sni.load(Ordering::Relaxed);
-    let (ranges, reason) = plan_split(&hello, is_tls, split_on);
-    if let Err(e) = write_pieces(&mut upstream, &hello, &ranges) {
-        return ctx.say(format!("업스트림 쓰기 실패: {e}"));
+    let (ranges, reason) = plan_split(&first, is_tls, split_on);
+    if let Err(e) = write_pieces(&mut upstream, &first, &ranges) {
+        return ctx.fail(format!("업스트림 쓰기 실패: {e}"));
     }
     if !extra.is_empty() {
         if let Err(e) = upstream.write_all(&extra) {
-            return ctx.say(format!("업스트림 쓰기 실패: {e}"));
+            return ctx.fail(format!("업스트림 쓰기 실패: {e}"));
         }
     }
+    if ranges.len() > 1 {
+        SPLITS.fetch_add(1, Ordering::Relaxed);
+    }
     ctx.say(format!(
-        "{host}:{port} → {ip} ({}), 첫 전송 {}바이트 · {reason} · {}조각",
+        "{host}:{port} → {} ({}), 첫 전송 {}바이트 · {reason} · {}조각",
+        addr.ip(),
         src.label(),
-        hello.len(),
+        first.len(),
         ranges.len()
     ));
     relay_and_log(client, upstream, ctx);
@@ -177,7 +227,7 @@ fn forward_http(mut client: TcpStream, head: &[u8], rest: Vec<u8>, ctx: &Ctx) {
         Ok(v) => v,
         Err(e) => return reply(&mut client, ctx, "400 Bad Request", &e),
     };
-    let (mut upstream, ip, src) = match open_upstream(&host, port, ctx) {
+    let (mut upstream, addr, src) = match open_upstream(&host, port, ctx) {
         Ok(v) => v,
         Err(e) => return reply(&mut client, ctx, "502 Bad Gateway", &e),
     };
@@ -188,31 +238,63 @@ fn forward_http(mut client: TcpStream, head: &[u8], rest: Vec<u8>, ctx: &Ctx) {
         return reply(&mut client, ctx, "502 Bad Gateway", &format!("요청 전송 실패: {e}"));
     }
     ctx.say(format!(
-        "{host}:{port} → {ip} ({}), 평문 HTTP라 분할 안 함",
+        "{host}:{port} → {} ({}), 평문 HTTP라 분할 안 함",
+        addr.ip(),
         src.label()
     ));
     relay_and_log(client, upstream, ctx);
 }
 
-/// 호스트를 해석하고 업스트림에 TCP로 연결한다. 해석 과정의 로그는 연결 로그로 옮긴다.
-fn open_upstream(host: &str, port: u16, ctx: &Ctx) -> Result<(TcpStream, Ipv4Addr, Source), String> {
+/// `host:port`를 나눈다. IPv6 호스트는 대괄호를 그대로 둔다. 포트가 없거나 잘못되면 `None`이다.
+fn parse_authority(target: &str) -> Option<(&str, u16)> {
+    let (host, port) = target.rsplit_once(':')?;
+    let port = port.parse::<u16>().ok()?;
+    (!host.is_empty()).then_some((host, port))
+}
+
+/// 연결을 시도할 주소 목록과 출처를 정한다.
+/// IPv4 리터럴과 대괄호 IPv6 리터럴은 DNS를 쓰지 않고 바로 주소로 쓴다. 나머지는 해석기를 거친다.
+fn candidates(host: &str, port: u16, ctx: &Ctx) -> Result<(Vec<SocketAddr>, Source), String> {
+    if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        let ip: Ipv6Addr = inner
+            .parse()
+            .map_err(|_| format!("잘못된 IPv6 주소 {host}"))?;
+        return Ok((vec![SocketAddr::from((ip, port))], Source::Literal));
+    }
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        return Ok((vec![SocketAddr::from((ip, port))], Source::Literal));
+    }
     let use_doh = ctx.settings.use_doh.load(Ordering::Relaxed);
     let mut logs = Vec::new();
-    let resolved = (ctx.resolver)(host, use_doh, &mut logs);
-    for line in &logs {
-        ctx.say(line);
+    match (ctx.resolver)(host, use_doh, &mut logs) {
+        Ok((ips, src)) => Ok((
+            ips.into_iter().map(|ip| SocketAddr::from((ip, port))).collect(),
+            src,
+        )),
+        Err(e) if logs.is_empty() => Err(format!("이름 해석 실패 {host}: {e}")),
+        Err(e) => Err(format!("이름 해석 실패 {host}: {e} ({})", logs.join(" · "))),
     }
-    let (ip, src) = resolved.map_err(|e| format!("이름 해석 실패 {host}: {e}"))?;
-    let addr = SocketAddr::from((ip, port));
-    let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
-        .map_err(|e| format!("연결 실패 {addr} — {e}"))?;
-    let _ = stream.set_nodelay(true);
-    Ok((stream, ip, src))
+}
+
+/// 주소를 차례로 시도해 업스트림에 연결한다. (연결, 연결된 주소, 출처)를 돌려준다.
+fn open_upstream(host: &str, port: u16, ctx: &Ctx) -> Result<(TcpStream, SocketAddr, Source), String> {
+    let (addrs, src) = candidates(host, port, ctx)?;
+    let mut failures = Vec::new();
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return Ok((stream, addr, src));
+            }
+            Err(e) => failures.push(format!("{addr} — {e}")),
+        }
+    }
+    Err(format!("연결 실패 {host}:{port} — {}", failures.join(" / ")))
 }
 
 /// 클라이언트에 오류 응답을 보내고 연결을 닫는다. 같은 내용을 로그에도 남긴다.
 fn reply(client: &mut TcpStream, ctx: &Ctx, status: &str, msg: &str) {
-    ctx.say(format!("오류 {status}: {msg}"));
+    ctx.fail(format!("{status}: {msg}"));
     let body = msg.as_bytes();
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -224,51 +306,73 @@ fn reply(client: &mut TcpStream, ctx: &Ctx, status: &str, msg: &str) {
 }
 
 /// 요청 헤더(\r\n\r\n까지)를 읽는다. 헤더 뒤에 같이 받은 바이트는 두 번째 값으로 돌려준다.
-fn read_head(client: &mut TcpStream) -> Result<(Vec<u8>, Vec<u8>), String> {
+/// 아무것도 받지 못하고 닫히거나 제한 시간이 지나면 `None`이다.
+fn read_head(client: &mut TcpStream) -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     loop {
         if let Some(pos) = find_sub(&buf, b"\r\n\r\n") {
             let rest = buf.split_off(pos + 4);
-            return Ok((buf, rest));
+            return Ok(Some((buf, rest)));
         }
         if buf.len() > HEAD_LIMIT {
             return Err("요청 헤더가 너무 깁니다".into());
         }
-        let k = client
-            .read(&mut tmp)
-            .map_err(|e| format!("클라이언트 읽기 실패: {e}"))?;
+        let k = match client.read(&mut tmp) {
+            Ok(k) => k,
+            Err(e) if buf.is_empty() && is_idle(&e) => return Ok(None),
+            Err(e) => return Err(format!("클라이언트 읽기 실패: {e}")),
+        };
         if k == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
             return Err("헤더를 끝내기 전에 연결을 닫았습니다".into());
         }
         buf.extend_from_slice(&tmp[..k]);
     }
 }
 
-/// 클라이언트의 첫 TLS 레코드(헤더 5바이트 + 길이)를 끝까지 읽는다.
-/// 반환값은 (레코드 바이트, 레코드 뒤에 받은 바이트, TLS 레코드 여부)다.
+/// 제한 시간이 지나 생긴 읽기 오류인지 본다.
+fn is_idle(e: &io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+}
+
+/// 클라이언트의 첫 TLS 레코드(헤더 5바이트 + 길이)를 `deadline`까지 끝까지 읽는다.
+/// 반환값은 (받은 바이트, 레코드 뒤에 받은 바이트, TLS 레코드 여부)다.
 /// TLS 레코드가 아니면 지금까지 받은 바이트를 그대로 돌려준다.
 fn read_first_record(
     client: &mut TcpStream,
     mut buf: Vec<u8>,
+    deadline: Instant,
 ) -> Result<(Vec<u8>, Vec<u8>, bool), String> {
-    fill(client, &mut buf, 5)?;
+    fill(client, &mut buf, 1, deadline)?;
     if buf[0] != 0x16 {
         return Ok((buf, Vec::new(), false));
     }
+    fill(client, &mut buf, 5, deadline)?;
     let total = 5 + u16::from_be_bytes([buf[3], buf[4]]) as usize;
-    fill(client, &mut buf, total)?;
+    fill(client, &mut buf, total, deadline)?;
     let extra = buf.split_off(total);
     Ok((buf, extra, true))
 }
 
-/// `buf`가 `n`바이트 이상이 될 때까지 클라이언트에서 읽어 채운다.
-fn fill(client: &mut TcpStream, buf: &mut Vec<u8>, n: usize) -> Result<(), String> {
+/// `buf`가 `n`바이트 이상이 될 때까지 클라이언트에서 읽어 채운다. `deadline`을 넘기면 실패한다.
+fn fill(client: &mut TcpStream, buf: &mut Vec<u8>, n: usize, deadline: Instant) -> Result<(), String> {
     let mut tmp = [0u8; 4096];
     while buf.len() < n {
-        let k = client
-            .read(&mut tmp)
-            .map_err(|e| format!("클라이언트 읽기 실패: {e}"))?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("제한 시간 안에 받지 못했습니다".into());
+        }
+        client
+            .set_read_timeout(Some(left))
+            .map_err(|e| format!("읽기 제한 시간 설정 실패: {e}"))?;
+        let k = match client.read(&mut tmp) {
+            Ok(k) => k,
+            Err(e) if is_idle(&e) => return Err("제한 시간 안에 받지 못했습니다".into()),
+            Err(e) => return Err(format!("클라이언트 읽기 실패: {e}")),
+        };
         if k == 0 {
             return Err("레코드를 끝내기 전에 클라이언트가 연결을 닫았습니다".into());
         }
@@ -277,34 +381,24 @@ fn fill(client: &mut TcpStream, buf: &mut Vec<u8>, n: usize) -> Result<(), Strin
     Ok(())
 }
 
-/// 보낼 조각의 구간 목록과 분할 사유(로그용)를 정한다.
-/// SNI가 있으면 SNI 시작 위치에서 `SNI_HEAD_BYTES`만큼 첫 조각에 두고, 나머지는 `CHUNK` 단위로 나눈다.
-fn plan_split(hello: &[u8], is_tls: bool, split_on: bool) -> (Vec<Range<usize>>, String) {
-    let whole = vec![0..hello.len()];
+/// 보낼 조각의 구간 목록과 분할 사유(로그용)를 정한다. 조각 경계는 `tls::split_plan`이 정한다.
+fn plan_split(first: &[u8], is_tls: bool, split_on: bool) -> (Vec<Range<usize>>, String) {
     if !is_tls {
-        return (whole, "TLS 레코드가 아니어서 나누지 않음".into());
+        return (split_plan(first, None, false), "TLS 레코드가 아니어서 나누지 않음".into());
     }
     if !split_on {
-        return (whole, "분할 설정이 꺼져 있음".into());
+        return (split_plan(first, None, false), "분할 설정이 꺼져 있음".into());
     }
-    match find_sni(hello) {
-        Some((at, n)) => {
-            let cut = (at + SNI_HEAD_BYTES.min(n)).min(hello.len());
-            let mut ranges = vec![0..cut];
-            let mut p = cut;
-            while p < hello.len() {
-                let e = (p + CHUNK).min(hello.len());
-                ranges.push(p..e);
-                p = e;
-            }
-            let msg = format!(
-                "서버 이름 {at}번 위치, 첫 조각에 SNI {}바이트 노출",
-                cut.saturating_sub(at)
-            );
-            (ranges, msg)
-        }
-        None => (whole, "서버 이름을 찾지 못해 나누지 않음".into()),
-    }
+    let sni = find_sni(first);
+    let ranges = split_plan(first, sni, true);
+    let reason = match sni {
+        Some((at, _)) => format!(
+            "서버 이름 {at}번 위치, 첫 조각에 SNI {}바이트 노출",
+            ranges[0].end.saturating_sub(at)
+        ),
+        None => "서버 이름을 찾지 못해 나누지 않음".into(),
+    };
+    (ranges, reason)
 }
 
 /// 구간마다 따로 쓴다. 조각 사이에 `PIECE_GAP`을 쉬어 별도 TCP 세그먼트가 되게 한다.
@@ -368,48 +462,77 @@ fn to_origin_form(head: &[u8]) -> Result<(String, u16, Vec<u8>), String> {
     Ok((host.to_string(), port, out.into_bytes()))
 }
 
-/// 두 소켓을 양방향으로 중계한다. 한쪽 방향이 끝나면 두 소켓을 모두 닫아 반대 방향도 끝나게 한다.
-/// 반환값은 (클라이언트→서버, 서버→클라이언트) 바이트 수다.
-fn relay(mut client: TcpStream, mut upstream: TcpStream) -> (u64, u64) {
+/// 두 소켓을 양방향으로 중계하고 두 방향이 모두 끝날 때까지 기다린다.
+/// 한쪽이 정상으로 끝나면 반대쪽 쓰기만 닫고, 오류가 나면 양쪽을 모두 닫는다. 처음 난 오류 하나를 돌려준다.
+fn relay(mut client: TcpStream, mut upstream: TcpStream) -> Option<io::Error> {
     let (Ok(mut c_in), Ok(mut u_in)) = (client.try_clone(), upstream.try_clone()) else {
-        return (0, 0);
+        kill(&client, &upstream);
+        return Some(io::Error::new(ErrorKind::Other, "소켓 복제 실패"));
     };
+    let failed: Arc<Mutex<Option<io::Error>>> = Arc::new(Mutex::new(None));
+    let worker_failed = failed.clone();
     let worker = thread::spawn(move || {
-        let n = pipe(&mut c_in, &mut u_in);
-        let _ = c_in.shutdown(Shutdown::Both);
-        let _ = u_in.shutdown(Shutdown::Both);
-        n
-    });
-    let down = pipe(&mut upstream, &mut client);
-    let _ = client.shutdown(Shutdown::Both);
-    let _ = upstream.shutdown(Shutdown::Both);
-    let up = worker.join().unwrap_or(0);
-    (up, down)
-}
-
-/// `from`에서 읽어 `to`에 쓰고, 보낸 바이트 수를 돌려준다. 읽기 끝이나 오류에서 멈춘다.
-fn pipe(from: &mut TcpStream, to: &mut TcpStream) -> u64 {
-    let mut buf = [0u8; 16 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = match from.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
-        };
-        if to.write_all(&buf[..n]).is_err() {
-            break;
+        if let Err(e) = pipe(&mut c_in, &mut u_in) {
+            record(&worker_failed, e);
+            kill(&c_in, &u_in);
         }
-        total += n as u64;
+    });
+    if let Err(e) = pipe(&mut upstream, &mut client) {
+        record(&failed, e);
+        kill(&client, &upstream);
     }
-    total
+    let _ = worker.join();
+    let err = failed.lock().unwrap_or_else(|e| e.into_inner()).take();
+    err
 }
 
-/// 중계를 시작하고, 끝나면 바이트 수를 로그에 남긴다.
+/// `from`에서 읽어 `to`에 쓴다. `from`이 정상으로 끝나면(EOF) `to`의 쓰기 쪽만 닫는다.
+fn pipe(from: &mut TcpStream, to: &mut TcpStream) -> io::Result<()> {
+    let mut buf = vec![0u8; RELAY_BUF];
+    loop {
+        match from.read(&mut buf) {
+            Ok(0) => {
+                let _ = to.shutdown(Shutdown::Write);
+                return Ok(());
+            }
+            Ok(n) => to.write_all(&buf[..n])?,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// 첫 오류만 남긴다. 반대 방향의 오류는 이 오류 때문에 생긴 것이다.
+fn record(slot: &Mutex<Option<io::Error>>, e: io::Error) {
+    let mut s = slot.lock().unwrap_or_else(|p| p.into_inner());
+    if s.is_none() {
+        *s = Some(e);
+    }
+}
+
+/// 두 소켓을 모두 닫는다. 같은 OS 소켓을 가리키는 복제본도 함께 끝난다.
+fn kill(a: &TcpStream, b: &TcpStream) {
+    let _ = a.shutdown(Shutdown::Both);
+    let _ = b.shutdown(Shutdown::Both);
+}
+
+/// 중계를 시작하고 끝까지 기다린다. 정상 종료는 기록하지 않고, 상대가 끊은 것이 아닌 오류만 남긴다.
 fn relay_and_log(client: TcpStream, upstream: TcpStream, ctx: &Ctx) {
     // 중계 중에는 유휴 시간 제한을 두지 않는다.
     let _ = client.set_read_timeout(None);
-    let (up, down) = relay(client, upstream);
-    ctx.say(format!("종료 · 클라이언트→서버 {up}바이트 · 서버→클라이언트 {down}바이트"));
+    if let Some(e) = relay(client, upstream) {
+        if !is_peer_teardown(&e) {
+            ctx.fail(format!("중계 오류: {e}"));
+        }
+    }
+}
+
+/// 상대가 연결을 끊어서 생긴 오류인지 본다. 브라우저가 영상을 멈추거나 탭을 닫을 때 흔히 생긴다.
+fn is_peer_teardown(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe
+    )
 }
 
 #[cfg(test)]
@@ -421,6 +544,27 @@ mod tests {
 
     use rustls::pki_types::ServerName;
     use rustls::ClientConnection;
+
+    use crate::tls::{CHUNK, SNI_HEAD_BYTES};
+
+    /// 프록시를 띄우는 테스트끼리 카운터와 스레드 수를 섞지 않도록 한 번에 하나만 돌린다.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 연결 처리 스레드가 모두 끝날 때까지 최대 10초 기다린다. 끝나면 true다.
+    fn wait_idle() -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while LIVE.load(Ordering::SeqCst) != 0 {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
 
     /// 실제 rustls 클라이언트가 만든 ClientHello 바이트.
     fn client_hello(host: &str) -> Vec<u8> {
@@ -441,9 +585,9 @@ mod tests {
     /// 어떤 호스트든 127.0.0.1로 해석하는 테스트용 해석기.
     fn loopback_resolver() -> Arc<Resolver> {
         Arc::new(
-            |host: &str, _doh: bool, logs: &mut Vec<String>| -> Result<(Ipv4Addr, Source), String> {
+            |host: &str, _doh: bool, logs: &mut Vec<String>| -> Result<(Vec<Ipv4Addr>, Source), String> {
                 logs.push(format!("테스트 해석 {host}"));
-                Ok((Ipv4Addr::LOCALHOST, Source::System))
+                Ok((vec![Ipv4Addr::LOCALHOST], Source::System))
             },
         )
     }
@@ -505,6 +649,7 @@ mod tests {
 
     #[test]
     fn connect_forwards_client_hello_split_after_one_sni_byte() {
+        let _g = serial();
         let hello = client_hello("www.example.test");
         let (sni_at, _) = find_sni(&hello).expect("SNI 위치");
         let (up_port, upstream) = fake_upstream(hello.len());
@@ -541,6 +686,39 @@ mod tests {
     }
 
     #[test]
+    fn ip_literals_and_bracketed_ipv6_skip_the_resolver() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let counter = calls.clone();
+        let resolver: Arc<Resolver> = Arc::new(
+            move |_host: &str, _doh: bool, _logs: &mut Vec<String>| -> Result<(Vec<Ipv4Addr>, Source), String> {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Err("해석기를 부르면 안 된다".into())
+            },
+        );
+        let (tx, _rx) = channel::<String>();
+        let cfg = settings(false);
+        let ctx = Ctx {
+            tag: "test".into(),
+            log: &tx,
+            resolver: &*resolver,
+            settings: &*cfg,
+        };
+        let (v4, src4) = candidates("203.0.113.7", 443, &ctx).unwrap();
+        assert_eq!(v4, vec![SocketAddr::from((Ipv4Addr::new(203, 0, 113, 7), 443))]);
+        assert_eq!(src4, Source::Literal);
+        let (v6, src6) = candidates("[2001:db8::1]", 443, &ctx).unwrap();
+        assert_eq!(v6, vec![SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 443))]);
+        assert_eq!(src6, Source::Literal);
+        assert!(candidates("[bad]", 443, &ctx).is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        assert_eq!(parse_authority("www.youtube.com:443"), Some(("www.youtube.com", 443)));
+        assert_eq!(parse_authority("[::1]:443"), Some(("[::1]", 443)));
+        assert_eq!(parse_authority("[::1]"), None);
+        assert_eq!(parse_authority(":443"), None);
+    }
+
+    #[test]
     fn to_origin_form_strips_absolute_uri_and_proxy_connection() {
         let head = b"GET http://example.test:8080/a?b=1 HTTP/1.1\r\nHost: example.test:8080\r\nProxy-Connection: keep-alive\r\nUser-Agent: t\r\n\r\n";
         let (host, port, out) = to_origin_form(head).unwrap();
@@ -557,6 +735,7 @@ mod tests {
 
     #[test]
     fn plain_http_request_is_relayed_in_origin_form() {
+        let _g = serial();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let up_port = listener.local_addr().unwrap().port();
         let upstream = thread::spawn(move || {
@@ -590,6 +769,71 @@ mod tests {
         let req = upstream.join().unwrap();
         assert!(req.starts_with("GET /x HTTP/1.1\r\n"), "{req}");
         assert!(!req.to_ascii_lowercase().contains("proxy-connection"), "{req}");
+    }
+
+    /// 동시 CONNECT 50개: 가짜 에코 업스트림이 돌려준 바이트가 모두 맞고, 끝난 뒤 처리 스레드가 남지 않는다.
+    #[test]
+    fn fifty_concurrent_connects_finish_without_leaking_threads() {
+        let _g = serial();
+        const N: usize = 50;
+        assert!(wait_idle(), "이전 테스트의 연결 처리 스레드가 남아 있다");
+        let before = stats();
+
+        let echo = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_port = echo.local_addr().unwrap().port();
+        let echo_thread = thread::spawn(move || {
+            let mut handlers = Vec::new();
+            for _ in 0..N {
+                let (mut s, _) = echo.accept().unwrap();
+                handlers.push(thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = s.read(&mut buf) {
+                        if n == 0 || s.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                }));
+            }
+            for h in handlers {
+                h.join().unwrap();
+            }
+        });
+
+        let (tx, _rx) = channel();
+        let (proxy_port, _h) =
+            start_with_resolver(0, loopback_resolver(), settings(true), tx).unwrap();
+
+        let clients: Vec<_> = (0..N)
+            .map(|i| {
+                thread::spawn(move || {
+                    // 첫 바이트가 0x16이 아니어야 분할 없이 중계되는 경로를 탄다.
+                    let mut payload = format!("load {i} ").into_bytes();
+                    payload.extend((0..32 * 1024).map(|k| b'a' + (k % 26) as u8));
+                    let expect = payload.clone();
+                    let mut c = connect_via(proxy_port, &format!("load{i}.example.test:{up_port}"));
+                    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+                    let mut w = c.try_clone().unwrap();
+                    let writer = thread::spawn(move || {
+                        w.write_all(&payload).unwrap();
+                        w.shutdown(Shutdown::Write).unwrap();
+                    });
+                    let mut got = Vec::new();
+                    c.read_to_end(&mut got).unwrap();
+                    writer.join().unwrap();
+                    assert!(got == expect, "연결 {i}의 에코 바이트가 다르다");
+                })
+            })
+            .collect();
+        for c in clients {
+            c.join().unwrap();
+        }
+        echo_thread.join().unwrap();
+
+        assert!(wait_idle(), "끝난 뒤에도 연결 처리 스레드가 남아 있다: {}", LIVE.load(Ordering::SeqCst));
+        let after = stats();
+        assert_eq!(after.0 - before.0, N as u64, "연결 수");
+        assert_eq!(after.1 - before.1, 0, "분할 수(첫 바이트가 TLS가 아니므로 0이어야 한다)");
+        assert_eq!(after.2 - before.2, 0, "오류 수");
     }
 
     /// 실제 네트워크 필요. `cargo test -- --ignored`로 실행한다.
