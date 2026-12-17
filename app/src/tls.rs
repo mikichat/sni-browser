@@ -9,7 +9,7 @@
 //! handshake instead.
 
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,6 +30,9 @@ const DOH_SERVERS: [Ipv4Addr; 3] = [
     Ipv4Addr::new(8, 8, 8, 8),
 ];
 
+/// rustls 0.23.48부터 `ring::default_provider`는 deprecated다(포스트 양자 키 교환을 지원하지 않는다는 이유).
+/// 대체 제공자 `aws_lc_rs`는 Cargo.toml의 rustls 기능 전환이 필요해서 이번 작업 범위 밖이다. 그래서 이 함수에서만 경고를 끈다.
+#[allow(deprecated)]
 pub fn build_config() -> Arc<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -149,8 +152,9 @@ pub fn connect_tls(
     split: bool,
     logs: &mut Vec<String>,
 ) -> Result<(ClientConnection, TcpStream), String> {
-    let addr = (ip, port);
-    let mut stream = TcpStream::connect(addr).map_err(|e| format!("연결 실패 {ip}:{port} — {e}"))?;
+    let addr = SocketAddr::from((ip, port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+        .map_err(|e| format!("연결 실패 {ip}:{port} — {e}"))?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
