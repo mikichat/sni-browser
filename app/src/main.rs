@@ -24,7 +24,7 @@ use eframe::egui;
 use rustls::ClientConfig;
 
 use proxy::ProxyConfig;
-use webview::{BrowserView, WebEvent};
+use webview::{BrowserView, Shortcut, UiEvent, WebEvent};
 
 const FONT_PATH: &str = r"C:\Windows\Fonts\malgun.ttf";
 
@@ -34,7 +34,7 @@ const MAX_REDIRECTS: usize = 5;
 /// 패킷 처리 기록 패널에 남기는 최대 줄 수.
 const LOG_LIMIT: usize = 400;
 
-/// 처음 여는 주소.
+/// 명령줄에 주소가 없을 때 여는 주소.
 const HOME_URL: &str = "https://www.youtube.com/";
 
 fn main() -> eframe::Result<()> {
@@ -42,6 +42,8 @@ fn main() -> eframe::Result<()> {
     let mut screenshot: Option<String> = None;
     let mut selftest: Option<String> = None;
     let mut proxy_only: Option<u16> = None;
+    let mut start_url: Option<String> = None;
+    let mut seen_positional = false;
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--screenshot" && i + 1 < args.len() {
@@ -57,6 +59,13 @@ fn main() -> eframe::Result<()> {
             }));
             i += 2;
         } else {
+            // 첫 위치 인자만 본다. http(s) 주소이면 시작 페이지가 된다.
+            if !seen_positional && !args[i].starts_with("--") {
+                seen_positional = true;
+                if args[i].starts_with("http://") || args[i].starts_with("https://") {
+                    start_url = Some(args[i].clone());
+                }
+            }
             i += 1;
         }
     }
@@ -94,7 +103,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
-            Ok(Box::new(App::new(screenshot)))
+            Ok(Box::new(App::new(screenshot, start_url.unwrap_or_else(|| HOME_URL.to_owned()))))
         }),
     )
 }
@@ -117,13 +126,50 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// 주소창의 포커스와 전체 선택에 쓰는 egui 식별자.
+fn addr_id() -> egui::Id {
+    egui::Id::new("address_bar")
+}
+
+/// egui에 포커스가 있을 때 누른 단축키를 찾는다. 수정키는 키 이벤트에 붙은 값으로 본다.
+/// 프레임의 수정키 상태는 빠르게 눌렀다 뗀 키를 놓치므로 쓰지 않는다. Shift가 섞이면 단축키가 아니다.
+fn egui_shortcut(i: &egui::InputState) -> Option<Shortcut> {
+    use egui::Key;
+    // (Ctrl 필요, Alt 필요, 키, 단축키). 웹뷰 쪽 조합과 같아야 한다.
+    const TABLE: [(bool, bool, Key, Shortcut); 7] = [
+        (true, false, Key::L, Shortcut::FocusAddress),
+        (false, false, Key::F6, Shortcut::FocusAddress),
+        (false, true, Key::ArrowLeft, Shortcut::Back),
+        (false, true, Key::ArrowRight, Shortcut::Forward),
+        (false, false, Key::F5, Shortcut::Reload),
+        (true, false, Key::R, Shortcut::Reload),
+        (false, false, Key::Escape, Shortcut::Escape),
+    ];
+    i.events.iter().find_map(|event| match event {
+        egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } if !modifiers.shift => TABLE
+            .iter()
+            .find(|(ctrl, alt, k, _)| k == key && *ctrl == modifiers.ctrl && *alt == modifiers.alt)
+            .map(|(_, _, _, sc)| *sc),
+        _ => None,
+    })
+}
+
 struct App {
     // 주소창 글자. 웹뷰가 주소를 바꾸면 여기에 반영한다.
     addr: String,
     // 지난 프레임에 주소창에 포커스가 있었는지. 입력 중에는 웹뷰 주소로 덮어쓰지 않는다.
     addr_focused: bool,
+    // 다음 프레임에 주소창에 포커스를 주고 / 전체를 선택할지.
+    focus_addr: bool,
+    select_addr: bool,
+    // 처음 여는 주소.
+    start_url: String,
     title: String,
     loading: bool,
+    // 전체 화면이면 툴바와 기록 패널을 숨긴다. 웹뷰가 창 전체를 쓴다.
+    fullscreen: bool,
+    // 기록 패널을 펼쳤는지. 기본은 펼침이다.
+    log_open: bool,
     // 프록시와 공유하는 설정. 체크박스가 바로 바꾼다.
     settings: Arc<ProxyConfig>,
     proxy_port: Option<u16>,
@@ -140,7 +186,7 @@ struct App {
 }
 
 impl App {
-    fn new(screenshot_path: Option<String>) -> Self {
+    fn new(screenshot_path: Option<String>, start_url: String) -> Self {
         let (log_tx, log_rx) = channel::<String>();
         let settings = Arc::new(ProxyConfig {
             split_sni: AtomicBool::new(true),
@@ -154,10 +200,15 @@ impl App {
             };
 
         Self {
-            addr: HOME_URL.to_owned(),
+            addr: start_url.clone(),
             addr_focused: false,
+            focus_addr: false,
+            select_addr: false,
+            start_url,
             title: "Unicorn HTTPS Browser".to_owned(),
             loading: false,
+            fullscreen: false,
+            log_open: true,
             settings,
             proxy_port,
             view: None,
@@ -204,6 +255,62 @@ impl App {
         }
     }
 
+    /// 웹뷰에서 온 단축키·포커스·전체 화면 이벤트를 처리한다.
+    fn drain_ui_events(&mut self, ctx: &egui::Context) {
+        let events = match &self.view {
+            Some(view) => view.poll_ui_events(),
+            None => return,
+        };
+        for event in events {
+            match event {
+                UiEvent::Shortcut(sc) => self.apply_shortcut(ctx, sc),
+                UiEvent::PageFocused => self.release_address_focus(ctx),
+                UiEvent::PagePressed => {
+                    self.release_address_focus(ctx);
+                    self.web_cmd(|v| v.focus());
+                }
+                UiEvent::Fullscreen(on) => {
+                    self.fullscreen = on;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+                }
+            }
+        }
+    }
+
+    /// 주소창 편집을 끝내고 egui의 포커스를 놓는다. 편집하던 글자는 현재 페이지 주소로 되돌린다.
+    fn release_address_focus(&mut self, ctx: &egui::Context) {
+        if self.addr_focused {
+            ctx.memory_mut(|m| m.surrender_focus(addr_id()));
+            self.addr_focused = false;
+            // 편집 중에는 웹뷰 주소 변경을 무시했으므로 지금 주소로 맞춘다.
+            if let Some(url) = self.view.as_ref().and_then(|v| v.url()) {
+                self.addr = url;
+            }
+        }
+    }
+
+    /// 단축키 하나를 처리한다. 웹뷰와 egui 중 어디에 포커스가 있든 같게 동작한다.
+    fn apply_shortcut(&mut self, ctx: &egui::Context, sc: Shortcut) {
+        match sc {
+            Shortcut::FocusAddress => {
+                // 웹뷰가 포커스를 가졌다면 부모 창으로 돌려야 egui가 키 입력을 받는다.
+                self.web_cmd(|v| v.focus_parent());
+                self.focus_addr = true;
+                self.select_addr = true;
+            }
+            Shortcut::Back => self.web_cmd(|v| v.go_back()),
+            Shortcut::Forward => self.web_cmd(|v| v.go_forward()),
+            Shortcut::Reload => self.web_cmd(|v| v.reload()),
+            Shortcut::Escape => {
+                if self.addr_focused {
+                    // 입력 중인 글자를 버리고(release가 현재 페이지 주소로 되돌린다) 웹뷰로 포커스를 준다.
+                    self.release_address_focus(ctx);
+                    self.web_cmd(|v| v.focus());
+                }
+            }
+        }
+    }
+
     /// 웹뷰에 명령을 보낸다. 웹뷰가 없거나 명령이 실패하면 기록에 남긴다.
     fn web_cmd(&mut self, f: impl FnOnce(&BrowserView) -> Result<(), String>) {
         let Some(view) = &self.view else {
@@ -233,7 +340,16 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.drain_logs();
+        // 웹뷰가 키보드 포커스를 가진 채 egui 영역을 누르면 포커스를 부모 창으로 돌린다. 웹뷰 영역 클릭은 웹뷰가 받는다.
+        if ctx.input(|i| i.pointer.any_pressed()) {
+            self.web_cmd(|v| v.focus_parent());
+        }
+        // egui에 포커스가 있을 때의 단축키. 웹뷰에 포커스가 있을 때는 drain_ui_events가 처리한다.
+        if let Some(sc) = ctx.input(egui_shortcut) {
+            self.apply_shortcut(ctx, sc);
+        }
         self.drain_web_events(ctx);
+        self.drain_ui_events(ctx);
 
         if self.screenshot_path.is_some() {
             self.frames += 1;
@@ -276,71 +392,98 @@ impl eframe::App for App {
             }
         }
 
-        egui::TopBottomPanel::top("bar").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if ui.button("◀").clicked() {
-                    self.web_cmd(|v| v.go_back());
-                }
-                if ui.button("▶").clicked() {
-                    self.web_cmd(|v| v.go_forward());
-                }
-                if ui.button("⟳").clicked() {
-                    self.web_cmd(|v| v.reload());
-                }
-                if ui.button("■").clicked() {
-                    self.web_cmd(|v| v.eval_with_callback("window.stop()", |_: String| {}));
-                    self.loading = false;
-                }
-                ui.separator();
-                if self.loading {
-                    ui.spinner();
-                }
-                ui.label(egui::RichText::new(&self.title).strong());
+        // 전체 화면이면 툴바와 기록 패널을 숨긴다.
+        if !self.fullscreen {
+            egui::TopBottomPanel::top("bar").show(ctx, |ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.button("◀").clicked() {
+                        self.web_cmd(|v| v.go_back());
+                    }
+                    if ui.button("▶").clicked() {
+                        self.web_cmd(|v| v.go_forward());
+                    }
+                    if ui.button("⟳").clicked() {
+                        self.web_cmd(|v| v.reload());
+                    }
+                    if ui.button("■").clicked() {
+                        self.web_cmd(|v| v.stop());
+                        self.loading = false;
+                    }
+                    ui.separator();
+                    if self.loading {
+                        ui.spinner();
+                    }
+                    ui.label(egui::RichText::new(&self.title).strong());
+                });
+                ui.horizontal(|ui| {
+                    // 포커스와 전체 선택은 TextEdit를 그리기 전에 적용해야 같은 프레임에 보인다.
+                    if self.focus_addr {
+                        ui.ctx().memory_mut(|m| m.request_focus(addr_id()));
+                        self.focus_addr = false;
+                    }
+                    if self.select_addr {
+                        // 주소 전체를 고른다. 입력 상태는 TextEdit가 프레임마다 저장하므로 그 값을 고쳐 다시 넣는다.
+                        self.select_addr = false;
+                        let len = self.addr.chars().count();
+                        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), addr_id()) {
+                            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(len),
+                            )));
+                            egui::TextEdit::store_state(ui.ctx(), addr_id(), state);
+                        }
+                    }
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut self.addr)
+                            .id(addr_id())
+                            .hint_text("주소를 입력하세요 (예: https://example.com)")
+                            .desired_width(ui.available_width() - 70.0),
+                    );
+                    self.addr_focused = edit.has_focus();
+                    if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        self.go();
+                    }
+                    if ui.button("이동").clicked() {
+                        self.go();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let mut split = self.settings.split_sni.load(Ordering::Relaxed);
+                    if ui.checkbox(&mut split, "SNI 쪼개기").changed() {
+                        self.settings.split_sni.store(split, Ordering::Relaxed);
+                    }
+                    let mut doh = self.settings.use_doh.load(Ordering::Relaxed);
+                    if ui.checkbox(&mut doh, "암호화 DNS (DoH)").changed() {
+                        self.settings.use_doh.store(doh, Ordering::Relaxed);
+                    }
+                });
+                ui.add_space(4.0);
             });
-            ui.horizontal(|ui| {
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut self.addr)
-                        .hint_text("주소를 입력하세요 (예: https://example.com)")
-                        .desired_width(ui.available_width() - 70.0),
-                );
-                self.addr_focused = edit.has_focus();
-                if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    self.go();
-                }
-                if ui.button("이동").clicked() {
-                    self.go();
-                }
-            });
-            ui.horizontal(|ui| {
-                let mut split = self.settings.split_sni.load(Ordering::Relaxed);
-                if ui.checkbox(&mut split, "SNI 쪼개기").changed() {
-                    self.settings.split_sni.store(split, Ordering::Relaxed);
-                }
-                let mut doh = self.settings.use_doh.load(Ordering::Relaxed);
-                if ui.checkbox(&mut doh, "암호화 DNS (DoH)").changed() {
-                    self.settings.use_doh.store(doh, Ordering::Relaxed);
-                }
-            });
-            ui.add_space(4.0);
-        });
 
-        egui::TopBottomPanel::bottom("log")
-            .resizable(true)
-            .default_height(170.0)
-            .show(ctx, |ui| {
+            // 접힌 기록 패널은 크기 조절을 막아 제목 줄 높이만 차지하게 한다.
+            let log_panel = egui::TopBottomPanel::bottom("log").resizable(self.log_open);
+            let log_panel = if self.log_open { log_panel.default_height(170.0) } else { log_panel };
+            log_panel.show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("패킷 처리 기록").strong());
                     if ui.button("지우기").clicked() {
                         self.logs.clear();
                     }
-                });
-                egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
-                    for line in &self.logs {
-                        ui.label(egui::RichText::new(line).monospace().size(12.0));
+                    let toggle = if self.log_open { "접기" } else { "펼치기" };
+                    if ui.button(toggle).clicked() {
+                        self.log_open = !self.log_open;
                     }
                 });
+                if self.log_open {
+                    egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+                        for line in &self.logs {
+                            ui.label(egui::RichText::new(line).monospace().size(12.0));
+                        }
+                    });
+                }
             });
+        }
 
         let ppp = ctx.pixels_per_point();
         // 여백 없는 중앙 영역에 웹뷰를 맞춘다. 웹뷰는 첫 프레임에 만들고 매 프레임 위치를 갱신한다.
@@ -349,7 +492,7 @@ impl eframe::App for App {
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 if self.view.is_none() && self.view_error.is_none() {
-                    match BrowserView::new(&*frame, HOME_URL, self.proxy_port, rect, ppp) {
+                    match BrowserView::new(&*frame, &self.start_url, self.proxy_port, rect, ppp) {
                         Ok(view) => {
                             view.set_repaint_context(ctx.clone());
                             self.view = Some(view);
@@ -541,7 +684,7 @@ fn header_value(head: &str, name: &str) -> Option<String> {
 /// 응답 헤더에 chunked가 있을 때만 본문을 푼다. 없으면 본문 모양과 상관없이 그대로 둔다.
 fn decode_body(head: &str, body: Vec<u8>) -> Vec<u8> {
     if is_chunked(head) {
-        dechunk(&body)
+        tls::dechunk(&body)
     } else {
         body
     }
@@ -551,37 +694,6 @@ fn decode_body(head: &str, body: Vec<u8>) -> Vec<u8> {
 fn is_chunked(head: &str) -> bool {
     header_value(head, "transfer-encoding")
         .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked")))
-}
-
-/// 청크 전송 인코딩을 푼다. 호출하기 전에 `is_chunked`로 헤더를 확인해야 한다.
-fn dechunk(body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut p = 0;
-    while p < body.len() {
-        let Some((size, line_len)) = chunk_size_line(&body[p..]) else {
-            // 첫 청크 줄을 읽지 못하면 깨진 본문으로 보고 원본을 그대로 쓴다.
-            return if p == 0 { body.to_vec() } else { out };
-        };
-        p += line_len;
-        if size == 0 {
-            break;
-        }
-        if p + size > body.len() {
-            out.extend_from_slice(&body[p..]);
-            break;
-        }
-        out.extend_from_slice(&body[p..p + size]);
-        p += size + 2;
-    }
-    out
-}
-
-/// 청크 크기 줄(`16진수[;확장]\r\n`)을 읽는다. (크기, CRLF를 포함한 줄 길이)를 돌려준다.
-fn chunk_size_line(data: &[u8]) -> Option<(usize, usize)> {
-    let eol = tls::find_sub(data, b"\r\n")?;
-    let line = std::str::from_utf8(&data[..eol]).ok()?;
-    let size = usize::from_str_radix(line.split(';').next()?.trim(), 16).ok()?;
-    Some((size, eol + 2))
 }
 
 /// 3xx 응답이고 Location 헤더가 있으면 그 값을 돌려준다.
@@ -635,18 +747,6 @@ mod tests {
         assert_eq!(decode_body(chunked, b"5\r\nhello\r\n0\r\n\r\n".to_vec()), b"hello");
         // 헤더가 없으면 본문 첫 줄이 16진수처럼 보여도 자르지 않는다.
         assert_eq!(decode_body(plain, b"1a\r\nnot chunked".to_vec()), b"1a\r\nnot chunked");
-    }
-
-    #[test]
-    fn dechunk_joins_chunks_and_skips_extensions() {
-        let body = b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
-        assert_eq!(dechunk(body), b"hello world");
-    }
-
-    #[test]
-    fn dechunk_keeps_body_when_first_line_is_not_hex() {
-        let body = b"<html>not framed</html>";
-        assert_eq!(dechunk(body), body.to_vec());
     }
 
     #[test]

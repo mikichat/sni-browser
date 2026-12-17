@@ -32,12 +32,43 @@ pub enum WebEvent {
     LoadFinished,
 }
 
+/// 웹뷰에서 앱으로 보내는 조작 이벤트(단축키, 포커스, 전체 화면). `BrowserView::poll_ui_events`로 받는다.
+/// `WebEvent`와 따로 둔다. `examples`가 `WebEvent`를 전부 맞춰 쓰기 때문이다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiEvent {
+    /// 단축키가 눌렸다. 웹뷰에 포커스가 있을 때도 앱이 처리한다.
+    Shortcut(Shortcut),
+    /// 페이지가 전체 화면으로 들어가거나 나왔다.
+    Fullscreen(bool),
+    /// 웹뷰가 키보드 포커스를 얻었다.
+    PageFocused,
+    /// 페이지를 눌렀다. 웹뷰가 키보드 포커스를 가져야 하므로 앱이 포커스를 준다.
+    PagePressed,
+}
+
+/// 웹뷰에 포커스가 있어도 동작해야 하는 단축키
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shortcut {
+    /// Ctrl+L, F6: 주소창에 포커스를 두고 전체 선택한다.
+    FocusAddress,
+    /// Alt+Left: 뒤로 간다.
+    Back,
+    /// Alt+Right: 앞으로 간다.
+    Forward,
+    /// F5, Ctrl+R: 새로고침한다.
+    Reload,
+    /// Esc: 주소창 편집 중이면 편집을 버린다.
+    Escape,
+}
+
 /// eframe 창 안에 붙인 WebView2 자식 웹뷰 한 개
 pub struct BrowserView {
     // 필드는 선언 순서대로 버려지므로 웹뷰가 먼저 닫히고 WebContext가 나중에 닫힌다.
     webview: WebView,
     _web_context: WebContext,
     events: Receiver<WebEvent>,
+    // 단축키·포커스·전체 화면 이벤트. poll_ui_events로 받는다.
+    ui_events: Receiver<UiEvent>,
     // target=_blank 요청으로 받은 주소. 같은 웹뷰에서 열도록 poll_events가 실행한다.
     pending_urls: Receiver<String>,
     // 이벤트가 오면 다시 그리도록 등록하는 egui Context. set_repaint_context로 넣는다.
@@ -58,6 +89,7 @@ impl BrowserView {
         let mut web_context = WebContext::new(Some(user_data_dir()?));
         let (event_tx, events) = channel::<WebEvent>();
         let (url_tx, pending_urls) = channel::<String>();
+        let (ui_tx, ui_events) = channel::<UiEvent>();
         let repaint: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
         // 마지막으로 보낸 주소와 제목. 모든 경로의 이벤트가 여기서 중복을 거른다.
         let sent = Rc::new(RefCell::new(Sent::default()));
@@ -104,10 +136,16 @@ impl BrowserView {
             })
             .with_ipc_handler({
                 let notify = notify.clone();
+                let wake = wake.clone();
                 move |request| {
-                    // 초기화 스크립트가 보낸 주소·제목 메시지만 이벤트가 된다.
-                    if let Some(event) = parse_ipc_message(request.body()) {
+                    let body = request.body();
+                    // 주소·제목 메시지는 웹 이벤트로, 단축키·포커스·전체 화면 메시지는 조작 이벤트로 보낸다.
+                    if let Some(event) = parse_ipc_message(body) {
                         notify(event);
+                    } else if let Some(event) = parse_ui_message(body) {
+                        // 수신 측이 이미 사라졌다면 이벤트를 버린다.
+                        let _ = ui_tx.send(event);
+                        wake();
                     }
                 }
             })
@@ -137,6 +175,7 @@ impl BrowserView {
             webview,
             _web_context: web_context,
             events,
+            ui_events,
             pending_urls,
             repaint,
         })
@@ -183,6 +222,11 @@ impl BrowserView {
         self.webview.focus().map_err(|e| e.to_string())
     }
 
+    /// 키보드 포커스를 부모 창(egui)으로 돌린다. 웹뷰가 포커스를 가진 채 egui를 눌렀을 때 쓴다.
+    pub fn focus_parent(&self) -> Result<(), String> {
+        self.webview.focus_parent().map_err(|e| e.to_string())
+    }
+
     /// 현재 웹뷰의 주소를 돌려준다. 읽지 못하면 None이다.
     pub fn url(&self) -> Option<String> {
         self.webview.url().ok()
@@ -195,12 +239,9 @@ impl BrowserView {
             .map_err(|e| e.to_string())
     }
 
-    /// 웹뷰를 보이거나 숨긴다.
-    pub fn set_visible(&self, visible: bool) -> Result<(), String> {
-        self.webview.set_visible(visible).map_err(|e| e.to_string())
-    }
-
     /// `js`를 페이지에서 실행하고 결과를 JSON 문자열로 `callback`에 넘긴다.
+    // 앱 본체는 쓰지 않고 examples/(play_check, webview_demo)가 쓴다.
+    #[allow(dead_code)]
     pub fn eval_with_callback(
         &self,
         js: &str,
@@ -219,6 +260,11 @@ impl BrowserView {
             }
         }
         self.events.try_iter().collect()
+    }
+
+    /// 쌓인 단축키·포커스·전체 화면 이벤트를 모두 가져온다.
+    pub fn poll_ui_events(&self) -> Vec<UiEvent> {
+        self.ui_events.try_iter().collect()
     }
 }
 
@@ -243,7 +289,7 @@ fn dedupe(sent: &mut Sent, event: WebEvent) -> Option<WebEvent> {
     Some(event)
 }
 
-/// 페이지 문서에 주입하는 스크립트. SPA의 주소 변경과 제목 변경을 `window.ipc`로 보낸다.
+/// 페이지 문서에 주입하는 스크립트. SPA의 주소 변경과 제목 변경, 단축키, 포커스, 전체 화면 전환을 `window.ipc`로 보낸다.
 fn init_script() -> &'static str {
     r#"
 (function () {
@@ -294,23 +340,72 @@ fn init_script() -> &'static str {
     characterData: true,
   });
   sendTitle();
+
+  // 페이지에 포커스가 있을 때도 단축키를 앱이 처리하도록 keydown을 보낸다. 처리하는 키는 페이지 동작을 막는다.
+  // Esc는 전체 화면 해제 같은 페이지 동작에 쓰이므로 막지 않는다. 주소창에서의 Esc는 앱이 판단한다.
+  var SHORTCUTS = ['Ctrl+l', 'F6', 'Alt+ArrowLeft', 'Alt+ArrowRight', 'F5', 'Ctrl+r', 'Escape'];
+  window.addEventListener('keydown', function (e) {
+    var key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    var combo = (e.ctrlKey ? 'Ctrl+' : '') + (e.altKey ? 'Alt+' : '') + (e.shiftKey ? 'Shift+' : '') + key;
+    if (SHORTCUTS.indexOf(combo) < 0) return;
+    if (combo !== 'Escape') e.preventDefault();
+    send({ t: 'key', k: combo });
+  }, true);
+
+  // 페이지가 포커스를 얻으면 앱이 주소창 편집을 끝내도록 알린다.
+  window.addEventListener('focus', function () {
+    send({ t: 'focus' });
+  });
+  // 페이지를 누르면 웹뷰가 키보드 포커스를 가지도록 앱에 알린다. 클릭만으로는 키 입력이 웹뷰로 가지 않는 경우가 있다.
+  window.addEventListener('mousedown', function () {
+    send({ t: 'press' });
+  }, true);
+
+  // 유튜브 전체 화면 버튼 등으로 전체 화면이 바뀌면 앱이 창도 함께 바꾸도록 알린다.
+  document.addEventListener('fullscreenchange', function () {
+    send({ t: 'fullscreen', on: document.fullscreenElement ? '1' : '0' });
+  });
 })();
 "#
+}
+
+/// 평평한 JSON 객체에서 키에 해당하는 문자열 값을 찾는다.
+fn field(fields: &[(String, String)], key: &str) -> Option<String> {
+    fields.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
 }
 
 /// 초기화 스크립트가 보낸 JSON 메시지(`{"t":"url","href":...}` 또는 `{"t":"title","title":...}`)를 이벤트로 바꾼다.
 /// 형식이 맞지 않거나 모르는 메시지면 None이다.
 fn parse_ipc_message(body: &str) -> Option<WebEvent> {
     let fields = parse_flat_object(body)?;
-    let get = |key: &str| {
-        fields
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.clone())
-    };
-    match get("t")?.as_str() {
-        "url" => Some(WebEvent::UrlChanged(get("href")?)),
-        "title" => Some(WebEvent::TitleChanged(get("title")?)),
+    match field(&fields, "t")?.as_str() {
+        "url" => Some(WebEvent::UrlChanged(field(&fields, "href")?)),
+        "title" => Some(WebEvent::TitleChanged(field(&fields, "title")?)),
+        _ => None,
+    }
+}
+
+/// 초기화 스크립트가 보낸 조작 메시지(`key`, `focus`, `fullscreen`)를 이벤트로 바꾼다.
+/// 형식이 맞지 않거나 모르는 메시지, 등록되지 않은 키 조합이면 None이다.
+fn parse_ui_message(body: &str) -> Option<UiEvent> {
+    let fields = parse_flat_object(body)?;
+    match field(&fields, "t")?.as_str() {
+        "key" => parse_shortcut(&field(&fields, "k")?).map(UiEvent::Shortcut),
+        "focus" => Some(UiEvent::PageFocused),
+        "press" => Some(UiEvent::PagePressed),
+        "fullscreen" => Some(UiEvent::Fullscreen(field(&fields, "on")? == "1")),
+        _ => None,
+    }
+}
+
+/// 초기화 스크립트가 만든 키 조합(`Ctrl+l`, `Alt+ArrowLeft` 등)을 단축키로 바꾼다. 다른 조합이면 None이다.
+fn parse_shortcut(combo: &str) -> Option<Shortcut> {
+    match combo {
+        "Ctrl+l" | "F6" => Some(Shortcut::FocusAddress),
+        "Alt+ArrowLeft" => Some(Shortcut::Back),
+        "Alt+ArrowRight" => Some(Shortcut::Forward),
+        "F5" | "Ctrl+r" => Some(Shortcut::Reload),
+        "Escape" => Some(Shortcut::Escape),
         _ => None,
     }
 }
@@ -562,6 +657,62 @@ mod tests {
         assert_eq!(parse_ipc_message("not json"), None);
         assert_eq!(parse_ipc_message(""), None);
         assert_eq!(parse_ipc_message("{}"), None);
+    }
+
+    #[test]
+    fn init_script_sends_shortcuts_focus_and_fullscreen() {
+        let script = init_script();
+        for needle in [
+            "'keydown'",
+            "t: 'key'",
+            "'Alt+ArrowLeft'",
+            "t: 'focus'",
+            "t: 'press'",
+            "'fullscreenchange'",
+            "t: 'fullscreen'",
+        ] {
+            assert!(script.contains(needle), "스크립트에 {needle}가 없다");
+        }
+    }
+
+    #[test]
+    fn parse_shortcut_messages() {
+        assert_eq!(
+            parse_ui_message(r#"{"t":"key","k":"Ctrl+l"}"#),
+            Some(UiEvent::Shortcut(Shortcut::FocusAddress))
+        );
+        assert_eq!(
+            parse_ui_message(r#"{"t":"key","k":"Alt+ArrowRight"}"#),
+            Some(UiEvent::Shortcut(Shortcut::Forward))
+        );
+        assert_eq!(
+            parse_ui_message(r#"{"t":"key","k":"Ctrl+r"}"#),
+            Some(UiEvent::Shortcut(Shortcut::Reload))
+        );
+        assert_eq!(
+            parse_ui_message(r#"{"t":"key","k":"Escape"}"#),
+            Some(UiEvent::Shortcut(Shortcut::Escape))
+        );
+        // Shift나 Ctrl+Alt처럼 등록되지 않은 조합은 무시한다.
+        assert_eq!(parse_ui_message(r#"{"t":"key","k":"Ctrl+Shift+l"}"#), None);
+        assert_eq!(parse_ui_message(r#"{"t":"key","k":"a"}"#), None);
+    }
+
+    #[test]
+    fn parse_focus_and_fullscreen_messages() {
+        assert_eq!(parse_ui_message(r#"{"t":"focus"}"#), Some(UiEvent::PageFocused));
+        assert_eq!(parse_ui_message(r#"{"t":"press"}"#), Some(UiEvent::PagePressed));
+        assert_eq!(
+            parse_ui_message(r#"{"t":"fullscreen","on":"1"}"#),
+            Some(UiEvent::Fullscreen(true))
+        );
+        assert_eq!(
+            parse_ui_message(r#"{"t":"fullscreen","on":"0"}"#),
+            Some(UiEvent::Fullscreen(false))
+        );
+        assert_eq!(parse_ui_message(r#"{"t":"fullscreen"}"#), None);
+        // 주소·제목 메시지는 웹 이벤트 파서가 맡는다.
+        assert_eq!(parse_ui_message(r#"{"t":"url","href":"https://a/"}"#), None);
     }
 
     #[test]
