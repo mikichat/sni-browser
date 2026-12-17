@@ -3,9 +3,9 @@
 //! Modelled on the behaviour of the original engine in UnicornHTTPS-core.dll
 //! (see MECHANICS.md). Instead of diverting packets with the WinDivert driver,
 //! this browser splits its own TLS handshake and resolves names over HTTPS.
-
-// tls.rs의 ring 기본 제공자가 deprecated로 표시되어 있다. tls.rs는 이번 작업 범위 밖이라 여기서 이 경고만 끈다.
-#![allow(deprecated)]
+//!
+//! 본문은 WebView2 자식 웹뷰가 맡고, 웹뷰는 앱 안의 로컬 프록시(`proxy.rs`)만 쓴다.
+//! 진단용 텍스트 경로(`fetch`)와 `--selftest`는 그대로 남아 있다.
 
 mod dns;
 mod doh;
@@ -13,24 +13,35 @@ mod hello;
 mod html;
 mod proxy;
 mod tls;
+mod webview;
 
-use std::net::Ipv4Addr;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::Instant;
 
 use eframe::egui;
 use rustls::ClientConfig;
 
+use proxy::ProxyConfig;
+use webview::{BrowserView, WebEvent};
+
 const FONT_PATH: &str = r"C:\Windows\Fonts\malgun.ttf";
 
 /// 3xx 리다이렉트를 따라갈 최대 횟수.
 const MAX_REDIRECTS: usize = 5;
 
+/// 패킷 처리 기록 패널에 남기는 최대 줄 수.
+const LOG_LIMIT: usize = 400;
+
+/// 처음 여는 주소.
+const HOME_URL: &str = "https://www.youtube.com/";
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let mut screenshot: Option<String> = None;
     let mut selftest: Option<String> = None;
+    let mut proxy_only: Option<u16> = None;
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--screenshot" && i + 1 < args.len() {
@@ -38,6 +49,12 @@ fn main() -> eframe::Result<()> {
             i += 2;
         } else if args[i] == "--selftest" && i + 1 < args.len() {
             selftest = Some(args[i + 1].clone());
+            i += 2;
+        } else if args[i] == "--proxy-only" && i + 1 < args.len() {
+            proxy_only = Some(args[i + 1].parse().unwrap_or_else(|_| {
+                eprintln!("--proxy-only 포트가 잘못되었습니다: {}", args[i + 1]);
+                std::process::exit(2)
+            }));
             i += 2;
         } else {
             i += 1;
@@ -48,17 +65,23 @@ fn main() -> eframe::Result<()> {
         run_selftest(&url);
         return Ok(());
     }
+    if let Some(port) = proxy_only {
+        run_proxy_only(port);
+        return Ok(());
+    }
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1120.0, 760.0])
         .with_min_inner_size([720.0, 480.0])
         .with_title("Unicorn HTTPS Browser");
 
-    // The window must not take focus when it opens.
-    viewport = viewport.with_active(false);
-    #[cfg(windows)]
-    {
-        viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom);
+    // 스크린샷 모드에서만 포커스를 뺏지 않고 창을 맨 아래에 둔다. 일반 실행은 보통 창이다.
+    if screenshot.is_some() {
+        viewport = viewport.with_active(false);
+        #[cfg(windows)]
+        {
+            viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom);
+        }
     }
 
     let options = eframe::NativeOptions {
@@ -94,107 +117,104 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-struct Page {
-    url: String,
-    title: String,
-    text: String,
-    raw: Vec<u8>,
-    is_html: bool,
-}
-
-enum Job {
-    Fetch {
-        generation: u64,
-        url: String,
-        split_sni: bool,
-        use_doh: bool,
-    },
-}
-
-// 모든 결과에 요청의 세대 번호를 붙인다. 현재 세대와 다르면 UI가 버린다.
-enum Done {
-    Log(u64, String),
-    Page(u64, Page),
-    Error(u64, String),
-    Busy(u64, bool),
-}
-
 struct App {
+    // 주소창 글자. 웹뷰가 주소를 바꾸면 여기에 반영한다.
     addr: String,
-    page: Option<Page>,
+    // 지난 프레임에 주소창에 포커스가 있었는지. 입력 중에는 웹뷰 주소로 덮어쓰지 않는다.
+    addr_focused: bool,
+    title: String,
+    loading: bool,
+    // 프록시와 공유하는 설정. 체크박스가 바로 바꾼다.
+    settings: Arc<ProxyConfig>,
+    proxy_port: Option<u16>,
+    view: Option<BrowserView>,
+    // 프록시나 웹뷰 생성 실패 문구. 있으면 본문 자리에 보여 준다.
+    view_error: Option<String>,
     logs: Vec<String>,
-    split_sni: bool,
-    use_doh: bool,
-    busy: bool,
-    tx: Sender<Job>,
-    rx: Receiver<Done>,
-    // 요청마다 1씩 늘어나는 세대 번호. 중지하거나 새 요청을 시작하면 바뀐다.
-    generation: u64,
-    history: Vec<String>,
-    history_pos: usize,
+    log_rx: Receiver<String>,
     // screenshot mode
     screenshot_path: Option<String>,
     frames: u32,
     shot_requested: bool,
     shot_saved: bool,
-    started: Instant,
 }
 
 impl App {
     fn new(screenshot_path: Option<String>) -> Self {
-        let (jtx, jrx) = channel::<Job>();
-        let (dtx, drx) = channel::<Done>();
-
-        // One worker thread runs every fetch, so the window keeps drawing.
-        std::thread::spawn(move || {
-            let cfg = tls::build_config();
-            while let Ok(job) = jrx.recv() {
-                match job {
-                    Job::Fetch {
-                        generation,
-                        url,
-                        split_sni,
-                        use_doh,
-                    } => {
-                        let _ = dtx.send(Done::Busy(generation, true));
-                        let mut logs = Vec::new();
-                        match fetch(&cfg, &url, split_sni, use_doh, &mut logs) {
-                            Ok(page) => {
-                                let _ = dtx.send(Done::Page(generation, page));
-                            }
-                            Err(e) => {
-                                let _ = dtx.send(Done::Error(generation, e));
-                            }
-                        }
-                        for l in logs {
-                            let _ = dtx.send(Done::Log(generation, l));
-                        }
-                        let _ = dtx.send(Done::Busy(generation, false));
-                    }
-                }
-            }
+        let (log_tx, log_rx) = channel::<String>();
+        let settings = Arc::new(ProxyConfig {
+            split_sni: AtomicBool::new(true),
+            use_doh: AtomicBool::new(true),
         });
+        // 포트 0은 빈 포트를 고른다. 실제 포트는 프록시 시작 로그에 남는다.
+        let (proxy_port, view_error) =
+            match proxy::start(0, tls::build_config(), settings.clone(), log_tx) {
+                Ok((port, _handle)) => (Some(port), None),
+                Err(e) => (None, Some(format!("프록시를 시작하지 못했습니다: {e}"))),
+            };
 
         Self {
-            addr: "https://example.com/".to_owned(),
-            page: None,
+            addr: HOME_URL.to_owned(),
+            addr_focused: false,
+            title: "Unicorn HTTPS Browser".to_owned(),
+            loading: false,
+            settings,
+            proxy_port,
+            view: None,
+            view_error,
             logs: Vec::new(),
-            split_sni: true,
-            use_doh: true,
-            busy: false,
-            tx: jtx,
-            rx: drx,
-            generation: 0,
-            history: Vec::new(),
-            history_pos: 0,
+            log_rx,
             screenshot_path,
             frames: 0,
             shot_requested: false,
             shot_saved: false,
-            started: Instant::now(),
         }
     }
 
+    /// 프록시 로그를 가져와 기록 패널에 붙인다. 최근 `LOG_LIMIT`줄만 남긴다.
+    fn drain_logs(&mut self) {
+        self.logs.extend(self.log_rx.try_iter());
+        if self.logs.len() > LOG_LIMIT {
+            let extra = self.logs.len() - LOG_LIMIT;
+            self.logs.drain(0..extra);
+        }
+    }
+
+    /// 웹뷰 이벤트를 처리한다. 주소창에 입력 중이면 주소는 바꾸지 않는다.
+    fn drain_web_events(&mut self, ctx: &egui::Context) {
+        let Some(view) = &self.view else {
+            return;
+        };
+        for event in view.poll_events() {
+            match event {
+                WebEvent::UrlChanged(url) => {
+                    if !self.addr_focused {
+                        self.addr = url;
+                    }
+                }
+                WebEvent::TitleChanged(title) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+                        "{title} - Unicorn HTTPS Browser"
+                    )));
+                    self.title = title;
+                }
+                WebEvent::LoadStarted => self.loading = true,
+                WebEvent::LoadFinished => self.loading = false,
+            }
+        }
+    }
+
+    /// 웹뷰에 명령을 보낸다. 웹뷰가 없거나 명령이 실패하면 기록에 남긴다.
+    fn web_cmd(&mut self, f: impl FnOnce(&BrowserView) -> Result<(), String>) {
+        let Some(view) = &self.view else {
+            return;
+        };
+        if let Err(e) = f(view) {
+            self.logs.push(format!("웹뷰 오류: {e}"));
+        }
+    }
+
+    /// 주소창의 내용으로 이동한다. 스킴이 없으면 https://를 붙인다.
     fn go(&mut self) {
         let url = self.addr.trim().to_string();
         if url.is_empty() {
@@ -206,62 +226,14 @@ impl App {
             format!("https://{url}")
         };
         self.addr = url.clone();
-        history_visit(&mut self.history, &mut self.history_pos, &url);
-        self.logs.push(format!("▶ {url}"));
-        self.start_fetch(url);
-    }
-
-    /// 기록의 `idx` 위치 주소로 이동한다. 기록 자체는 바꾸지 않는다.
-    fn jump(&mut self, idx: usize) {
-        self.history_pos = idx;
-        let url = self.history[idx].clone();
-        self.addr = url.clone();
-        self.start_fetch(url);
-    }
-
-    /// 새 세대 번호를 붙여 워커에 요청한다. 이전 세대의 결과는 `drain`에서 버린다.
-    fn start_fetch(&mut self, url: String) {
-        self.generation += 1;
-        self.busy = true;
-        let _ = self.tx.send(Job::Fetch {
-            generation: self.generation,
-            url,
-            split_sni: self.split_sni,
-            use_doh: self.use_doh,
-        });
-    }
-
-    fn drain(&mut self) {
-        while let Ok(d) = self.rx.try_recv() {
-            match d {
-                Done::Log(g, l) if g == self.generation => self.logs.push(l),
-                Done::Busy(g, b) if g == self.generation => self.busy = b,
-                Done::Error(g, e) if g == self.generation => {
-                    self.logs.push(format!("오류: {e}"));
-                    self.page = Some(Page {
-                        url: self.addr.clone(),
-                        title: "불러오지 못했습니다".into(),
-                        text: format!("페이지를 불러오지 못했습니다.\n{e}"),
-                        raw: Vec::new(),
-                        // 오류 문구를 본문 텍스트로 보여 주려고 true로 둔다.
-                        is_html: true,
-                    });
-                }
-                Done::Page(g, p) if g == self.generation => self.page = Some(p),
-                // 중지되었거나 새 요청으로 밀려난 이전 세대의 결과는 버린다.
-                _ => {}
-            }
-        }
-        if self.logs.len() > 400 {
-            let extra = self.logs.len() - 400;
-            self.logs.drain(0..extra);
-        }
+        self.web_cmd(|v| v.navigate(&url));
     }
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain();
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.drain_logs();
+        self.drain_web_events(ctx);
 
         if self.screenshot_path.is_some() {
             self.frames += 1;
@@ -307,31 +279,24 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("bar").show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Unicorn HTTPS Browser").strong());
-                ui.separator();
-                let back_to = history_target(self.history.len(), self.history_pos, true);
-                let back = ui.add_enabled(back_to.is_some(), egui::Button::new("◀"));
-                if back.clicked() {
-                    if let Some(idx) = back_to {
-                        self.jump(idx);
-                    }
+                if ui.button("◀").clicked() {
+                    self.web_cmd(|v| v.go_back());
                 }
-                let fwd_to = history_target(self.history.len(), self.history_pos, false);
-                let fwd = ui.add_enabled(fwd_to.is_some(), egui::Button::new("▶"));
-                if fwd.clicked() {
-                    if let Some(idx) = fwd_to {
-                        self.jump(idx);
-                    }
+                if ui.button("▶").clicked() {
+                    self.web_cmd(|v| v.go_forward());
                 }
                 if ui.button("⟳").clicked() {
-                    self.go();
+                    self.web_cmd(|v| v.reload());
                 }
                 if ui.button("■").clicked() {
-                    // 세대를 올려 진행 중인 요청의 결과를 모두 무시한다.
-                    self.generation += 1;
-                    self.busy = false;
-                    self.logs.push("중지됨".into());
+                    self.web_cmd(|v| v.eval_with_callback("window.stop()", |_: String| {}));
+                    self.loading = false;
                 }
+                ui.separator();
+                if self.loading {
+                    ui.spinner();
+                }
+                ui.label(egui::RichText::new(&self.title).strong());
             });
             ui.horizontal(|ui| {
                 let edit = ui.add(
@@ -339,6 +304,7 @@ impl eframe::App for App {
                         .hint_text("주소를 입력하세요 (예: https://example.com)")
                         .desired_width(ui.available_width() - 70.0),
                 );
+                self.addr_focused = edit.has_focus();
                 if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     self.go();
                 }
@@ -347,11 +313,13 @@ impl eframe::App for App {
                 }
             });
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.split_sni, "SNI 쪼개기");
-                ui.checkbox(&mut self.use_doh, "암호화 DNS (DoH)");
-                if self.busy {
-                    ui.spinner();
-                    ui.label("불러오는 중…");
+                let mut split = self.settings.split_sni.load(Ordering::Relaxed);
+                if ui.checkbox(&mut split, "SNI 쪼개기").changed() {
+                    self.settings.split_sni.store(split, Ordering::Relaxed);
+                }
+                let mut doh = self.settings.use_doh.load(Ordering::Relaxed);
+                if ui.checkbox(&mut doh, "암호화 DNS (DoH)").changed() {
+                    self.settings.use_doh.store(doh, Ordering::Relaxed);
                 }
             });
             ui.add_space(4.0);
@@ -374,42 +342,32 @@ impl eframe::App for App {
                 });
             });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            match &self.page {
-                Some(p) => {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(&p.title).strong().size(16.0));
-                        ui.separator();
-                        ui.label(egui::RichText::new(&p.url).weak().size(12.0));
-                    });
-                    ui.separator();
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                        if p.is_html {
-                            ui.label(&p.text);
-                        } else {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "텍스트가 아닌 내용 ({}바이트) — 텍스트로 표시할 수 없습니다.",
-                                    p.raw.len()
-                                ))
-                                .weak(),
-                            );
+        let ppp = ctx.pixels_per_point();
+        // 여백 없는 중앙 영역에 웹뷰를 맞춘다. 웹뷰는 첫 프레임에 만들고 매 프레임 위치를 갱신한다.
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none())
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                if self.view.is_none() && self.view_error.is_none() {
+                    match BrowserView::new(&*frame, HOME_URL, self.proxy_port, rect, ppp) {
+                        Ok(view) => {
+                            view.set_repaint_context(ctx.clone());
+                            self.view = Some(view);
                         }
-                    });
+                        Err(e) => self.view_error = Some(e),
+                    }
                 }
-                None => {
+                if let Some(view) = &self.view {
+                    if let Err(e) = view.set_rect(rect, ppp) {
+                        self.logs.push(format!("웹뷰 위치 오류: {e}"));
+                    }
+                }
+                if let Some(err) = &self.view_error {
                     ui.centered_and_justified(|ui| {
-                        ui.label(
-                            egui::RichText::new("주소를 입력하고 이동을 누르세요.")
-                                .weak()
-                                .size(16.0),
-                        );
+                        ui.label(egui::RichText::new(err).color(egui::Color32::RED).size(16.0));
                     });
                 }
-            }
-        });
-
-        let _ = self.started;
+            });
     }
 }
 
@@ -438,7 +396,7 @@ fn fetch(
         };
         logs.push(format!("호스트 {host}, 포트 {port}, 경로 {path}"));
 
-        let ip = resolve(cfg, &host, use_doh, logs)?;
+        let ip = dns::resolve(cfg, &host, use_doh, logs)?;
         logs.push(format!("{host} → {ip}"));
 
         let request_head = format!(
@@ -503,15 +461,18 @@ fn fetch(
             String::new()
         }
     };
-    let keep_raw = !is_html && text.is_empty();
-    let has_text = is_html || !text.is_empty();
     Ok(Page {
         url: current,
         title,
         text,
-        raw: if keep_raw { body } else { Vec::new() },
-        is_html: has_text,
     })
+}
+
+/// `fetch`가 돌려주는 진단용 결과. 최종 주소, 제목, 본문 텍스트다.
+struct Page {
+    url: String,
+    title: String,
+    text: String,
 }
 
 fn find_byte_seq(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -533,6 +494,7 @@ fn run_selftest(url: &str) {
     match fetch(&cfg, &urlish, true, true, &mut logs) {
         Ok(p) => {
             println!("OK {}", p.title);
+            println!("최종 주소: {}", p.url);
             println!(
                 "본문: {}",
                 p.text.chars().take(200).collect::<String>().replace('\n', " ")
@@ -544,6 +506,25 @@ fn run_selftest(url: &str) {
         println!("[{}ms] {l}", started.elapsed().as_millis());
     }
     std::fs::write("selftest.log", logs.join("\n")).ok();
+}
+
+/// `--proxy-only <port>`: 창 없이 프록시만 실행하고 로그를 표준 출력에 쓴다. 종료하지 않는다.
+fn run_proxy_only(port: u16) {
+    let (log_tx, log_rx) = channel::<String>();
+    let settings = Arc::new(ProxyConfig {
+        split_sni: AtomicBool::new(true),
+        use_doh: AtomicBool::new(true),
+    });
+    match proxy::start(port, tls::build_config(), settings, log_tx) {
+        Ok((_, handle)) => {
+            // 수락 스레드가 송신단을 쥐고 있으므로 이 루프는 프로세스가 끝날 때까지 돈다.
+            for line in log_rx {
+                println!("{line}");
+            }
+            let _ = handle.join();
+        }
+        Err(e) => eprintln!("프록시 시작 실패: {e}"),
+    }
 }
 
 fn header_value(head: &str, name: &str) -> Option<String> {
@@ -635,89 +616,6 @@ fn resolve_location(base: &str, loc: &str) -> String {
     format!("{scheme}://{authority}{dir}{loc}")
 }
 
-/// 새 주소로 이동한 기록을 반영한다. 현재 위치와 같은 주소면 아무것도 하지 않는다.
-/// 다르면 현재 위치 뒤의 기록을 버리고 새 주소를 붙인다.
-fn history_visit(history: &mut Vec<String>, pos: &mut usize, url: &str) {
-    if history.get(*pos).map(String::as_str) == Some(url) {
-        return;
-    }
-    let keep = if history.is_empty() { 0 } else { *pos + 1 };
-    history.truncate(keep);
-    history.push(url.to_string());
-    *pos = history.len() - 1;
-}
-
-/// 기록에서 한 칸 뒤(`back`) 또는 앞으로 갈 위치를 돌려준다. 갈 곳이 없으면 None.
-fn history_target(len: usize, pos: usize, back: bool) -> Option<usize> {
-    if back {
-        (pos > 0 && pos < len).then(|| pos - 1)
-    } else {
-        (pos + 1 < len).then_some(pos + 1)
-    }
-}
-
-/// Resolves `host` to an IPv4 address, with DoH when asked.
-fn resolve(
-    cfg: &Arc<ClientConfig>,
-    host: &str,
-    use_doh: bool,
-    logs: &mut Vec<String>,
-) -> Result<Ipv4Addr, String> {
-    if let Ok(ip) = host.parse::<Ipv4Addr>() {
-        logs.push("주소가 이미 IP입니다".into());
-        return Ok(ip);
-    }
-    let mut doh_err = None;
-    if use_doh {
-        let id = next_id();
-        let q = doh::build_query(id, host);
-        match tls::doh_query(cfg, &q, logs) {
-            Ok(resp) => match doh::parse_answers(&resp, id) {
-                Ok(list) if !list.is_empty() => {
-                    logs.push(format!("DoH(1.1.1.1) 응답: {}개 주소", list.len()));
-                    return Ok(list[0]);
-                }
-                Ok(_) => {
-                    logs.push("DoH 응답에 A 레코드가 없습니다".into());
-                    doh_err = Some("DoH 응답에 A 레코드가 없습니다".to_string());
-                }
-                Err(e) => {
-                    logs.push(format!("DoH 응답 해석 실패: {e}"));
-                    doh_err = Some(e);
-                }
-            },
-            Err(e) => {
-                logs.push(format!("DoH 실패: {e}"));
-                doh_err = Some(e);
-            }
-        }
-    } else {
-        logs.push("암호화 DNS가 꺼져 있어 시스템 확인자를 사용합니다".into());
-    }
-    // Fall back to the system resolver.
-    use std::net::ToSocketAddrs;
-    let addrs: Vec<_> = (host, 0u16)
-        .to_socket_addrs()
-        .map_err(|e| format!("시스템 DNS 확인 실패: {e}"))?
-        .collect();
-    for a in addrs {
-        if let std::net::IpAddr::V4(v4) = a.ip() {
-            logs.push(format!("시스템 확인자 결과: {v4}"));
-            return Ok(v4);
-        }
-    }
-    Err(doh_err.unwrap_or_else(|| "주소를 찾지 못했습니다".to_string()))
-}
-
-fn next_id() -> u16 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(1);
-    (n & 0xffff) as u16 | 1
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -767,43 +665,5 @@ mod tests {
         assert_eq!(resolve_location("https://a.com/x/y?q=1", "z"), "https://a.com/x/z");
         assert_eq!(resolve_location("https://a.com:8443/x/y", "/k"), "https://a.com:8443/k");
         assert_eq!(resolve_location("http://a.com/x", "//cdn.b.com/p"), "http://cdn.b.com/p");
-    }
-
-    #[test]
-    fn history_same_address_is_not_added_twice() {
-        let mut h = vec!["https://a/".to_string()];
-        let mut pos = 0;
-        history_visit(&mut h, &mut pos, "https://a/");
-        assert_eq!((h.len(), pos), (1, 0));
-    }
-
-    #[test]
-    fn history_new_address_drops_forward_entries() {
-        let mut h: Vec<String> = ["A", "B", "C"].iter().map(|s| s.to_string()).collect();
-        let mut pos = 1;
-        history_visit(&mut h, &mut pos, "D");
-        assert_eq!(h, ["A", "B", "D"]);
-        assert_eq!(pos, 2);
-    }
-
-    #[test]
-    fn history_position_stays_inside_after_cut_and_same_address() {
-        // 잘라낸 뒤 현재 주소로 다시 이동해도 위치가 길이를 넘으면 안 된다.
-        let mut h: Vec<String> = ["A", "B", "C"].iter().map(|s| s.to_string()).collect();
-        let mut pos = 2;
-        history_visit(&mut h, &mut pos, "B");
-        assert_eq!(h, ["A", "B", "C", "B"]);
-        assert_eq!(pos, 3);
-        assert_eq!(history_target(h.len(), pos, true), Some(2));
-    }
-
-    #[test]
-    fn history_target_stays_in_range() {
-        assert_eq!(history_target(0, 0, true), None);
-        assert_eq!(history_target(0, 0, false), None);
-        assert_eq!(history_target(3, 0, true), None);
-        assert_eq!(history_target(3, 0, false), Some(1));
-        assert_eq!(history_target(3, 2, false), None);
-        assert_eq!(history_target(3, 2, true), Some(1));
     }
 }
