@@ -11,6 +11,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = "0.26"
 encoding_rs = "0.8"
 wry = "0.58"
+windows = { version = "0.62", features = ["Win32_System_Console"] }
 
 [profile.release]
 opt-level = 3

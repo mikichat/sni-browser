@@ -16,7 +16,7 @@ use wry::raw_window_handle::HasWindowHandle;
 use wry::Rect as WryRect;
 use wry::{
     NewWindowResponse, PageLoadEvent, WebContext, WebView, WebViewBuilder,
-    WebViewBuilderExtWindows,
+    WebViewBuilderExtWindows, WebViewExtWindows,
 };
 
 /// 웹뷰에서 앱으로 보내는 이벤트. `BrowserView::poll_events`로 받는다.
@@ -211,10 +211,12 @@ impl BrowserView {
     }
 
     /// 진행 중인 페이지 로드를 멈춘다.
+    /// 응답 수신 중인 탐색을 끊으려고 WebView2의 `Stop`을 쓴다. `window.stop()`은 문서 안의 로드를 멈추는 보조 호출이다.
     pub fn stop(&self) -> Result<(), String> {
-        self.webview
-            .evaluate_script("window.stop()")
-            .map_err(|e| e.to_string())
+        // 문서가 없는 경우 등 스크립트 실패는 무시하고 WebView2 중지를 시도한다.
+        let _ = self.webview.evaluate_script("window.stop()");
+        // SAFETY: UI 스레드에서 웹뷰가 살아 있는 동안 호출하며, 인자가 없다.
+        unsafe { self.webview.webview().Stop() }.map_err(|e| e.to_string())
     }
 
     /// 웹뷰에 키보드 포커스를 준다.
@@ -293,53 +295,71 @@ fn dedupe(sent: &mut Sent, event: WebEvent) -> Option<WebEvent> {
 fn init_script() -> &'static str {
     r#"
 (function () {
-  // 하위 프레임(iframe)은 주소가 메인 페이지와 달라서 보내지 않는다.
-  if (window.top !== window || !window.ipc) return;
+  // 최상위 프레임만 주소와 제목을 앱에 보낸다. 하위 프레임(iframe)의 키·포커스·누름·전체 화면 메시지는
+  // 부모 프레임으로 올려 보내고, 최상위 프레임이 window.ipc로 앱에 전한다.
+  var isTop = window.top === window;
+  var BRIDGE = 'sni-frame';
+  // 하위 프레임에서 올라올 수 있는 메시지 종류. 주소와 제목은 최상위 프레임만 보내므로 막는다.
+  var RELAYED = ['key', 'focus', 'press', 'fullscreen'];
 
   function send(message) {
     // IPC 실패가 페이지 스크립트를 깨지 않게 한다.
     try {
-      window.ipc.postMessage(JSON.stringify(message));
+      if (isTop) {
+        window.ipc.postMessage(JSON.stringify(message));
+      } else {
+        window.parent.postMessage({ sni: BRIDGE, msg: message }, '*');
+      }
     } catch (e) {}
   }
+
+  // 하위 프레임이 보낸 메시지를 한 단계 위로 올린다. 최상위 프레임에서는 앱으로 보낸다.
+  window.addEventListener('message', function (e) {
+    var d = e.data;
+    if (!d || d.sni !== BRIDGE || !d.msg || e.source === window) return;
+    if (RELAYED.indexOf(d.msg.t) < 0) return;
+    send(d.msg);
+  });
 
   function sendUrl() {
     send({ t: 'url', href: location.href });
   }
 
-  // SPA는 pushState와 replaceState로 주소를 바꾸므로 두 함수를 감싼다.
-  var originalPush = history.pushState;
-  var originalReplace = history.replaceState;
-  history.pushState = function () {
-    var result = originalPush.apply(this, arguments);
-    sendUrl();
-    return result;
-  };
-  history.replaceState = function () {
-    var result = originalReplace.apply(this, arguments);
-    sendUrl();
-    return result;
-  };
+  if (isTop) {
+    // SPA는 pushState와 replaceState로 주소를 바꾸므로 두 함수를 감싼다.
+    var originalPush = history.pushState;
+    var originalReplace = history.replaceState;
+    history.pushState = function () {
+      var result = originalPush.apply(this, arguments);
+      sendUrl();
+      return result;
+    };
+    history.replaceState = function () {
+      var result = originalReplace.apply(this, arguments);
+      sendUrl();
+      return result;
+    };
 
-  window.addEventListener('popstate', sendUrl);
-  window.addEventListener('hashchange', sendUrl);
-  // 유튜브가 yt-navigate-finish를 문서와 창 중 어디서 내는지 확실하지 않아 둘 다 듣는다. 중복은 Rust에서 거른다.
-  document.addEventListener('yt-navigate-finish', sendUrl);
-  window.addEventListener('yt-navigate-finish', sendUrl);
+    window.addEventListener('popstate', sendUrl);
+    window.addEventListener('hashchange', sendUrl);
+    // 유튜브가 yt-navigate-finish를 문서와 창 중 어디서 내는지 확실하지 않아 둘 다 듣는다. 중복은 Rust에서 거른다.
+    document.addEventListener('yt-navigate-finish', sendUrl);
+    window.addEventListener('yt-navigate-finish', sendUrl);
 
-  // 제목은 DOM이 바뀔 때 확인하고, 실제로 바뀐 때만 보낸다.
-  var lastTitle = null;
-  function sendTitle() {
-    if (document.title === lastTitle) return;
-    lastTitle = document.title;
-    send({ t: 'title', title: lastTitle });
+    // 제목은 DOM이 바뀔 때 확인하고, 실제로 바뀐 때만 보낸다.
+    var lastTitle = null;
+    function sendTitle() {
+      if (document.title === lastTitle) return;
+      lastTitle = document.title;
+      send({ t: 'title', title: lastTitle });
+    }
+    new MutationObserver(sendTitle).observe(document, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+    sendTitle();
   }
-  new MutationObserver(sendTitle).observe(document, {
-    childList: true,
-    subtree: true,
-    characterData: true,
-  });
-  sendTitle();
 
   // 페이지에 포커스가 있을 때도 단축키를 앱이 처리하도록 keydown을 보낸다. 처리하는 키는 페이지 동작을 막는다.
   // Esc는 전체 화면 해제 같은 페이지 동작에 쓰이므로 막지 않는다. 주소창에서의 Esc는 앱이 판단한다.
@@ -603,7 +623,7 @@ mod tests {
             "window.ipc.postMessage(JSON.stringify(message))",
             "t: 'url'",
             "t: 'title'",
-            "window.top !== window",
+            "window.top === window",
         ] {
             assert!(script.contains(needle), "스크립트에 {needle}가 없다");
         }
@@ -670,6 +690,19 @@ mod tests {
             "t: 'press'",
             "'fullscreenchange'",
             "t: 'fullscreen'",
+        ] {
+            assert!(script.contains(needle), "스크립트에 {needle}가 없다");
+        }
+    }
+
+    #[test]
+    fn init_script_relays_subframe_messages_to_top() {
+        // 하위 프레임은 부모로 올리고, 최상위 프레임이 앱에 보낸다. 주소와 제목은 올리지 않는다.
+        let script = init_script();
+        for needle in [
+            "window.parent.postMessage({ sni: BRIDGE, msg: message }, '*')",
+            "addEventListener('message'",
+            "RELAYED = ['key', 'focus', 'press', 'fullscreen']",
         ] {
             assert!(script.contains(needle), "스크립트에 {needle}가 없다");
         }

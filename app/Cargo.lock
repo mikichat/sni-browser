@@ -3119,6 +3119,7 @@ dependencies = [
  "image",
  "rustls",
  "webpki-roots 0.26.11",
+ "windows",
  "winresource",
  "wry",
 ]
