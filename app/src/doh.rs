@@ -23,7 +23,13 @@ pub fn build_query(id: u16, name: &str) -> Vec<u8> {
     q
 }
 
-/// Pulls the IPv4 addresses out of a DNS response.
+/// DNS 응답에서 A 레코드의 IPv4 주소를 응답 순서대로 모아 돌려준다.
+///
+/// - 헤더가 맞지 않으면(짧음, id 다름, 응답이 아님, RCODE가 0이 아님) Err다.
+/// - 질의 섹션이 잘렸으면 Err다.
+/// - 답변 섹션이 ANCOUNT만큼 다 읽히기 전에 버퍼가 끝나면 두 경우로 나뉜다.
+///   모은 A 레코드가 없으면 Err("DNS 답변이 잘렸습니다")이고, 있으면 그때까지 모은 주소를 Ok로 돌려준다.
+/// - 답변 섹션을 끝까지 읽었으면 A 레코드가 없어도 Ok(빈 목록)다.
 pub fn parse_answers(buf: &[u8], expect_id: u16) -> Result<Vec<Ipv4Addr>, String> {
     if buf.len() < 12 {
         return Err("DNS 응답이 너무 짧습니다".into());
@@ -51,21 +57,31 @@ pub fn parse_answers(buf: &[u8], expect_id: u16) -> Result<Vec<Ipv4Addr>, String
         }
     }
     let mut out = Vec::new();
+    let mut cut = false;
     for _ in 0..an {
-        p = skip_name(buf, p)?;
+        let Ok(next) = skip_name(buf, p) else {
+            cut = true;
+            break;
+        };
+        p = next;
         if p + 10 > buf.len() {
+            cut = true;
             break;
         }
         let rtype = u16::from_be_bytes([buf[p], buf[p + 1]]);
         let rdlen = u16::from_be_bytes([buf[p + 8], buf[p + 9]]) as usize;
         p += 10;
         if p + rdlen > buf.len() {
+            cut = true;
             break;
         }
         if rtype == 1 && rdlen == 4 {
             out.push(Ipv4Addr::new(buf[p], buf[p + 1], buf[p + 2], buf[p + 3]));
         }
         p += rdlen;
+    }
+    if cut && out.is_empty() {
+        return Err("DNS 답변이 잘렸습니다".into());
     }
     Ok(out)
 }
@@ -192,5 +208,42 @@ mod tests {
         let msg = response(5, 0, &[(1, vec![1, 2, 3, 4])]);
         // 질의 이름 중간(12 + 5 = 17)에서 잘라낸다.
         assert_eq!(parse_answers(&msg[..17], 5).unwrap_err(), "DNS 이름이 잘렸습니다");
+    }
+
+    #[test]
+    fn complete_answers_without_a_are_ok_and_empty() {
+        let msg = response(5, 0, &[(5, vec![4, b'e', b'd', b'g', b'e', 0xC0, 0x0C])]);
+        assert_eq!(parse_answers(&msg, 5).unwrap(), Vec::<Ipv4Addr>::new());
+    }
+
+    #[test]
+    fn answers_cut_before_any_a_record_is_error() {
+        let cname = vec![4, b'e', b'd', b'g', b'e', 0xC0, 0x0C];
+        let msg = response(5, 0, &[(5, cname), (1, vec![1, 2, 3, 4])]);
+        let a_record_len = 16; // 이름 포인터 2 + 고정 필드 10 + rdata 4
+        // A 레코드 경계에서 끊긴 경우와 A 레코드 중간에서 끊긴 경우 모두 Err다.
+        assert_eq!(
+            parse_answers(&msg[..msg.len() - a_record_len], 5).unwrap_err(),
+            "DNS 답변이 잘렸습니다"
+        );
+        assert_eq!(
+            parse_answers(&msg[..msg.len() - 1], 5).unwrap_err(),
+            "DNS 답변이 잘렸습니다"
+        );
+    }
+
+    #[test]
+    fn answers_cut_after_some_a_records_keep_what_was_read() {
+        let msg = response(5, 0, &[(1, vec![1, 2, 3, 4]), (1, vec![5, 6, 7, 8])]);
+        let a_record_len = 16; // 이름 포인터 2 + 고정 필드 10 + rdata 4
+        // 두 번째 A 레코드가 통째로 없거나 중간에서 잘려도 첫 번째 주소는 Ok로 남는다.
+        assert_eq!(
+            parse_answers(&msg[..msg.len() - a_record_len], 5).unwrap(),
+            vec![Ipv4Addr::new(1, 2, 3, 4)]
+        );
+        assert_eq!(
+            parse_answers(&msg[..msg.len() - 1], 5).unwrap(),
+            vec![Ipv4Addr::new(1, 2, 3, 4)]
+        );
     }
 }
