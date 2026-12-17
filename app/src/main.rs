@@ -7,9 +7,11 @@
 // tls.rs의 ring 기본 제공자가 deprecated로 표시되어 있다. tls.rs는 이번 작업 범위 밖이라 여기서 이 경고만 끈다.
 #![allow(deprecated)]
 
+mod dns;
 mod doh;
 mod hello;
 mod html;
+mod proxy;
 mod tls;
 
 use std::net::Ipv4Addr;
