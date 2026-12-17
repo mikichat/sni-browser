@@ -21,3 +21,10 @@
 - 공유 `CARGO_TARGET_DIR`는 워크트리마다 `target/debug/unicorn-https-browser.exe`를 덮어써 실행 검증이 섞인다. 그래서 라운드 2부터는 워커마다 `%TEMP%/sni-targets/<이름>`에 target을 복사해 따로 쓴다.
 - WebView2는 같은 사용자 데이터 폴더를 브라우저 인자가 다른 여러 프로세스가 함께 쓰면 시작에 실패한다. 워커는 `WEBVIEW2_USER_DATA_FOLDER`를 따로 준다.
 - 재생 판정은 `examples/play_check.rs` 하네스가 맡는다. `video.currentTime`이 5초 이상 늘어나면 성공(PLAY_OK)이다.
+
+## 2026-12-18 라운드 3 결과와 라운드 4 결정
+
+- 완료 기준을 통과했다. 앱 본체에서 유튜브 영상(Big Buck Bunny)이 재생되는 것을 deskcrew로 확인했다.
+- deskcrew 백그라운드 입력(게시된 마우스·키 메시지)은 Win32 키 포커스를 옮기지 못한다. egui 주소창을 클릭해도 키가 WebView2로 간다. 웹페이지에서 Ctrl+L을 누르는 경로는 동작한다. `--real`은 사용자 포커스를 빼앗으므로 쓰기 전에 사용자에게 묻는다.
+- 사용자 지시: 설치 프로그램은 Inno Setup으로 만들고 한국어/영어 선택을 넣는다(Inno Setup 6이 사용자 범위에 이미 설치되어 있다). 설치 프로그램을 만들면 바로 설치해 테스트하고, PC 제어 테스트는 항상 deskcrew로 한다.
+- 설치 경로의 exe 이름은 `sni-browser.exe`, 앱 표시 이름은 `SNI Browser`다. 웹뷰 데이터 폴더 `%LOCALAPPDATA%\UnicornHttpsBrowser`는 호환을 위해 그대로 둔다.

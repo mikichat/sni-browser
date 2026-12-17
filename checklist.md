@@ -31,12 +31,26 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 
 ## 라운드 3 — 사용성과 품질 (워커 5개)
 
-- [ ] W1 main.rs/webview.rs: 포커스 전환, 단축키, 전체 화면, 시작 URL 인자, stop/url 사용, dechunk 중복 제거, 로그 패널 토글
-- [ ] W2 README.md/app/CLAUDE.md 갱신
-- [ ] W3 play_check: 다중 URL, 품질 지표, 탐색(seek), 비교 모드
-- [ ] W4 tls.rs/dns.rs: DoH keep-alive 재사용, 부정 캐시, 진행 중 질의 합치기, TTL
-- [ ] W5 릴리스 프로필, 아이콘·버전 정보, scripts/package.ps1
+- [x] W1 main.rs/webview.rs: 포커스 전환, 단축키, 전체 화면, 시작 URL 인자, stop/url 사용, dechunk 중복 제거, 로그 패널 토글
+- [x] W2 README.md/app/CLAUDE.md 갱신
+- [x] W3 play_check: 다중 URL, 품질 지표, 탐색(seek), 비교 모드
+- [x] W4 tls.rs/dns.rs: DoH keep-alive 재사용, 부정 캐시, 진행 중 질의 합치기, TTL
+- [x] W5 릴리스 프로필, 아이콘·버전 정보, scripts/package.ps1
 
-## 라운드 4 이후
+## 라운드 3 결과
+
+- [x] 앱 본체 GUI에서 유튜브 재생 확인(deskcrew 실측: Ctrl+L로 Big Buck Bunny 이동, 영상 장면 진행, googlevideo 연결 SNI 1바이트 분할) — **완료 기준 통과**
+- [ ] deskcrew 백그라운드 클릭으로는 egui 주소창이 키 포커스를 못 가져옴(실제 마우스는 동작)
+
+## 라운드 4 — 설치 프로그램과 마무리 (워커 5개)
+
+- [ ] W1 installer/sni-browser.iss + scripts/build-installer.ps1 (한국어/영어 선택, 바로가기, WebView2 확인)
+- [ ] W2 릴리스 콘솔 창 숨김, 이름 'SNI Browser', 포커스 견고화, iframe 단축키, ■ 검증
+- [ ] W3 proxy 간헐 실패 테스트 근본 수정
+- [ ] W4 README/app/CLAUDE.md 확정
+- [ ] W5 scripts/verify.ps1 회귀 검증
+- [ ] 지휘자: setup.exe 대화형 설치를 deskcrew로 실행(언어 선택 포함), 설치된 앱의 메뉴·버튼 클릭 테스트
+
+## 라운드 5 이후
 
 - [ ] 실사용 테스트에서 나온 문제 수정 (라운드마다 추가)
