@@ -1,0 +1,294 @@
+﻿# 빌드 경고, 테스트, 프록시 HTTP 200, 유튜브 재생 판정을 한 번에 돌려 결과 표와 종료 코드를 내는 회귀 검증 스크립트
+# 사용법: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify.ps1 [-Quick] [-TimeoutSec 180]
+#   -Quick       유튜브 재생 판정(play_check) 단계를 건너뛴다
+#   -TimeoutSec  단계마다 허용하는 시간(초). 넘기면 프로세스 트리를 끈다
+#   CARGO_TARGET_DIR가 설정되어 있으면 그 폴더의 산출물을 쓴다. 상대 경로는 app/ 기준으로 푼다
+param(
+    [switch]$Quick,
+    [int]$TimeoutSec = 180
+)
+$ErrorActionPreference = 'Stop'
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
+
+$root = Split-Path -Parent $PSScriptRoot
+$app = Join-Path $root 'app'
+$exeName = 'unicorn-https-browser.exe'
+$videoUrl = 'https://www.youtube.com/watch?v=jNQXAC9IVRw'
+
+if ($env:CARGO_TARGET_DIR) {
+    $target = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($app, $env:CARGO_TARGET_DIR))
+} else {
+    $target = Join-Path $app 'target'
+}
+$exe = Join-Path $target "debug\$exeName"
+$example = Join-Path $target 'debug\examples\play_check.exe'
+$cargo = (Get-Command cargo -ErrorAction Stop).Source
+$curl = (Get-Command curl.exe -ErrorAction Stop).Source
+
+# 실행 파일은 이 임시 폴더를 현재 디렉터리로 해서 돌린다. 실패가 없으면 지우고, 있으면 로그 확인용으로 남긴다
+$work = Join-Path ([System.IO.Path]::GetTempPath()) ('sni-verify-' + [guid]::NewGuid().ToString('N'))
+$logDir = Join-Path $work 'logs'
+New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+
+$rows = New-Object System.Collections.Generic.List[object]
+
+function Add-Row([string]$Step, [string]$Status, [string]$Detail, [double]$Seconds) {
+    $script:rows.Add([pscustomobject]@{
+        '단계' = $Step
+        '결과' = $Status
+        '시간(초)' = [math]::Round($Seconds, 1)
+        '세부' = $Detail
+    })
+}
+
+function Get-Status([bool]$Ok) {
+    if ($Ok) { return 'PASS' }
+    return 'FAIL'
+}
+
+function Get-Note($Run) {
+    if ($Run.TimedOut) { return "$TimeoutSec 초 제한 시간 초과" }
+    return "종료 코드 $($Run.Code)"
+}
+
+function Stop-Tree([int]$ProcId) {
+    # 자식 프로세스(웹뷰 등)까지 함께 끈다
+    cmd.exe /c "taskkill /PID $ProcId /T /F >nul 2>&1"
+}
+
+function Read-Text([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return '' }
+    $text = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
+    if ($null -eq $text) { return '' }
+    return $text
+}
+
+# 공백이나 cmd 특수 문자가 있는 인자만 따옴표로 감싼다
+function Quote-Arg([string]$Arg) {
+    if ($Arg -eq '' -or $Arg -match '[\s"&|<>^]') { return '"' + $Arg + '"' }
+    return $Arg
+}
+
+# 실행 파일을 cmd로 띄우고 출력을 파일로 보낸다. Start-Process에 리디렉션을 주면 ExitCode가 비어 나와서 cmd 쪽에서 리디렉션한다
+function Start-Logged([string]$File, [string[]]$Arguments, [string]$WorkDir, [string]$OutFile, [string]$ErrFile) {
+    $parts = @(Quote-Arg $File) + @($Arguments | ForEach-Object { Quote-Arg $_ })
+    $cmdLine = ($parts -join ' ') + " >`"$OutFile`" 2>`"$ErrFile`""
+    return Start-Process -FilePath 'cmd.exe' -ArgumentList ('/d /s /c "' + $cmdLine + '"') -WorkingDirectory $WorkDir -WindowStyle Hidden -PassThru
+}
+
+# 실행 파일을 제한 시간 안에 돌리고 종료 코드와 출력을 모은다. 시간을 넘기면 트리를 끄고 TimedOut을 표시한다
+function Invoke-Limited([string]$File, [string[]]$Arguments, [string]$WorkDir, [int]$Seconds) {
+    $id = [guid]::NewGuid().ToString('N')
+    $outFile = Join-Path $logDir "$id.out.txt"
+    $errFile = Join-Path $logDir "$id.err.txt"
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $p = Start-Logged $File $Arguments $WorkDir $outFile $errFile
+    $timedOut = -not $p.WaitForExit($Seconds * 1000)
+    if ($timedOut) {
+        Stop-Tree $p.Id
+        $p.WaitForExit(5000) | Out-Null
+    }
+    $sw.Stop()
+    $code = -1
+    if (-not $timedOut) { $code = $p.ExitCode }
+    [pscustomobject]@{
+        Code = $code
+        TimedOut = $timedOut
+        Out = Read-Text $outFile
+        Err = Read-Text $errFile
+        Seconds = $sw.Elapsed.TotalSeconds
+    }
+}
+
+# 컴파일러 경고 줄만 센다. 요약 줄(generated N warnings)과 build failed 줄은 뺀다
+function Count-Warnings([string]$Text) {
+    $count = 0
+    foreach ($line in ($Text -split '\r?\n')) {
+        if ($line -match '^warning(\[[^\]]+\])?: ' -and $line -notmatch 'generated \d+ warning|build failed') { $count++ }
+    }
+    return $count
+}
+
+# 테스트 바이너리마다 나오는 test result 줄을 모두 더한다
+function Sum-Tests([string]$Text) {
+    $blocks = 0; $passed = 0; $failed = 0; $ignored = 0
+    foreach ($m in [regex]::Matches($Text, 'test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored')) {
+        $blocks++
+        $passed += [int]$m.Groups[1].Value
+        $failed += [int]$m.Groups[2].Value
+        $ignored += [int]$m.Groups[3].Value
+    }
+    [pscustomobject]@{ Blocks = $blocks; Passed = $passed; Failed = $failed; Ignored = $ignored }
+}
+
+function Find-Line([string]$Text, [string]$Pattern) {
+    return ($Text -split '\r?\n' | Where-Object { $_ -match $Pattern } | Select-Object -First 1)
+}
+
+function Test-Port([int]$Port) {
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $client.Connect('127.0.0.1', $Port)
+        return $true
+    } catch {
+        return $false
+    } finally {
+        $client.Dispose()
+    }
+}
+
+function Format-Sec($Value) {
+    if ($null -eq $Value) { return '-' }
+    return ([double]$Value).ToString('0.00', [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+$buildOk = $false
+$examplesOk = $false
+
+try {
+    # 1. 앱 빌드와 경고 집계
+    Write-Host '[1/6] cargo build (app/)'
+    $run = Invoke-Limited $cargo @('build') $app $TimeoutSec
+    $buildOk = ($run.Code -eq 0 -and -not $run.TimedOut)
+    if ($buildOk) {
+        $warn = Count-Warnings ($run.Out + "`n" + $run.Err)
+        $detail = "경고 $warn 건"
+    } else {
+        $detail = Get-Note $run
+    }
+    Add-Row 'cargo build' (Get-Status $buildOk) $detail $run.Seconds
+
+    # 2. 예제 빌드(play_check 포함)
+    Write-Host '[2/6] cargo build --examples'
+    $run = Invoke-Limited $cargo @('build', '--examples') $app $TimeoutSec
+    $examplesOk = ($run.Code -eq 0 -and -not $run.TimedOut)
+    if ($examplesOk) {
+        $warn = Count-Warnings ($run.Out + "`n" + $run.Err)
+        $detail = "경고 $warn 건"
+    } else {
+        $detail = Get-Note $run
+    }
+    Add-Row 'cargo build --examples' (Get-Status $examplesOk) $detail $run.Seconds
+
+    # 3. 테스트 통과, 실패, 무시 수 파싱
+    Write-Host '[3/6] cargo test'
+    $run = Invoke-Limited $cargo @('test') $app $TimeoutSec
+    $tests = Sum-Tests ($run.Out + "`n" + $run.Err)
+    $testOk = ($run.Code -eq 0 -and -not $run.TimedOut -and $tests.Blocks -gt 0 -and $tests.Failed -eq 0)
+    if ($run.TimedOut) {
+        $detail = Get-Note $run
+    } elseif ($tests.Blocks -eq 0) {
+        $detail = "테스트 결과 줄이 없다 · 종료 코드 $($run.Code)"
+    } else {
+        $detail = "통과 $($tests.Passed) · 실패 $($tests.Failed) · 무시 $($tests.Ignored)"
+        if ($run.Code -ne 0) { $detail += " · 종료 코드 $($run.Code)" }
+    }
+    Add-Row 'cargo test' (Get-Status $testOk) $detail $run.Seconds
+
+    # 4. 자체 진단: 임시 폴더에서 --selftest www.youtube.com 이 OK로 끝나는지 본다
+    Write-Host '[4/6] exe --selftest www.youtube.com'
+    if (-not $buildOk) {
+        Add-Row '--selftest www.youtube.com' 'SKIP' '빌드 실패로 건너뜀' 0
+    } else {
+        $run = Invoke-Limited $exe @('--selftest', 'www.youtube.com') $work $TimeoutSec
+        $okLine = Find-Line $run.Out '^OK '
+        $failLine = Find-Line $run.Out '^FAIL '
+        if ($okLine) {
+            Add-Row '--selftest www.youtube.com' 'PASS' $okLine.Substring(3) $run.Seconds
+        } elseif ($failLine) {
+            Add-Row '--selftest www.youtube.com' 'FAIL' $failLine.Substring(5) $run.Seconds
+        } else {
+            Add-Row '--selftest www.youtube.com' 'FAIL' (Get-Note $run) $run.Seconds
+        }
+    }
+
+    # 5. 프록시 스모크: 빈 포트에 --proxy-only를 띄우고 curl.exe로 HTTP 200을 확인한 뒤 프로세스를 끈다
+    Write-Host '[5/6] exe --proxy-only (빈 포트) + curl.exe -x'
+    if (-not $buildOk) {
+        Add-Row 'curl -x 프록시 HTTP 200' 'SKIP' '빌드 실패로 건너뜀' 0
+    } else {
+        $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $listener.Start()
+        $port = $listener.LocalEndpoint.Port
+        $listener.Stop()
+
+        $proxy = Start-Logged $exe @('--proxy-only', "$port") $work (Join-Path $logDir 'proxy.out.txt') (Join-Path $logDir 'proxy.err.txt')
+        $stepOk = $false
+        $stepDetail = ''
+        $stepSec = 0.0
+        try {
+            $ready = $false
+            $deadline = (Get-Date).AddSeconds($TimeoutSec)
+            while (-not $ready -and -not $proxy.HasExited -and (Get-Date) -lt $deadline) {
+                $ready = Test-Port $port
+                if (-not $ready) { Start-Sleep -Milliseconds 200 }
+            }
+            if ($ready) {
+                $run = Invoke-Limited $curl @('-s', '-x', "http://127.0.0.1:$port", 'https://www.youtube.com/', '-o', 'NUL', '-w', '%{http_code}', '--max-time', '60') $work $TimeoutSec
+                $code = $run.Out.Trim()
+                $stepOk = ($code -eq '200' -and -not $run.TimedOut)
+                $stepDetail = "HTTP $code (포트 $port)"
+                if ($run.TimedOut) { $stepDetail = Get-Note $run }
+                $stepSec = $run.Seconds
+            } else {
+                $stepDetail = "프록시 포트 $port 가 열리지 않았다"
+            }
+        } finally {
+            if (-not $proxy.HasExited) { Stop-Tree $proxy.Id }
+            $proxy.WaitForExit(5000) | Out-Null
+        }
+        if ($proxy.HasExited) {
+            $stepDetail += ' · 프록시 종료 확인'
+        } else {
+            $stepDetail += ' · 프록시 종료 실패'
+            $stepOk = $false
+        }
+        Add-Row 'curl -x 프록시 HTTP 200' (Get-Status $stepOk) $stepDetail $stepSec
+    }
+
+    # 6. 유튜브 재생 판정(play_check). -Quick이면 생략한다
+    Write-Host '[6/6] examples play_check (유튜브 재생 판정)'
+    if ($Quick) {
+        Add-Row 'play_check 재생' 'SKIP' '-Quick 으로 생략' 0
+    } elseif (-not $examplesOk) {
+        Add-Row 'play_check 재생' 'SKIP' '예제 빌드 실패로 건너뜀' 0
+    } else {
+        $prevWv2 = $env:WEBVIEW2_USER_DATA_FOLDER
+        $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $work 'webview2'
+        try {
+            $run = Invoke-Limited $example @($videoUrl, '--proxy', '--play-secs', '5') $work $TimeoutSec
+        } finally {
+            $env:WEBVIEW2_USER_DATA_FOLDER = $prevWv2
+        }
+        if ($run.TimedOut) {
+            Add-Row 'play_check 재생' 'FAIL' (Get-Note $run) $run.Seconds
+        } else {
+            $resultLine = Find-Line $run.Out '^RESULT_JSON '
+            if (-not $resultLine) {
+                Add-Row 'play_check 재생' 'FAIL' "RESULT_JSON 줄이 없다 · 종료 코드 $($run.Code)" $run.Seconds
+            } else {
+                $json = $resultLine.Substring(12) | ConvertFrom-Json
+                $item = $json.runs[0]
+                $playOk = ($item.verdict -eq 'PLAY_OK' -and $run.Code -eq 0)
+                $detail = "$($item.verdict) · 재생 시작 $(Format-Sec $item.play_start)초 · 현재 $(Format-Sec $item.current_time)초"
+                if (-not $playOk) { $detail += " · $($item.reason)" }
+                Add-Row 'play_check 재생' (Get-Status $playOk) $detail $run.Seconds
+            }
+        }
+    }
+} catch {
+    Add-Row '스크립트 오류' 'FAIL' $_.Exception.Message 0
+}
+
+Write-Host ''
+Write-Host '=== 검증 결과 ==='
+$rows | Format-Table -AutoSize -Wrap
+
+$failCount = @($rows | Where-Object { $_.'결과' -eq 'FAIL' }).Count
+if ($failCount -gt 0) {
+    Write-Host "실패 $failCount 단계. 로그 폴더는 남겨 둔다: $work"
+    exit 1
+}
+Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+Write-Host '모든 단계 통과.'
+exit 0
