@@ -1,14 +1,15 @@
 //! Finds the server name (SNI) inside a TLS ClientHello so the handshake bytes
 //! can be split in the middle of the host name.
 //!
-//! What the original engine filters on (observed in UnicornHTTPS-core.dll):
-//! payload[0] == 22 (0x16 handshake), payload[1] == 3, payload[2] in 0..=3,
-//! payload[5] == 1 (ClientHello).
+//! The original engine's HTTPS filter (WinDivert, see MECHANICS.md) matches:
+//! payload[0] == 22 (0x16 handshake), payload[1] == 3 (SSL/TLS major version),
+//! payload[2] in 0..=3 (record version minor), payload[5] == 1 (ClientHello).
+//! `find_sni` applies the same checks to the buffer it is given.
 
 /// Returns (byte offset of the host name inside `buf`, length of the host name).
 pub fn find_sni(buf: &[u8]) -> Option<(usize, usize)> {
     // Record header: type(1) version(2) length(2)
-    if buf.len() < 5 || buf[0] != 0x16 || buf[1] != 0x03 {
+    if buf.len() < 5 || buf[0] != 0x16 || buf[1] != 0x03 || buf[2] > 0x03 {
         return None;
     }
     let hs = 5; // handshake header starts after the record header
@@ -63,4 +64,75 @@ pub fn find_sni(buf: &[u8]) -> Option<(usize, usize)> {
         p += elen;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tls::build_config;
+    use rustls::pki_types::ServerName;
+    use rustls::ClientConnection;
+
+    /// rustls로 실제 ClientHello 바이트를 만든다. 서버에 연결하지 않고 write_tls로 꺼낸다.
+    fn client_hello(host: &str) -> Vec<u8> {
+        let name = ServerName::try_from(host.to_string()).unwrap();
+        let mut conn = ClientConnection::new(build_config(), name).unwrap();
+        let mut out = Vec::new();
+        conn.write_tls(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn finds_offset_and_length_of_host_name() {
+        let hello = client_hello("www.youtube.com");
+        let (at, len) = find_sni(&hello).expect("SNI가 있어야 합니다");
+        assert_eq!(hello[0], 0x16);
+        assert_eq!(len, "www.youtube.com".len());
+        assert_eq!(&hello[at..at + len], b"www.youtube.com");
+        assert_eq!(crate::tls::find_sub(&hello, b"www.youtube.com"), Some(at));
+        // 확장 구조: type(0000) len(2) list_len(2) name_type(00) name_len(2) name
+        assert_eq!(&hello[at - 9..at - 7], &[0x00, 0x00]); // extension type
+        assert_eq!(&hello[at - 7..at - 5], &[0x00, 0x14]); // extension data length = 20
+        assert_eq!(&hello[at - 5..at - 3], &[0x00, 0x12]); // server name list length = 18
+        assert_eq!(hello[at - 3], 0x00); // name_type = host_name
+        assert_eq!(&hello[at - 2..at], &[0x00, 0x0f]); // name_len = 15
+    }
+
+    #[test]
+    fn truncated_buffers_return_none_until_name_is_complete() {
+        let hello = client_hello("www.youtube.com");
+        let (at, len) = find_sni(&hello).unwrap();
+        for n in 0..hello.len() {
+            let got = find_sni(&hello[..n]);
+            if n < at + len {
+                assert_eq!(got, None, "버퍼 길이 {n}");
+            } else {
+                assert_eq!(got, Some((at, len)), "버퍼 길이 {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_other_record_types_and_versions() {
+        let hello = client_hello("www.youtube.com");
+        let mut app_data = hello.clone();
+        app_data[0] = 0x17; // application data record
+        assert_eq!(find_sni(&app_data), None);
+        let mut server_hello = hello.clone();
+        server_hello[5] = 0x02; // ServerHello handshake message
+        assert_eq!(find_sni(&server_hello), None);
+        let mut bad_major = hello.clone();
+        bad_major[1] = 0x02;
+        assert_eq!(find_sni(&bad_major), None);
+        let mut bad_minor = hello.clone();
+        bad_minor[2] = 0x04;
+        assert_eq!(find_sni(&bad_minor), None);
+    }
+
+    #[test]
+    fn none_without_sni() {
+        // IP 주소로 연결하면 rustls는 SNI 확장을 넣지 않는다.
+        let hello = client_hello("1.1.1.1");
+        assert_eq!(find_sni(&hello), None);
+    }
 }
