@@ -258,10 +258,8 @@ fn framing(head: &[u8]) -> (Option<usize>, bool) {
 fn walk_chunks(body: &[u8], mut sink: impl FnMut(&[u8])) -> Option<()> {
     let mut p = 0;
     loop {
-        let eol = find_sub(&body[p..], b"\r\n")?;
-        let size_line = std::str::from_utf8(&body[p..p + eol]).ok()?;
-        let size = usize::from_str_radix(size_line.split(';').next()?.trim(), 16).ok()?;
-        p += eol + 2;
+        let (size, line_len) = chunk_size_line(&body[p..])?;
+        p += line_len;
         if size == 0 {
             // 트레일러 헤더 줄이 있을 수 있다. 빈 줄이 와야 끝이다.
             loop {
@@ -279,6 +277,41 @@ fn walk_chunks(body: &[u8], mut sink: impl FnMut(&[u8])) -> Option<()> {
         sink(&body[p..end]);
         p = end + 2;
     }
+}
+
+/// 청크 전송 인코딩 본문을 풀어 데이터만 돌려준다.
+/// 끝나지 않은 마지막 청크는 받은 만큼만 붙이고, 첫 청크 줄을 읽지 못하면 본문을 그대로 돌려준다.
+/// 응답 헤더에 chunked가 있는지는 호출하는 쪽이 먼저 확인해야 한다.
+/// `walk_chunks`와 달리 깨진 본문에서도 값을 돌려주는 느슨한 버전이다. main.rs의 `dechunk`를 대체할 함수다.
+#[allow(dead_code)] // 다음 라운드에 main.rs 중복을 이 함수로 바꾸기 전까지는 테스트에서만 쓴다.
+pub fn dechunk(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut p = 0;
+    while p < body.len() {
+        let Some((size, line_len)) = chunk_size_line(&body[p..]) else {
+            return if p == 0 { body.to_vec() } else { out };
+        };
+        p += line_len;
+        if size == 0 {
+            break;
+        }
+        let end = p.saturating_add(size);
+        if end > body.len() {
+            out.extend_from_slice(&body[p..]);
+            break;
+        }
+        out.extend_from_slice(&body[p..end]);
+        p = end + 2;
+    }
+    out
+}
+
+/// 청크 크기 줄(`16진수[;확장]\r\n`)을 읽는다. (크기, CRLF를 포함한 줄 길이)를 돌려준다.
+fn chunk_size_line(data: &[u8]) -> Option<(usize, usize)> {
+    let eol = find_sub(data, b"\r\n")?;
+    let line = std::str::from_utf8(&data[..eol]).ok()?;
+    let size = usize::from_str_radix(line.split(';').next()?.trim(), 16).ok()?;
+    Some((size, eol + 2))
 }
 
 fn trim_cr(b: &[u8]) -> &[u8] {
@@ -468,6 +501,42 @@ mod tests {
         assert!(walk_chunks(b"zz\r\nabc\r\n0\r\n\r\n", |_| {}).is_none());
         assert!(walk_chunks(b"ffffffffffffffff\r\nabc", |_| {}).is_none());
         assert!(walk_chunks(b"", |_| {}).is_none());
+    }
+
+    #[test]
+    fn dechunk_joins_chunks_and_skips_extensions() {
+        assert_eq!(dechunk(b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"), b"hello world");
+    }
+
+    #[test]
+    fn dechunk_stops_at_zero_chunk_and_ignores_trailer() {
+        assert_eq!(dechunk(b"3\r\nabc\r\n0\r\nX-Trailer: 1\r\n\r\ntail"), b"abc");
+    }
+
+    #[test]
+    fn dechunk_keeps_received_part_of_unfinished_chunk() {
+        assert_eq!(dechunk(b"3\r\nabc\r\n5\r\nde"), b"abcde");
+    }
+
+    #[test]
+    fn dechunk_keeps_data_so_far_when_later_size_line_is_broken() {
+        assert_eq!(dechunk(b"3\r\nabc\r\nzz\r\nxyz"), b"abc");
+    }
+
+    #[test]
+    fn dechunk_keeps_body_when_first_line_is_not_hex() {
+        let body = b"<html>not framed</html>";
+        assert_eq!(dechunk(body), body.to_vec());
+    }
+
+    #[test]
+    fn dechunk_huge_size_does_not_overflow() {
+        assert_eq!(dechunk(b"ffffffffffffffff\r\nabc"), b"abc");
+    }
+
+    #[test]
+    fn dechunk_empty_body_is_empty() {
+        assert!(dechunk(b"").is_empty());
     }
 
     #[test]
