@@ -1,0 +1,13 @@
+# 빌드 산출물
+app/target/
+
+# 상용 프로그램 분석 자료 (공개 제외)
+investigation.cany/
+
+# Craft Anything 대화 기록·로그 (로컬 경로 포함, 공개 제외)
+transcript.json
+feed.json
+build-activity.log
+usage.json
+inbox/
+pinned/

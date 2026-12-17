@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "values": [
+    { "name": "win_divert_https_filter", "group": "packet_filter", "value": "tcp and outbound and !loopback and !impostor and tcp.DstPort == 443 and (tcp.PayloadLength > 6 and tcp.Payload[0] == 22 and tcp.Payload[1] == 3 and (tcp.Payload[2] == 0 or tcp.Payload[2] == 1 or tcp.Payload[2] == 2 or tcp.Payload[2] == 3) and tcp.Payload[5] == 1)", "unit": "filter string", "source": "UnicornHTTPS-core.dll .rdata 0x1800c55b0 via StartHTTPSFiltering 0x18000af30 (ev_6da5b8f7, ev_45732453)" },
+    { "name": "win_divert_http_filter", "group": "packet_filter", "value": "tcp and outbound and !loopback and !impostor and tcp.DstPort == 80 and tcp.PayloadLength != 0", "unit": "filter string", "source": "UnicornHTTPS-core.dll .rdata 0x1800c5730 via StartHTTPFiltering 0x18000b2d0 (ev_6da5b8f7)" },
+    { "name": "win_divert_dns_filter", "group": "packet_filter", "value": "udp and !loopback and (udp.DstPort==53 or udp.SrcPort==53)", "unit": "filter string", "source": "UnicornHTTPS-core.dll .rdata 0x1800c5260 via sub_180006d90 (ev_b5912071)" },
+    { "name": "tls_record_handshake_byte", "group": "tls", "value": 22, "unit": "byte", "source": "HTTPS filter string tcp.Payload[0] == 22 (ev_6da5b8f7)" },
+    { "name": "tls_record_version_major", "group": "tls", "value": 3, "unit": "byte", "source": "HTTPS filter string tcp.Payload[1] == 3 (ev_6da5b8f7)" },
+    { "name": "tls_handshake_client_hello", "group": "tls", "value": 1, "unit": "byte", "source": "HTTPS filter string tcp.Payload[5] == 1 (ev_6da5b8f7)" },
+    { "name": "tls_min_payload_len", "group": "tls", "value": 7, "unit": "bytes", "source": "filter requires tcp.PayloadLength > 6 (ev_6da5b8f7)" },
+    { "name": "windivert_recv_buffer", "group": "engine", "value": 1024, "unit": "bytes", "source": "WinDivertRecv(...,0x400,...) in FUN_180007660 0x180007660 (ev_6d3b43fb)" },
+    { "name": "flow_hash_offset_basis", "group": "engine", "value": "0xcbf29ce484222325", "unit": "u64", "source": "FNV-1a 64 offset basis in FUN_180008180 0x180008180 (ev_2e91bee2)" },
+    { "name": "flow_hash_prime", "group": "engine", "value": "0x100000001b3", "unit": "u64", "source": "FNV-1a 64 prime in FUN_180008180 0x180008180 (ev_2e91bee2)" },
+    { "name": "dns_filter_config_const", "group": "dns", "value": 10, "unit": "unknown", "source": "written to filter +0x80 in StartDNSFiltering 0x18000b660 (ev_af78bf59)" },
+    { "name": "flow_attempt_rotation", "group": "engine", "value": "(last + 1) % n", "unit": "index", "source": "FUN_180007ca0 0x180007ca0 (ev_21ce2d23)" },
+    { "name": "timestamp_shift", "group": "engine", "value": 23, "unit": "bits", "source": "QueryPerformanceCounter() >> 23 in FUN_180007ca0 0x180007ca0 (ev_21ce2d23)" },
+    { "name": "timestamp_tick_seconds", "group": "engine", "value": 0.84, "unit": "seconds", "estimated": true },
+    { "name": "sni_split_inside_hostname", "group": "rebuild_design", "value": 1, "unit": "bytes into the SNI host name", "estimated": true },
+    { "name": "sni_fragment_chunk_size", "group": "rebuild_design", "value": 64, "unit": "bytes", "estimated": true },
+    { "name": "sni_tcp_nodelay", "group": "rebuild_design", "value": true, "unit": "bool", "estimated": true },
+    { "name": "doh_endpoint", "group": "rebuild_design", "value": "https://1.1.1.1/dns-query", "unit": "url", "estimated": true },
+    { "name": "doh_content_type", "group": "rebuild_design", "value": "application/dns-message", "unit": "mime", "estimated": true }
+  ]
+}
