@@ -16,7 +16,7 @@
    orca orchestration worker-start --environment local --spec-file <task>.md --worktree current --agent claude --model claude-haiku-5-5
    ```
 4. 모든 워커는 한 번의 셸 명령으로 동시에 시작한다(`orca skills get orchestration --reference references/parallel-start.md`의 POSIX 형식 사용). 시작 후 턴을 종료하고 Orca가 깨워줄 때까지 폴링하지 않는다.
-5. 이 폴더는 git 저장소가 아니므로 워커는 모두 `--worktree current`를 공유한다. 따라서 각 Task 스펙에 **수정 가능한 파일 범위를 서로 겹치지 않게** 명시한다.
+5. 코드를 수정하는 워커는 `--worktree new-child --name <이름>`으로 각자 브랜치에서 작업하고 커밋하며(푸시 금지), 지휘자가 병합해 푸시한다. 읽기 전용 워커는 `--worktree current`를 쓴다. 어느 경우든 각 Task 스펙에 **수정 가능한 파일 범위를 서로 겹치지 않게** 명시한다. 진행 상황은 `checklist.md`, 결정은 `context-notes.md`에 기록한다.
 6. 각 Task 스펙은 자기완결적으로 작성한다: 목표, 변경 내용, 제약, 수정 가능 파일, 완료 증거, 산출물.
 7. 모든 워커가 `worker_done`으로 정산되면 지휘자가 결과를 통합·검증하고 Task별로(결과, 증거, 남은 블로커) 사용자에게 보고한다.
 

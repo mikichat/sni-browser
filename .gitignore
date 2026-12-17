@@ -11,3 +11,4 @@ build-activity.log
 usage.json
 inbox/
 pinned/
+.serena/
