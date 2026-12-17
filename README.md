@@ -16,7 +16,7 @@ UI는 eframe/egui 0.29, 웹뷰는 wry 0.58, TLS는 rustls 0.23을 쓴다.
  앱 내부 프록시 127.0.0.1:<포트>            (proxy.rs)
         │
         ├─ 이름 해석                          (dns.rs)
-        │    캐시(5분) → DoH 1.1.1.1 → 1.0.0.1 → 8.8.8.8 → 시스템 DNS
+        │    캐시(TTL 30초~5분, 실패 30초) → DoH 1.1.1.1 → 1.0.0.1 → 8.8.8.8 → 시스템 DNS
         │    DoH 질의는 앱이 서버 IP:443에 직접 TLS로 연결한다(분할 없음).
         │
         ├─ CONNECT host:443
@@ -32,19 +32,51 @@ UI는 eframe/egui 0.29, 웹뷰는 wry 0.58, TLS는 rustls 0.23을 쓴다.
 ## 기능
 
 - **SNI 쪼개기**: ClientHello의 서버 이름 한가운데를 TCP 조각 경계로 쪼갠다. 첫 조각에는 이름의 1바이트만 실린다.
-- **암호화 DNS (DoH)**: `1.1.1.1`, `1.0.0.1`, `8.8.8.8` 순서로 DoH 질의를 보낸다. 모두 실패하면 시스템 DNS를 쓴다. 결과는 5분 동안 캐시한다.
+- **암호화 DNS (DoH)**: `1.1.1.1`, `1.0.0.1`, `8.8.8.8` 순서로 DoH 질의를 보낸다. 모두 실패하면 시스템 DNS를 쓴다. 성공한 결과는 응답 TTL(30초~5분) 동안, 실패한 결과는 30초 동안 캐시한다. DoH 연결은 쉬는 연결을 최대 4개까지 두고, 같은 서버 IP로 가는 다음 질의에 재사용한다.
 - **WebView2 본문**: 페이지 렌더링, JavaScript, 미디어 재생을 WebView2가 맡는다. 자동재생 정책을 풀어 사용자 클릭 없이도 영상이 재생된다.
-- **패킷 처리 기록**: 프록시의 연결마다 해석 방식, 첫 전송 크기, 분할 사유, 조각 수를 하단 패널에 남긴다. 최근 400줄만 유지한다.
+- **단축키**: 주소창 포커스, 뒤로·앞으로, 새로고침, 입력 취소를 키보드로 한다. 아래 표를 본다.
+- **전체 화면**: 페이지가 전체 화면을 켜면 창도 전체 화면이 되고, 툴바와 기록 패널을 숨긴다.
+- **시작 주소**: 명령줄 인자로 처음 여는 주소를 정한다.
+- **패킷 처리 기록**: 프록시의 연결마다 해석 방식, 첫 전송 크기, 분할 사유, 조각 수를 하단 패널에 남긴다. 최근 400줄만 유지하며, 패널은 접었다 펼 수 있다.
 
 두 옵션(SNI 쪼개기, 암호화 DNS)은 화면의 체크박스로 켜고 끈다. 기본값은 둘 다 켜짐이다. 바꾼 값은 이후 새로 여는 연결부터 적용된다.
 
-## 화면 구성
+## 사용법
+
+### 실행
+
+```bash
+unicorn-https-browser.exe                        # 유튜브 메인 페이지를 연다
+unicorn-https-browser.exe https://example.com/   # 주어진 주소를 연다
+```
+
+- 첫 번째 명령줄 인자가 `http://` 또는 `https://`로 시작해야 시작 주소로 쓴다. 그 밖의 인자이면 기본 주소를 연다.
+- 주소창에 주소를 넣고 Enter를 누르거나 "이동"을 누른다. 스킴이 없으면 `https://`를 붙인다.
+
+### 단축키
+
+| 키 | 동작 |
+|---|---|
+| Ctrl+L, F6 | 주소창으로 포커스를 옮기고 주소 전체를 고른다 |
+| Alt+←, Alt+→ | 뒤로 가기, 앞으로 가기 |
+| F5, Ctrl+R | 새로고침 |
+| Esc | 주소창에서 입력 중이면 입력을 버리고 현재 페이지 주소로 되돌린 뒤 페이지로 포커스를 준다. 그 밖에는 앱이 처리하지 않는다 |
+
+- 단축키는 주소창에 포커스가 있을 때와 페이지에 포커스가 있을 때 모두 같다.
+- Shift가 함께 눌리면 단축키가 아니다.
+- Esc는 로드를 멈추지 않는다. 로드를 멈추려면 툴바의 ■ 버튼을 누른다.
+
+### 전체 화면
+
+유튜브 플레이어의 전체 화면 버튼이나 f 키로 전체 화면을 켜면 창도 전체 화면이 되고 툴바와 기록 패널이 숨는다. 앱은 f 키를 따로 받지 않고, 페이지가 전체 화면을 켰다는 사실만 감지한다. 전체 화면이 꺼지면 툴바가 다시 보인다.
+
+### 화면 구성
 
 - **상단 첫 줄**: ◀(뒤로), ▶(앞으로), ⟳(새로고침), ■(중지) 버튼과 페이지 제목이 있다. ■는 페이지에서 `window.stop()`을 실행하고 "불러오는 중" 표시를 끈다.
-- **상단 둘째 줄**: 주소 입력창과 "이동" 버튼이 있다. 입력창에서 Enter를 눌러도 이동한다. 스킴이 없으면 `https://`를 붙인다. 처음 여는 주소는 `https://www.youtube.com/`다.
+- **상단 둘째 줄**: 주소 입력창과 "이동" 버튼이 있다. 입력창에서 Enter를 눌러도 이동한다.
 - **상단 셋째 줄**: "SNI 쪼개기"와 "암호화 DNS (DoH)" 체크박스가 있다.
 - **본문 영역**: WebView2 웹뷰가 이 영역을 채운다. 주소창은 웹뷰의 주소 변경을 따라간다. 입력 중에는 덮어쓰지 않는다.
-- **하단 패널**: "패킷 처리 기록"을 보여 주며, "지우기" 버튼으로 비운다.
+- **하단 패널**: "패킷 처리 기록"을 보여 준다. "지우기"로 비우고, "접기"와 "펼치기"로 패널을 접고 편다. 기본은 펼친 상태다.
 
 창은 1120×760으로 열리고 최소 크기는 720×480이다. 다음 동작도 있다.
 
@@ -53,63 +85,36 @@ UI는 eframe/egui 0.29, 웹뷰는 wry 0.58, TLS는 rustls 0.23을 쓴다.
 - SPA의 주소 변경(`pushState`, `replaceState`, `popstate`, `hashchange`, `yt-navigate-finish`)을 감지해 주소창과 제목을 갱신한다.
 - 웹뷰 사용자 데이터는 `%LOCALAPPDATA%\UnicornHttpsBrowser\WebView2`에 둔다.
 
-## SNI 분할 동작 원리
+## 설치
 
-### 1. ClientHello에서 SNI 찾기 (`app/src/hello.rs`)
+### 설치 프로그램 사용법
 
-`find_sni()`는 첫 TLS 레코드를 따라가 server_name 확장의 호스트명 위치와 길이를 찾는다.
+1. `dist/sni-browser-<버전>-setup.exe`를 실행한다.
+2. 설치 언어로 한국어 또는 영어를 고른다.
+3. 시작 메뉴와 바탕화면에 바로가기가 만들어진다.
 
-1. 레코드 타입이 핸드셰이크(`0x16`)이고 주 버전이 `0x03`인지 확인한다. 핸드셰이크 타입이 ClientHello(`0x01`)인지도 본다.
-2. `client_version`, `random`, `session_id`, `cipher_suites`, `compression_methods`를 길이 필드만큼 건너뛴다.
-3. 확장 목록에서 타입 `0x0000`(server_name)을 찾아 `name_type == 0`인 호스트명의 위치를 돌려준다.
+앱 본문은 WebView2 런타임이 있어야 보인다. 설치 중에 WebView2 런타임을 확인한다. 런타임이 없으면 웹뷰 생성에 실패하고 본문 자리에 오류 문구가 나온다.
 
-길이 필드가 버퍼를 넘거나 server_name 확장이 없으면 `None`을 돌려주고, 그때는 나누지 않는다.
+### 제거
 
-### 2. 분할 계획과 전송 (`app/src/tls.rs`의 `split_plan`, `send_first_flight`)
+Windows 설정 > 앱 > 설치된 앱(또는 제어판 > 프로그램 및 기능)에서 SNI Browser를 고르고 제거한다. 제거 후에도 `%LOCALAPPDATA%\UnicornHttpsBrowser\WebView2`(웹뷰 사용자 데이터)는 남을 수 있다. 완전히 지우려면 직접 지운다.
 
-| 항목 | 값 | 설명 |
-|---|---|---|
-| `SNI_HEAD_BYTES` | 1 | 첫 조각은 호스트명 시작 위치에서 1바이트 뒤까지다 |
-| `CHUNK` | 64 | 나머지는 64바이트 단위로 자른다 |
-| 조각 사이 대기 | 2ms | 마지막 조각 뒤에는 쉬지 않는다 |
-| `TCP_NODELAY` | 켜짐 | 조각이 따로 나가도록 한다 |
+### 직접 빌드
 
-- 조각 수는 `1 + ceil((ClientHello 길이 − (SNI 시작 + 1)) / 64)`다. 예를 들어 307바이트이고 SNI가 111번 위치이면 5조각이다.
-- 옵션이 꺼져 있거나 SNI를 찾지 못하면 한 번에 보낸다.
-- 분할은 프록시 CONNECT 터널의 첫 TLS 레코드와 `--selftest` 경로의 ClientHello에만 적용한다. DoH 연결과 평문 HTTP는 나누지 않는다.
-- 위 값들은 이 프로젝트가 정한 값이다. 원본에서 확인한 값이 아니다.
+필요한 것은 Rust stable(MSVC), PowerShell이다. 설치 프로그램을 만들려면 Inno Setup 6도 필요하다.
 
-### 3. 실측 로그 예
+```powershell
+# 1. 릴리스 exe와 배포 zip: dist/sni-browser-<버전>-win-x64.zip
+powershell -ExecutionPolicy Bypass -File scripts/package.ps1
 
-`play_check`로 유튜브를 열었을 때 googlevideo 연결 하나의 프록시 로그다. 첫 조각에 SNI 1바이트만 실렸다.
-
-```text
-[proxy] [127.0.0.1:57014] rr14---sn-n3cgv5qc5oq-bh2d6.googlevideo.com:443 → 58.123.220.161 (DoH), 첫 전송 1825바이트 · 서버 이름 510번 위치, 첫 조각에 SNI 1바이트 노출 · 22조각
+# 2. 설치 프로그램: dist/sni-browser-<버전>-setup.exe (Inno Setup 6 필요)
+powershell -ExecutionPolicy Bypass -File scripts/build-installer.ps1
 ```
 
-## 프록시 동작 (`app/src/proxy.rs`)
-
-- 127.0.0.1의 포트에 바인드한다. GUI는 포트 0(빈 포트 자동 선택)을 쓰고, 실제 포트는 시작 로그에 남는다. 인증은 없다.
-- **CONNECT `host:port`**: 이름을 해석하고 업스트림에 연결한 뒤 `200 Connection Established`를 보낸다. 그다음 클라이언트가 첫 TLS 레코드 전체를 30초 안에 보내야 한다. 받은 레코드를 분할해 전송하고, 이후에는 양방향으로 중계한다. 중계 중에는 유휴 시간 제한이 없다.
-- **다중 IP**: 해석된 IPv4 주소를 순서대로 시도한다. 주소마다 연결 제한 시간은 5초다. 모두 실패하면 `502 Bad Gateway`를 보낸다.
-- **평문 HTTP**: `GET http://host/...` 형식의 절대 주소를 origin-form으로 바꾸고, `Proxy-Connection`과 `Connection` 헤더를 지운 뒤 `Connection: close`를 붙인다. 분할은 하지 않는다. `https://` 절대 주소를 일반 요청으로 보내면 `400`을 돌려준다.
-- 요청 헤더는 16KB까지 읽고, 클라이언트가 읽기마다 15초 안에 보내야 한다.
-- 로그는 연결마다 한 줄이다. 오류 줄은 `오류 ·`로 시작한다.
-
-## DNS (`app/src/dns.rs`, `app/src/doh.rs`)
-
-`resolve_all`은 다음 순서로 IPv4 주소 목록을 얻는다.
-
-1. 호스트가 IPv4 리터럴이면 그대로 쓴다. 캐시하지 않는다.
-2. 암호화 DNS가 켜져 있으면 DoH를 시도한다. 서버는 `1.1.1.1`, `1.0.0.1`, `8.8.8.8` 순서다. 한 서버가 실패하면 다음 서버를 시도하고, 실패 내용은 로그에 남긴다.
-3. DoH가 모두 실패하거나 A 레코드가 없거나 옵션이 꺼져 있으면 시스템 DNS(`ToSocketAddrs`)의 IPv4 주소를 중복 없이 모아 쓴다. 이 경로는 평문이다.
-
-DoH 처리 세부는 다음과 같다.
-
-- **연결**: 서버 IP의 443 포트에 TLS로 연결한다. 서버 이름은 IP이므로 인증서의 IP SAN으로 검증한다. `POST /dns-query`를 `application/dns-message`로 보낸다. 질의마다 새 연결을 쓴다.
-- **질의(`build_query`)**: 재귀 요청(RD) 플래그를 켠 A/IN 질의 하나를 만든다. 63바이트를 넘는 레이블은 건너뛴다.
-- **응답(`parse_answers`)**: ID, QR 비트, RCODE를 검사하고 TYPE 1(A) 레코드를 응답 순서대로 모은다. TTL은 쓰지 않는다.
-- **캐시**: (소문자 호스트, DoH 사용 여부) → 주소 목록을 고정 5분 동안 보관한다. 프록시 경로만 캐시를 쓴다. `--selftest` 경로는 캐시 없이 해석한다.
+- `<버전>`은 `app/Cargo.toml`의 `version`이다. 지금은 `0.1.0`이다.
+- zip에는 exe와 README.md가 들어간다. LICENSE 파일이 있으면 같이 넣는다.
+- 릴리스 프로필은 `opt-level = 3`, thin LTO, `codegen-units = 1`, 심볼 제거를 쓴다.
+- Windows 빌드에서는 `app/build.rs`가 exe에 아이콘과 버전 정보(제품 이름 SNI Browser)를 넣는다.
 
 ## CLI 옵션
 
@@ -118,6 +123,7 @@ DoH 처리 세부는 다음과 같다.
 | `--selftest <호스트 또는 URL>` | 창과 웹뷰 없이 진단 경로(`fetch`)로 한 번 불러오고 종료한다. SNI 쪼개기와 DoH를 켠 상태다. 콘솔에 `OK <제목>` 또는 `FAIL <오류>`와 로그를 출력하고, 현재 폴더에 `selftest.log`를 쓴다. |
 | `--screenshot <경로.png>` | 창을 열고 120프레임 뒤 PNG로 저장한 뒤 종료한다. 로그는 `<경로.png>.log`에 쓴다. 이 모드에서만 창이 포커스를 가져가지 않고 `AlwaysOnBottom`으로 열린다. |
 | `--proxy-only <포트>` | 창 없이 프록시만 `127.0.0.1:<포트>`에 띄우고 로그를 표준 출력에 쓴다. 분할과 DoH는 켜져 있다. 프로세스는 끝나지 않으므로 Ctrl+C로 끈다. |
+| `<http(s) 주소>` | 시작 주소를 바꾼다(사용법 절 참고). |
 
 ```bash
 cd app
@@ -146,25 +152,77 @@ TLS 핸드셰이크 완료
 
 `--proxy-only 18080`을 띄운 뒤 `curl -x http://127.0.0.1:18080 https://www.youtube.com/`을 실행하면 HTTP 200(본문 905911바이트)을 받는다. 같은 실행에서 프록시 로그에 DoH 해석과 SNI 1바이트 노출, 6조각 분할이 남는다.
 
-## 검증 도구: `examples/play_check.rs`
+## 검증
 
-창 안의 웹뷰에서 유튜브 영상이 실제로 재생되는지 자동으로 판정한다.
+### 재생 판정: `examples/play_check.rs`
+
+창 안의 웹뷰에서 유튜브 영상이 실제로 재생되는지 자동으로 판정한다. URL마다 자식 프로세스의 웹뷰를 띄운다.
 
 ```bash
+cd app
 cargo run --example play_check -- "https://www.youtube.com/watch?v=jNQXAC9IVRw" --proxy --timeout-secs 90
+cargo run --example play_check -- "https://www.youtube.com/watch?v=jNQXAC9IVRw" --compare
 ```
 
-- 옵션: `--proxy`(프로세스 안에서 프록시를 띄우고 그 포트로 웹뷰를 연다), `--timeout-secs N`(기본 60초), `--no-split`과 `--no-doh`(`--proxy`와 함께 써야 효과가 있다).
-- 판정: 2초마다 `video.currentTime`을 읽는다. 일시정지 상태면 음소거한 뒤 재생을 시도한다. 처음 읽은 값보다 5초 이상 늘면 `PLAY_OK t=<값>`을 출력하고 종료 코드 0으로 끝난다. 제한 시간이 지나면 `PLAY_FAIL`을 출력하고 종료 코드 1로 끝난다.
-- 동의·로그인 화면(`consent.youtube.com`, `consent.google.com`, `accounts.google.com`)으로 이동하면 `[차단]` 줄을 출력한다.
+| 옵션 | 동작 |
+|---|---|
+| `<url>...` | 검사할 주소. 여러 개를 나열할 수 있다. `--urls-file <파일>`로 한 줄에 하나씩 적은 파일을 읽을 수도 있다(빈 줄과 `#` 줄은 건너뛴다). |
+| `--proxy` | 앱의 로컬 프록시를 거쳐 연다. 없으면 직접 연다. |
+| `--no-split`, `--no-doh` | 프록시의 SNI 분할 또는 DoH를 끈다. `--proxy`와 함께 쓴다. |
+| `--play-secs N` | `currentTime`이 N초 이상 늘면 재생 성공이다. 기본은 5초다. |
+| `--seek` | 재생이 확인되면 길이의 절반으로 옮기고 3초 더 재생되는지 본다. `SEEK_OK` 또는 `SEEK_FAIL`을 낸다. |
+| `--compare` | 프록시 분할 켬, 분할 끔, 프록시 없음 순서로 돌려 표를 낸다. `--proxy`는 무시한다. |
+| `--timeout-secs N` | 재생 확인 제한 시간이다. 기본은 60초다. 탐색 확인은 같은 시간을 따로 쓴다. |
 
-2026-12-18 실측 결과는 `PLAY_OK t=7.83`(종료 코드 0)이다. 같은 실행의 프록시 로그에서 `www.youtube.com`, `i.ytimg.com`, `fonts.gstatic.com`, `googlevideo.com` 연결이 모두 첫 조각에 SNI 1바이트만 노출되도록 나뉘었다.
+- 2초마다 `video.currentTime`을 읽는다. 일시정지 상태면 음소거한 뒤 재생을 시도한다.
+- 실행마다 `[요약] <주소> | <모드> | PLAY_OK 또는 PLAY_FAIL | 재생 시작 N초 | ...` 줄을 낸다. 마지막 줄은 `RESULT_JSON`이다.
+- 모든 실행이 통과하면 종료 코드 0, 하나라도 실패하면 1이다.
+- 동의·로그인 화면(`consent.youtube.com`, `consent.google.com`, `accounts.google.com`)으로 이동하면 `[차단]` 줄을 낸다.
+
+2026-12-18에 `--proxy`로 실행한 출력 한 줄이다.
+
+```text
+[요약] https://www.youtube.com/watch?v=jNQXAC9IVRw | 프록시 분할 켬 | PLAY_OK | 재생 시작 2.16초 | 해상도 320x240 | 버퍼 여유 13.91초 | 드롭 4/80
+```
+
+### 실측 결과 (2026-12-18)
+
+| 항목 | 옵션 | 결과 |
+|---|---|---|
+| 짧은 영상 재생 (`jNQXAC9IVRw`, 19초) | `--proxy` | `PLAY_OK`, 재생 시작 1.24초 |
+| 탐색 (Big Buck Bunny) | `--seek` | `SEEK_OK` |
+| 비교, 프록시 분할 켬 | `--compare` | `PLAY_OK`, 재생 시작 1.18초 |
+| 비교, 프록시 분할 끔 | `--compare` | `PLAY_OK`, 재생 시작 1.14초 |
+| 비교, 프록시 없음 | `--compare` | `PLAY_OK`, 재생 시작 1.17초 |
+| 앱 본체 GUI (Big Buck Bunny) | `cargo run` 후 재생 | 재생 확인. deskcrew로 조작하고 화면을 확인했다 |
+
+같은 주소를 다시 돌린 실행에서는 재생 시작이 크게 달랐다. 짧은 영상은 2.16초, 비교 분할 켬은 1.26초, 분할 끔은 10.76초, 프록시 없음은 1.30초였다. 실행마다 차이가 커서, 한 번의 측정으로 SNI 분할이 빠르거나 느리다고 말하지 않는다.
+
+## 테스트
+
+```bash
+cargo test                # 79개 통과, 4개 무시
+cargo test -- --ignored   # 실제 네트워크가 필요한 4개 실행, 4개 통과
+```
+
+무시되는 네 테스트는 다음과 같다. `dns::tests::real_doh_result_is_cached_with_ttl`(DoH 응답 TTL 캐시), `proxy::tests::real_youtube_handshake_through_proxy`(프록시 경유 YouTube 핸드셰이크), `tls::tests::doh_servers_answer_over_network`(DoH 서버 3곳 질의), `tls::tests::doh_reuses_one_connection_for_ten_hosts`(DoH 연결 재사용).
+
+## 빌드와 실행
+
+모든 명령은 `app/`에서 실행한다.
+
+```bash
+cd app
+cargo build    # target/debug/unicorn-https-browser.exe, 경고 0건
+cargo run      # GUI 실행
+```
 
 ## 요구 사항
 
 - **OS**: Windows다. 한글 글꼴 `C:\Windows\Fonts\malgun.ttf`(맑은 고딕) 경로가 코드에 고정되어 있다. 파일이 없으면 기본 글꼴로 나온다.
 - **WebView2 런타임**: 설치되어 있어야 한다. 없으면 웹뷰 생성에 실패하고 본문 자리에 오류 문구가 보인다.
 - **Rust**: 2021 에디션, stable MSVC 툴체인.
+- **Inno Setup 6**: 설치 프로그램을 직접 만들 때만 필요하다.
 - **네트워크**: 인터넷 연결이 필요하다. DoH 질의는 각 DoH 서버의 443 포트로 나간다.
 
 주요 의존성은 다음과 같다(`app/Cargo.toml`).
@@ -178,33 +236,83 @@ cargo run --example play_check -- "https://www.youtube.com/watch?v=jNQXAC9IVRw" 
 | `webpki-roots` | 0.26 | 루트 인증서 |
 | `encoding_rs` | 0.8 | 진단 경로의 문자 인코딩 |
 | `image` | 0.25 (`png`) | 스크린샷 저장 |
+| `winresource` | 0.1 (빌드 의존성) | exe 아이콘과 버전 정보 |
 
-## 빌드와 실행
+## 프록시 동작 (`app/src/proxy.rs`)
 
-모든 명령은 `app/`에서 실행한다.
+- 127.0.0.1의 포트에 바인드한다. GUI는 포트 0(빈 포트 자동 선택)을 쓰고, 실제 포트는 시작 로그에 남는다. 인증은 없다.
+- **CONNECT `host:port`**: 이름을 해석하고 업스트림에 연결한 뒤 `200 Connection Established`를 보낸다. 그다음 클라이언트가 첫 TLS 레코드 전체를 30초 안에 보내야 한다. 받은 레코드를 분할해 전송하고, 이후에는 양방향으로 중계한다. 중계 중에는 유휴 시간 제한이 없다.
+- **다중 IP**: 해석된 IPv4 주소를 순서대로 시도한다. 주소마다 연결 제한 시간은 5초다. 모두 실패하면 `502 Bad Gateway`를 보낸다.
+- **평문 HTTP**: `GET http://host/...` 형식의 절대 주소를 origin-form으로 바꾸고, `Proxy-Connection`과 `Connection` 헤더를 지운 뒤 `Connection: close`를 붙인다. 분할은 하지 않는다. `https://` 절대 주소를 일반 요청으로 보내면 `400`을 돌려준다.
+- 요청 헤더는 16KB까지 읽고, 클라이언트가 읽기마다 15초 안에 보내야 한다.
+- 로그는 연결마다 한 줄이다. 오류 줄은 `오류 ·`로 시작한다.
 
-```bash
-cd app
-cargo build    # target/debug/unicorn-https-browser.exe
-cargo run      # GUI 실행
+## DNS (`app/src/dns.rs`, `app/src/doh.rs`, `app/src/tls.rs`)
+
+`resolve_all`은 다음 순서로 IPv4 주소 목록을 얻는다.
+
+1. 호스트가 IPv4 리터럴이면 그대로 쓴다. 캐시하지 않는다.
+2. 암호화 DNS가 켜져 있으면 DoH를 시도한다. 서버는 `1.1.1.1`, `1.0.0.1`, `8.8.8.8` 순서다. 한 서버가 실패하면 다음 서버를 시도하고, 실패 내용은 로그에 남긴다.
+3. DoH가 모두 실패하거나 A 레코드가 없거나 옵션이 꺼져 있으면 시스템 DNS(`ToSocketAddrs`)의 IPv4 주소를 중복 없이 모아 쓴다. 이 경로는 평문이다.
+
+DoH 처리 세부는 다음과 같다.
+
+- **연결**: 서버 IP의 443 포트에 TLS로 연결한다. 서버 이름은 IP이므로 인증서의 IP SAN으로 검증한다. `POST /dns-query`를 `application/dns-message`로 보낸다.
+- **연결 재사용**: 응답이 온전하고 keep-alive로 끝났으면 연결을 풀에 돌려준다. 풀 전체는 최대 4개이고, 꺼낼 때는 같은 서버 IP의 연결만 고른다. 쉬던 연결이 실패하면 새 연결로 한 번 다시 한다. 로그에 `연결 재사용` 또는 `새 연결`이 남는다.
+- **질의(`build_query`)**: 재귀 요청(RD) 플래그를 켠 A/IN 질의 하나를 만든다. 63바이트를 넘는 레이블은 건너뛴다.
+- **응답(`parse_answers`)**: ID, QR 비트, RCODE를 검사하고 TYPE 1(A) 레코드를 응답 순서대로 모은다. TTL은 `min_a_ttl`이 따로 읽는다.
+
+캐시(`dns.rs`)는 다음과 같다.
+
+- **키**: (소문자 호스트, DoH 사용 여부). IP 리터럴은 캐시하지 않는다.
+- **성공**: DoH 응답의 A 레코드 중 가장 작은 TTL을 30초~5분 범위로 잘라 보관한다. 시스템 DNS 결과는 TTL을 알 수 없으므로 5분을 쓴다.
+- **실패**: 30초 동안 부정 캐시한다.
+- **동시 질의**: 같은 키의 질의가 진행 중이면 새로 보내지 않고 그 결과를 기다려 나눈다.
+- 만료된 항목은 다음 조회 때 지운다. 로그에 `캐시에서 … 결과 사용`과 `결과를 N초 캐시` 줄이 남는다.
+- 프록시 경로만 캐시를 쓴다. `--selftest` 경로는 캐시 없이 해석한다.
+
+## 프로젝트 구조
+
+```text
+.
+├── app/
+│   ├── src/
+│   │   ├── main.rs      CLI 인자, egui App(툴바·주소창·기록 패널·단축키·전체 화면), 진단용 fetch 파이프라인
+│   │   ├── proxy.rs     로컬 HTTP 프록시: CONNECT 터널, 평문 HTTP 중계, 첫 레코드 분할
+│   │   ├── dns.rs       이름 해석: DoH → 시스템 DNS, TTL·부정 캐시, 동시 질의 합치기
+│   │   ├── tls.rs       split_plan, ClientHello 분할 전송, TLS 핸드셰이크, DoH 질의와 연결 풀
+│   │   ├── hello.rs     ClientHello에서 SNI 위치 찾기
+│   │   ├── doh.rs       DNS 질의 생성과 A 레코드 파싱
+│   │   ├── webview.rs   WebView2 자식 웹뷰 래퍼: 탐색, 이벤트, 단축키·전체 화면 스크립트, 프록시 인자, 다운로드
+│   │   └── html.rs      진단용 제목·본문 추출과 charset 판별
+│   ├── examples/
+│   │   ├── play_check.rs     유튜브 재생 판정, 탐색, 비교(PLAY_OK / SEEK_OK / --compare)
+│   │   └── webview_demo.rs   웹뷰 래퍼 단독 데모
+│   ├── assets/
+│   │   ├── app.ico      exe 아이콘
+│   │   └── make_icon.py 아이콘 생성 스크립트
+│   ├── build.rs         Windows exe에 아이콘과 버전 정보 리소스를 넣는다
+│   ├── probe_*.rs       의존 크레이트 API 조사용 파일 (빌드에 포함되지 않음)
+│   ├── shots/           --screenshot 출력
+│   ├── MECHANICS.md     원본 동작 기록 (확인과 추정 구분)
+│   └── mechanics.json   위 기록의 값 목록 (코드가 읽지 않음)
+├── scripts/
+│   ├── package.ps1          릴리스 exe와 배포 zip 생성
+│   └── build-installer.ps1  설치 프로그램 생성 (Inno Setup 6)
+├── installer/
+│   └── sni-browser.iss  Inno Setup 스크립트
+├── capture/README.md    원본 분석 메모
+├── checks/round-1/      검증 스크린샷과 로그
+├── craft.json           프로젝트 상태 기록
+└── CLAUDE.md            에이전트 작업 지침
 ```
-
-## 테스트
-
-```bash
-cargo test                # 68개 통과, 2개 무시
-cargo test -- --ignored   # 실제 네트워크가 필요한 2개 실행
-```
-
-무시되는 두 테스트는 `proxy::tests::real_youtube_handshake_through_proxy`(프록시 경유 YouTube 핸드셰이크)와 `tls::tests::doh_servers_answer_over_network`(DoH 서버 3곳 질의)다.
 
 ## 알려진 한계
 
 - **QUIC 끔**: 웹뷰는 `--disable-quic`으로 실행되어 TCP만 쓴다. 프록시는 UDP를 다루지 않는다.
 - **IPv6 이름 해석 없음**: 이름은 A 레코드(IPv4)만 해석한다. AAAA 질의를 하지 않고 시스템 DNS 결과도 IPv4만 쓴다. `[::1]:443`처럼 IPv6 주소를 직접 적은 CONNECT 대상은 연결할 수 있다.
 - **DoH 실패 시 평문 DNS**: DoH가 모두 실패하면 시스템 DNS(암호화되지 않음)로 넘어간다. 로그에 남는다.
-- **DoH 연결 재사용 없음**: 질의마다 새 TCP·TLS 연결을 연다.
-- **분할 효과 미검증**: 조각이 실제로 별도 TCP 세그먼트로 나가는지, 특정 DPI 장비를 피하는지는 검증하지 않았다. 재생 성공은 확인했지만, 분할을 끈 상태(`--no-split`)와 비교한 실험은 하지 않았다.
+- **분할 효과 미검증**: 조각이 실제로 별도 TCP 세그먼트로 나가는지, 특정 DPI 장비를 피하는지는 검증하지 않았다. 재생 성공은 확인했지만, 재생 시작 시간은 실행마다 크게 달라서 분할의 효과를 시간으로 비교하지 않았다.
 - **분할 범위**: CONNECT 터널의 첫 TLS 레코드에만 적용한다. 연결마다 분할을 한 번만 시도하며, 재시도 카운터나 순환 규칙은 없다.
 - **오류 줄**: 클라이언트가 첫 TLS 레코드를 보내기 전에 연결을 끊으면 `오류 · 첫 TLS 레코드 읽기 실패`가 기록된다. 재생 판정 중에도 이런 줄이 나온다.
 - **프록시 인증 없음**: 127.0.0.1에만 바인드하지만 같은 PC의 다른 프로그램이 쓸 수 있다.
@@ -214,41 +322,3 @@ cargo test -- --ignored   # 실제 네트워크가 필요한 2개 실행
 
 - 리다이렉트는 최대 5회까지 따라간다. 압축을 요청하지 않고, HTTPS 응답은 8MiB에서 읽기를 멈춘다.
 - 본문은 제목과 텍스트만 추출한다. 이름 엔티티는 `html.rs`의 `named_entity` 목록에 있는 것만 해석하고, 나머지는 원문 그대로 보인다.
-
-## 이번 라운드 추가 예정
-
-아래 항목은 아직 main 브랜치에 없다. 병합이 끝나면 이 절을 정리하면서 확정된 항목을 본문으로 옮긴다.
-
-- 단축키: Ctrl+L과 F6(주소창 포커스), Alt+←/→(뒤로와 앞으로), F5와 Ctrl+R(새로고침), Esc(로드 중지)
-- 전체 화면
-- 시작 URL 인자
-- 로그 패널 토글
-- 릴리스 빌드와 패키징 스크립트
-- DoH 연결 재사용
-
-## 프로젝트 구조
-
-```text
-.
-├── app/
-│   ├── src/
-│   │   ├── main.rs      CLI 인자, egui App(툴바·주소창·기록 패널), 진단용 fetch 파이프라인, resolve
-│   │   ├── proxy.rs     로컬 HTTP 프록시: CONNECT 터널, 평문 HTTP 중계, 첫 레코드 분할
-│   │   ├── dns.rs       이름 해석: DoH → 시스템 DNS, 5분 캐시
-│   │   ├── tls.rs       split_plan, ClientHello 분할 전송, TLS 핸드셰이크, DoH 질의
-│   │   ├── hello.rs     ClientHello에서 SNI 위치 찾기
-│   │   ├── doh.rs       DNS 질의 생성과 A 레코드 파싱
-│   │   ├── webview.rs   WebView2 자식 웹뷰 래퍼: 탐색, 이벤트, 프록시 인자, 다운로드
-│   │   └── html.rs      진단용 제목·본문 추출과 charset 판별
-│   ├── examples/
-│   │   ├── play_check.rs     유튜브 재생 자동 판정(PLAY_OK / PLAY_FAIL)
-│   │   └── webview_demo.rs   웹뷰 래퍼 단독 데모
-│   ├── probe_*.rs       의존 크레이트 API 조사용 파일 (빌드에 포함되지 않음)
-│   ├── shots/           --screenshot 출력
-│   ├── MECHANICS.md     원본 동작 기록 (확인과 추정 구분)
-│   └── mechanics.json   위 기록의 값 목록 (코드가 읽지 않음)
-├── capture/README.md    원본 분석 메모
-├── checks/round-1/      검증 스크린샷과 로그
-├── craft.json           프로젝트 상태 기록
-└── CLAUDE.md            에이전트 작업 지침
-```
