@@ -4,9 +4,11 @@
 //! (see MECHANICS.md). Instead of diverting packets with the WinDivert driver,
 //! this browser splits its own TLS handshake and resolves names over HTTPS.
 
+mod dns;
 mod doh;
 mod hello;
 mod html;
+mod proxy;
 mod tls;
 
 use std::net::Ipv4Addr;
