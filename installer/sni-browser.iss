@@ -1,0 +1,127 @@
+﻿; SNI Browser Windows 설치 프로그램 스크립트: 언어 선택, WebView2 확인, 바로가기, 제거 시 데이터 질문
+#ifndef AppVersion
+  #define AppVersion "0.1.0"
+#endif
+#ifndef ExePath
+  #define ExePath "..\app\target\release\unicorn-https-browser.exe"
+#endif
+
+[Setup]
+AppId={{EDC4465C-366A-4702-A7A7-8641F369E787}
+AppName=SNI Browser
+AppVersion={#AppVersion}
+AppPublisher=mikichat
+DefaultDirName={autopf}\SNI Browser
+DefaultGroupName=SNI Browser
+DisableProgramGroupPage=yes
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+SetupIconFile=..\app\assets\app.ico
+UninstallDisplayIcon={app}\sni-browser.exe
+WizardStyle=modern
+Compression=lzma2/ultra64
+SolidCompression=yes
+OutputDir=dist
+OutputBaseFilename=sni-browser-{#AppVersion}-setup
+ShowLanguageDialog=yes
+LanguageDetectionMethod=none
+CloseApplications=yes
+RestartApplications=no
+
+[Languages]
+Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[CustomMessages]
+korean.SniAppShortcut=SNI 브라우저
+english.SniAppShortcut=SNI Browser
+korean.SniUninstallShortcut=SNI 브라우저 제거
+english.SniUninstallShortcut=Uninstall SNI Browser
+korean.SniAdditionalIcons=추가 바로가기
+english.SniAdditionalIcons=Additional shortcuts
+korean.SniDesktopIcon=바탕 화면에 바로가기 만들기
+english.SniDesktopIcon=Create a desktop shortcut
+korean.SniLaunchNow=지금 실행
+english.SniLaunchNow=Launch now
+korean.SniWebView2Missing=이 PC에서 Microsoft WebView2 런타임을 찾지 못했다. SNI 브라우저는 웹 페이지를 표시하려고 이 런타임이 필요하다.
+english.SniWebView2Missing=The Microsoft WebView2 Runtime was not found on this PC. SNI Browser needs it to display web pages.
+korean.SniWebView2Ask=설치는 계속할 수 있다. WebView2 설치 페이지를 지금 여시겠습니까?
+english.SniWebView2Ask=You can continue the installation. Open the WebView2 download page now?
+korean.SniRemoveData=SNI 브라우저의 웹 데이터(%LOCALAPPDATA%\UnicornHttpsBrowser, 쿠키와 로그인 정보 포함)를 삭제하시겠습니까?
+english.SniRemoveData=Delete the SNI Browser web data (%LOCALAPPDATA%\UnicornHttpsBrowser, including cookies and sign-in data)?
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:SniDesktopIcon}"; GroupDescription: "{cm:SniAdditionalIcons}"; Flags: checkedonce
+
+[Files]
+Source: "{#ExePath}"; DestDir: "{app}"; DestName: "sni-browser.exe"; Flags: ignoreversion
+Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{group}\{cm:SniAppShortcut}"; Filename: "{app}\sni-browser.exe"
+Name: "{group}\{cm:SniUninstallShortcut}"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\{cm:SniAppShortcut}"; Filename: "{app}\sni-browser.exe"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\sni-browser.exe"; Description: "{cm:SniLaunchNow}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+const
+  WebView2Guid = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
+  WebView2DownloadUrl = 'https://go.microsoft.com/fwlink/p/?LinkId=2124703';
+
+var
+  WebView2Missing: Boolean;
+  RemoveWebData: Boolean;
+
+// EdgeUpdate 클라이언트 키에 pv 값이 있으면 WebView2 런타임이 설치된 것으로 본다
+function HasWebView2Version(RootKey: Integer; const SubKey: String): Boolean;
+var
+  PvValue: String;
+begin
+  PvValue := '';
+  Result := RegQueryStringValue(RootKey, SubKey, 'pv', PvValue) and (PvValue <> '') and (PvValue <> '0.0.0.0');
+end;
+
+// 레지스트리 세 곳 중 하나나 설치 폴더 두 곳 중 하나가 있으면 설치된 것으로 본다
+function IsWebView2Installed(): Boolean;
+begin
+  Result :=
+    HasWebView2Version(HKLM, 'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\' + WebView2Guid) or
+    HasWebView2Version(HKLM, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\' + WebView2Guid) or
+    HasWebView2Version(HKCU, 'Software\Microsoft\EdgeUpdate\Clients\' + WebView2Guid) or
+    DirExists(ExpandConstant('{pf32}\Microsoft\EdgeWebView\Application')) or
+    DirExists(ExpandConstant('{localappdata}\Microsoft\EdgeWebView\Application'));
+end;
+
+function InitializeSetup(): Boolean;
+begin
+  // 언어 선택 화면보다 먼저 실행되므로 여기서는 판정만 하고 안내는 InitializeWizard에서 띄운다
+  WebView2Missing := not IsWebView2Installed();
+  if WebView2Missing then
+    Log('WebView2 런타임을 찾지 못했다. 설치는 계속하고 안내만 표시한다.')
+  else
+    Log('WebView2 런타임을 확인했다.');
+  Result := True;
+end;
+
+procedure InitializeWizard();
+var
+  ResultCode: Integer;
+begin
+  // 언어를 고른 뒤 실행되므로 안내 문구가 선택한 언어로 나온다. 무인 설치에서는 묻지 않는다
+  if WebView2Missing and (not WizardSilent()) then
+    if MsgBox(CustomMessage('SniWebView2Missing') + #13#10 + #13#10 + CustomMessage('SniWebView2Ask'), mbConfirmation, MB_YESNO) = IDYES then
+      ShellExec('open', WebView2DownloadUrl, '', '', SW_SHOWNORMAL, ewNoWait, ResultCode);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  // 제거 시작 전에 한 번 묻는다. 기본값은 아니요이고, 무인 제거에서는 묻지 않아 데이터를 남긴다
+  if (CurUninstallStep = usUninstall) and (not UninstallSilent()) then
+    RemoveWebData := MsgBox(CustomMessage('SniRemoveData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+  if (CurUninstallStep = usPostUninstall) and RemoveWebData then
+    DelTree(ExpandConstant('{localappdata}\UnicornHttpsBrowser'), True, True, True);
+end;
