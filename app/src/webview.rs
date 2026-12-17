@@ -2,7 +2,11 @@
 //
 // crate의 다른 모듈에 의존하지 않는다. examples에서 #[path]로 직접 불러 쓴다.
 
-use std::path::PathBuf;
+use std::cell::RefCell;
+use std::iter::Peekable;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::str::Chars;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, OnceLock};
 
@@ -55,6 +59,8 @@ impl BrowserView {
         let (event_tx, events) = channel::<WebEvent>();
         let (url_tx, pending_urls) = channel::<String>();
         let repaint: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
+        // 마지막으로 보낸 주소와 제목. 모든 경로의 이벤트가 여기서 중복을 거른다.
+        let sent = Rc::new(RefCell::new(Sent::default()));
 
         let wake = {
             let repaint = repaint.clone();
@@ -66,7 +72,11 @@ impl BrowserView {
         };
         let notify = {
             let wake = wake.clone();
+            let sent = sent.clone();
             move |event: WebEvent| {
+                let Some(event) = dedupe(&mut sent.borrow_mut(), event) else {
+                    return;
+                };
                 // 수신 측이 이미 사라졌다면 이벤트를 버린다.
                 let _ = event_tx.send(event);
                 wake();
@@ -77,6 +87,7 @@ impl BrowserView {
             .with_url(url)
             .with_bounds(to_wry_rect(rect, pixels_per_point))
             .with_additional_browser_args(browser_args(proxy_port))
+            .with_initialization_script(init_script())
             .with_on_page_load_handler({
                 let notify = notify.clone();
                 move |event, page_url| match event {
@@ -90,6 +101,25 @@ impl BrowserView {
             .with_document_title_changed_handler({
                 let notify = notify.clone();
                 move |title| notify(WebEvent::TitleChanged(title))
+            })
+            .with_ipc_handler({
+                let notify = notify.clone();
+                move |request| {
+                    // 초기화 스크립트가 보낸 주소·제목 메시지만 이벤트가 된다.
+                    if let Some(event) = parse_ipc_message(request.body()) {
+                        notify(event);
+                    }
+                }
+            })
+            .with_download_started_handler(|_url, path| {
+                // 사용자 Downloads 폴더로 저장한다. 폴더를 못 찾으면 WebView2 기본 경로를 쓴다.
+                let target = downloads_dir()
+                    .and_then(|dir| download_target(&dir, path.as_path(), |p| p.exists()));
+                if let Some(target) = target {
+                    eprintln!("다운로드 저장 경로: {}", target.display());
+                    *path = target;
+                }
+                true
             })
             .with_new_window_req_handler({
                 let wake = wake.clone();
@@ -141,6 +171,23 @@ impl BrowserView {
             .map_err(|e| e.to_string())
     }
 
+    /// 진행 중인 페이지 로드를 멈춘다.
+    pub fn stop(&self) -> Result<(), String> {
+        self.webview
+            .evaluate_script("window.stop()")
+            .map_err(|e| e.to_string())
+    }
+
+    /// 웹뷰에 키보드 포커스를 준다.
+    pub fn focus(&self) -> Result<(), String> {
+        self.webview.focus().map_err(|e| e.to_string())
+    }
+
+    /// 현재 웹뷰의 주소를 돌려준다. 읽지 못하면 None이다.
+    pub fn url(&self) -> Option<String> {
+        self.webview.url().ok()
+    }
+
     /// 웹뷰를 egui 논리 좌표 `rect` 위치에 맞춘다. 매 프레임 호출한다.
     pub fn set_rect(&self, rect: egui::Rect, pixels_per_point: f32) -> Result<(), String> {
         self.webview
@@ -175,6 +222,201 @@ impl BrowserView {
     }
 }
 
+/// 마지막으로 앱에 보낸 주소와 제목
+#[derive(Default)]
+struct Sent {
+    url: Option<String>,
+    title: Option<String>,
+}
+
+/// 주소·제목 이벤트가 직전 값과 같으면 None을 돌려준다. 다른 이벤트는 그대로 통과한다.
+fn dedupe(sent: &mut Sent, event: WebEvent) -> Option<WebEvent> {
+    let (slot, value) = match &event {
+        WebEvent::UrlChanged(v) => (&mut sent.url, v.as_str()),
+        WebEvent::TitleChanged(v) => (&mut sent.title, v.as_str()),
+        _ => return Some(event),
+    };
+    if slot.as_deref() == Some(value) {
+        return None;
+    }
+    *slot = Some(value.to_string());
+    Some(event)
+}
+
+/// 페이지 문서에 주입하는 스크립트. SPA의 주소 변경과 제목 변경을 `window.ipc`로 보낸다.
+fn init_script() -> &'static str {
+    r#"
+(function () {
+  // 하위 프레임(iframe)은 주소가 메인 페이지와 달라서 보내지 않는다.
+  if (window.top !== window || !window.ipc) return;
+
+  function send(message) {
+    // IPC 실패가 페이지 스크립트를 깨지 않게 한다.
+    try {
+      window.ipc.postMessage(JSON.stringify(message));
+    } catch (e) {}
+  }
+
+  function sendUrl() {
+    send({ t: 'url', href: location.href });
+  }
+
+  // SPA는 pushState와 replaceState로 주소를 바꾸므로 두 함수를 감싼다.
+  var originalPush = history.pushState;
+  var originalReplace = history.replaceState;
+  history.pushState = function () {
+    var result = originalPush.apply(this, arguments);
+    sendUrl();
+    return result;
+  };
+  history.replaceState = function () {
+    var result = originalReplace.apply(this, arguments);
+    sendUrl();
+    return result;
+  };
+
+  window.addEventListener('popstate', sendUrl);
+  window.addEventListener('hashchange', sendUrl);
+  // 유튜브가 yt-navigate-finish를 문서와 창 중 어디서 내는지 확실하지 않아 둘 다 듣는다. 중복은 Rust에서 거른다.
+  document.addEventListener('yt-navigate-finish', sendUrl);
+  window.addEventListener('yt-navigate-finish', sendUrl);
+
+  // 제목은 DOM이 바뀔 때 확인하고, 실제로 바뀐 때만 보낸다.
+  var lastTitle = null;
+  function sendTitle() {
+    if (document.title === lastTitle) return;
+    lastTitle = document.title;
+    send({ t: 'title', title: lastTitle });
+  }
+  new MutationObserver(sendTitle).observe(document, {
+    childList: true,
+    subtree: true,
+    characterData: true,
+  });
+  sendTitle();
+})();
+"#
+}
+
+/// 초기화 스크립트가 보낸 JSON 메시지(`{"t":"url","href":...}` 또는 `{"t":"title","title":...}`)를 이벤트로 바꾼다.
+/// 형식이 맞지 않거나 모르는 메시지면 None이다.
+fn parse_ipc_message(body: &str) -> Option<WebEvent> {
+    let fields = parse_flat_object(body)?;
+    let get = |key: &str| {
+        fields
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    };
+    match get("t")?.as_str() {
+        "url" => Some(WebEvent::UrlChanged(get("href")?)),
+        "title" => Some(WebEvent::TitleChanged(get("title")?)),
+        _ => None,
+    }
+}
+
+/// 값이 모두 문자열인 평평한 JSON 객체를 (키, 값) 목록으로 푼다. 다른 형식이면 None이다.
+fn parse_flat_object(text: &str) -> Option<Vec<(String, String)>> {
+    let mut chars = text.chars().peekable();
+    skip_ws(&mut chars);
+    if chars.next()? != '{' {
+        return None;
+    }
+    let mut fields = Vec::new();
+    skip_ws(&mut chars);
+    if chars.peek() == Some(&'}') {
+        chars.next();
+    } else {
+        loop {
+            skip_ws(&mut chars);
+            let key = parse_json_string(&mut chars)?;
+            skip_ws(&mut chars);
+            if chars.next()? != ':' {
+                return None;
+            }
+            skip_ws(&mut chars);
+            let value = parse_json_string(&mut chars)?;
+            fields.push((key, value));
+            skip_ws(&mut chars);
+            match chars.next()? {
+                ',' => {}
+                '}' => break,
+                _ => return None,
+            }
+        }
+    }
+    skip_ws(&mut chars);
+    chars.next().is_none().then_some(fields)
+}
+
+/// 큰따옴표로 감싼 JSON 문자열 하나를 읽는다. 이스케이프와 서로게이트 쌍을 풀고, 잘못된 부분은 U+FFFD로 바꾼다.
+fn parse_json_string(chars: &mut Peekable<Chars<'_>>) -> Option<String> {
+    if chars.next()? != '"' {
+        return None;
+    }
+    let mut units: Vec<u16> = Vec::new();
+    loop {
+        match chars.next()? {
+            '"' => return Some(String::from_utf16_lossy(&units)),
+            '\\' => match chars.next()? {
+                '"' => units.push(u16::from(b'"')),
+                '\\' => units.push(u16::from(b'\\')),
+                '/' => units.push(u16::from(b'/')),
+                'b' => units.push(0x08),
+                'f' => units.push(0x0c),
+                'n' => units.push(0x0a),
+                'r' => units.push(0x0d),
+                't' => units.push(0x09),
+                'u' => {
+                    let hex: String = (0..4).map(|_| chars.next()).collect::<Option<String>>()?;
+                    units.push(u16::from_str_radix(&hex, 16).ok()?);
+                }
+                _ => return None,
+            },
+            c => {
+                let mut buf = [0u16; 2];
+                units.extend_from_slice(c.encode_utf16(&mut buf));
+            }
+        }
+    }
+}
+
+/// 공백 문자를 건너뛴다.
+fn skip_ws(chars: &mut Peekable<Chars<'_>>) {
+    while chars.peek().is_some_and(|c| c.is_whitespace()) {
+        chars.next();
+    }
+}
+
+/// 사용자 Downloads 폴더(%USERPROFILE%\Downloads)를 돌려준다. 환경 변수가 없으면 None이다.
+fn downloads_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("Downloads"))
+}
+
+/// 제안된 파일 이름을 `dir`에 붙인다. 같은 이름이 있으면 `이름 (n).확장자`로 빈 이름을 고른다.
+/// 기존 파일을 덮어쓰지 않으려고 `exists`로 확인한다.
+fn download_target(
+    dir: &Path,
+    suggested: &Path,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let name = suggested.file_name()?;
+    let first = dir.join(name);
+    if !exists(&first) {
+        return Some(first);
+    }
+    let stem = suggested.file_stem()?.to_string_lossy().into_owned();
+    let ext = suggested
+        .extension()
+        .map(|e| e.to_string_lossy().into_owned());
+    (1u32..)
+        .map(|n| match &ext {
+            Some(ext) => dir.join(format!("{stem} ({n}).{ext}")),
+            None => dir.join(format!("{stem} ({n})")),
+        })
+        .find(|candidate| !exists(candidate.as_path()))
+}
+
 /// egui 논리 좌표 Rect를 물리 픽셀 경계 (x, y, 폭, 높이)로 바꾼다.
 /// 끝점을 각각 반올림한 뒤 폭을 구해서 인접한 영역 사이에 틈이나 겹침이 생기지 않게 한다.
 fn physical_bounds(rect: egui::Rect, pixels_per_point: f32) -> (i32, i32, u32, u32) {
@@ -197,9 +439,10 @@ fn to_wry_rect(rect: egui::Rect, pixels_per_point: f32) -> WryRect {
 
 /// WebView2 추가 인자를 만든다.
 /// wry는 추가 인자를 주면 자체 기본값을 넣지 않으므로 기본 인자를 여기서 같이 넣는다.
+/// 자동재생 정책을 풀어 사용자 클릭 없이도 영상이 재생되게 한다.
 fn browser_args(proxy_port: Option<u16>) -> String {
     let mut args = String::from(
-        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-quic",
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-quic --autoplay-policy=no-user-gesture-required",
     );
     if let Some(port) = proxy_port {
         args.push_str(&format!(" --proxy-server=http://127.0.0.1:{port}"));
@@ -243,10 +486,144 @@ mod tests {
         let without = browser_args(None);
         assert!(without.contains("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"));
         assert!(without.contains("--disable-quic"));
+        assert!(without.contains("--autoplay-policy=no-user-gesture-required"));
         assert!(!without.contains("--proxy-server"));
 
         let with = browser_args(Some(9001));
         assert!(with.contains("--proxy-server=http://127.0.0.1:9001"));
         assert!(with.contains("--disable-quic"));
+        assert!(with.contains("--autoplay-policy=no-user-gesture-required"));
+    }
+
+    #[test]
+    fn init_script_hooks_spa_navigation_and_title() {
+        let script = init_script();
+        for needle in [
+            "history.pushState",
+            "history.replaceState",
+            "'popstate'",
+            "'hashchange'",
+            "'yt-navigate-finish'",
+            "MutationObserver",
+            "window.ipc.postMessage(JSON.stringify(message))",
+            "t: 'url'",
+            "t: 'title'",
+            "window.top !== window",
+        ] {
+            assert!(script.contains(needle), "스크립트에 {needle}가 없다");
+        }
+    }
+
+    #[test]
+    fn parse_url_and_title_messages() {
+        assert_eq!(
+            parse_ipc_message(r#"{"t":"url","href":"https://www.youtube.com/watch?v=abc"}"#),
+            Some(WebEvent::UrlChanged(
+                "https://www.youtube.com/watch?v=abc".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_ipc_message(r#"{"t":"title","title":"유튜브"}"#),
+            Some(WebEvent::TitleChanged("유튜브".to_string()))
+        );
+    }
+
+    #[test]
+    fn parse_unescapes_json_strings() {
+        // JSON.stringify가 만드는 이스케이프: 따옴표, 역슬래시, \uXXXX, 서로게이트 쌍(이모지)
+        let body = r#"{"t":"title","title":"한글 \"제목\" \\ \u0041 \ud83d\ude00\n끝"}"#;
+        assert_eq!(
+            parse_ipc_message(body),
+            Some(WebEvent::TitleChanged(
+                "한글 \"제목\" \\ A 😀\n끝".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn parse_accepts_whitespace_and_extra_keys() {
+        assert_eq!(
+            parse_ipc_message(r#"  { "t" : "url" , "x" : "1", "href" : "https://a/" }  "#),
+            Some(WebEvent::UrlChanged("https://a/".to_string()))
+        );
+    }
+
+    #[test]
+    fn parse_rejects_unknown_or_broken_messages() {
+        assert_eq!(parse_ipc_message(r#"{"t":"other","href":"x"}"#), None);
+        assert_eq!(parse_ipc_message(r#"{"t":"url"}"#), None);
+        assert_eq!(parse_ipc_message(r#"{"t":"url","href":"x""#), None);
+        assert_eq!(
+            parse_ipc_message(r#"{"t":"url","href":"x"} trailing"#),
+            None
+        );
+        assert_eq!(parse_ipc_message(r#"{"t":"url","href":1}"#), None);
+        assert_eq!(parse_ipc_message(r#"{"t":"title","title":"\q"}"#), None);
+        assert_eq!(parse_ipc_message("not json"), None);
+        assert_eq!(parse_ipc_message(""), None);
+        assert_eq!(parse_ipc_message("{}"), None);
+    }
+
+    #[test]
+    fn dedupe_skips_repeated_url_and_title() {
+        let mut sent = Sent::default();
+        let url = || WebEvent::UrlChanged("https://a/".to_string());
+        let title = || WebEvent::TitleChanged("A".to_string());
+
+        assert_eq!(dedupe(&mut sent, url()), Some(url()));
+        assert_eq!(dedupe(&mut sent, url()), None);
+        assert_eq!(dedupe(&mut sent, title()), Some(title()));
+        assert_eq!(dedupe(&mut sent, title()), None);
+
+        // 값이 바뀌면 다시 나오고, 되돌아가도 나온다.
+        let other = WebEvent::UrlChanged("https://b/".to_string());
+        assert_eq!(dedupe(&mut sent, other.clone()), Some(other));
+        assert_eq!(dedupe(&mut sent, url()), Some(url()));
+    }
+
+    #[test]
+    fn dedupe_passes_load_events_through() {
+        let mut sent = Sent::default();
+        for event in [WebEvent::LoadStarted, WebEvent::LoadStarted, WebEvent::LoadFinished] {
+            assert_eq!(dedupe(&mut sent, event.clone()), Some(event));
+        }
+    }
+
+    #[test]
+    fn download_target_uses_name_and_avoids_overwrite() {
+        let dir = Path::new("dl");
+        let suggested = Path::new("C:/tmp/a.zip");
+
+        // 같은 이름이 없으면 Downloads 폴더에 그대로 넣는다.
+        assert_eq!(
+            download_target(dir, suggested, |_| false),
+            Some(dir.join("a.zip"))
+        );
+
+        // a.zip과 a (1).zip이 있으면 a (2).zip을 고른다.
+        let taken = [dir.join("a.zip"), dir.join("a (1).zip")];
+        assert_eq!(
+            download_target(dir, suggested, |p| taken.iter().any(|t| t == p)),
+            Some(dir.join("a (2).zip"))
+        );
+    }
+
+    #[test]
+    fn download_target_handles_names_without_extension() {
+        let dir = Path::new("dl");
+        let taken = [dir.join("readme")];
+        let exists = |p: &Path| taken.iter().any(|t| t == p);
+        assert_eq!(
+            download_target(dir, Path::new("C:/x/readme"), exists),
+            Some(dir.join("readme (1)"))
+        );
+    }
+
+    #[test]
+    fn download_target_rejects_path_without_file_name() {
+        assert_eq!(
+            download_target(Path::new("dl"), Path::new("C:/"), |_| false),
+            None
+        );
     }
 }
