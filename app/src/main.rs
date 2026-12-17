@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! Simple browser with built-in SNI splitting and encrypted DNS.
 //!
 //! Modelled on the behaviour of the original engine in UnicornHTTPS-core.dll
@@ -27,6 +29,9 @@ use proxy::ProxyConfig;
 use webview::{BrowserView, Shortcut, UiEvent, WebEvent};
 
 const FONT_PATH: &str = r"C:\Windows\Fonts\malgun.ttf";
+
+/// 창 제목과 툴바에 쓰는 앱 표시 이름.
+const APP_NAME: &str = "SNI Browser";
 
 /// 3xx 리다이렉트를 따라갈 최대 횟수.
 const MAX_REDIRECTS: usize = 5;
@@ -70,6 +75,10 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    // 릴리스 빌드는 콘솔 없는 GUI 프로그램이므로, CLI 모드는 부모 콘솔에 붙어야 출력이 보인다.
+    if selftest.is_some() || proxy_only.is_some() || screenshot.is_some() {
+        attach_parent_console();
+    }
     if let Some(url) = selftest {
         run_selftest(&url);
         return Ok(());
@@ -82,7 +91,7 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1120.0, 760.0])
         .with_min_inner_size([720.0, 480.0])
-        .with_title("Unicorn HTTPS Browser");
+        .with_title(APP_NAME);
 
     // 스크린샷 모드에서만 포커스를 뺏지 않고 창을 맨 아래에 둔다. 일반 실행은 보통 창이다.
     if screenshot.is_some() {
@@ -106,6 +115,15 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(App::new(screenshot, start_url.unwrap_or_else(|| HOME_URL.to_owned()))))
         }),
     )
+}
+
+/// 부모 프로세스의 콘솔에 붙어 표준 출력이 보이게 한다. 부모 콘솔이 없으면 실패하며, 그때는 무시한다.
+fn attach_parent_console() {
+    use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    // SAFETY: 인자는 상수이고, 실패 값은 버린다.
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
 }
 
 fn install_fonts(ctx: &egui::Context) {
@@ -166,6 +184,8 @@ struct App {
     start_url: String,
     title: String,
     loading: bool,
+    // 웹뷰가 차지하는 중앙 영역(egui 논리 좌표). 이 밖에서 누르면 키보드 포커스를 부모 창으로 돌린다.
+    web_rect: egui::Rect,
     // 전체 화면이면 툴바와 기록 패널을 숨긴다. 웹뷰가 창 전체를 쓴다.
     fullscreen: bool,
     // 기록 패널을 펼쳤는지. 기본은 펼침이다.
@@ -205,8 +225,9 @@ impl App {
             focus_addr: false,
             select_addr: false,
             start_url,
-            title: "Unicorn HTTPS Browser".to_owned(),
+            title: APP_NAME.to_owned(),
             loading: false,
+            web_rect: egui::Rect::NOTHING,
             fullscreen: false,
             log_open: true,
             settings,
@@ -245,12 +266,18 @@ impl App {
                 }
                 WebEvent::TitleChanged(title) => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-                        "{title} - Unicorn HTTPS Browser"
+                        "{title} - {APP_NAME}"
                     )));
                     self.title = title;
                 }
-                WebEvent::LoadStarted => self.loading = true,
-                WebEvent::LoadFinished => self.loading = false,
+                WebEvent::LoadStarted => {
+                    self.loading = true;
+                    self.logs.push("페이지 불러오기 시작".to_owned());
+                }
+                WebEvent::LoadFinished => {
+                    self.loading = false;
+                    self.logs.push("페이지 불러오기 완료".to_owned());
+                }
             }
         }
     }
@@ -321,6 +348,13 @@ impl App {
         }
     }
 
+    /// 진행 중인 페이지 로드를 멈춘다. 멈춘 결과는 기록 패널의 로드 완료 줄로 확인한다.
+    fn stop_loading(&mut self) {
+        self.logs.push("페이지 불러오기 중지 요청".to_owned());
+        self.web_cmd(|v| v.stop());
+        self.loading = false;
+    }
+
     /// 주소창의 내용으로 이동한다. 스킴이 없으면 https://를 붙인다.
     fn go(&mut self) {
         let url = self.addr.trim().to_string();
@@ -338,12 +372,19 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.drain_logs();
-        // 웹뷰가 키보드 포커스를 가진 채 egui 영역을 누르면 포커스를 부모 창으로 돌린다. 웹뷰 영역 클릭은 웹뷰가 받는다.
-        if ctx.input(|i| i.pointer.any_pressed()) {
+    /// 프레임의 입력 이벤트를 egui가 읽기 전에 실행된다. 웹뷰 밖을 누르면 키보드 포커스를 부모 창으로 돌린다.
+    /// 웹뷰 영역 클릭은 웹뷰가 받으므로 건드리지 않는다.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let outside_press = raw_input.events.iter().any(|e| {
+            matches!(e, egui::Event::PointerButton { pos, pressed: true, .. } if !self.web_rect.contains(*pos))
+        });
+        if outside_press {
             self.web_cmd(|v| v.focus_parent());
         }
+    }
+
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.drain_logs();
         // egui에 포커스가 있을 때의 단축키. 웹뷰에 포커스가 있을 때는 drain_ui_events가 처리한다.
         if let Some(sc) = ctx.input(egui_shortcut) {
             self.apply_shortcut(ctx, sc);
@@ -407,8 +448,7 @@ impl eframe::App for App {
                         self.web_cmd(|v| v.reload());
                     }
                     if ui.button("■").clicked() {
-                        self.web_cmd(|v| v.stop());
-                        self.loading = false;
+                        self.stop_loading();
                     }
                     ui.separator();
                     if self.loading {
@@ -491,6 +531,7 @@ impl eframe::App for App {
             .frame(egui::Frame::none())
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
+                self.web_rect = rect;
                 if self.view.is_none() && self.view_error.is_none() {
                     match BrowserView::new(&*frame, &self.start_url, self.proxy_port, rect, ppp) {
                         Ok(view) => {
