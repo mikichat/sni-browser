@@ -10,8 +10,9 @@
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use rustls::{ClientConfig, ClientConnection, RootCertStore};
 use rustls::pki_types::ServerName;
@@ -368,20 +369,107 @@ pub fn doh_query(cfg: &Arc<ClientConfig>, query: &[u8], logs: &mut Vec<String>) 
     Err(format!("모든 DoH 서버 실패 — {}", failures.join(" / ")))
 }
 
+/// DoH 연결 풀의 최대 크기. 쉬고 있는 연결을 이만큼만 둔다.
+const DOH_POOL_MAX: usize = 4;
+
+/// 재사용할 수 있는 DoH 연결 하나와 그 서버 주소.
+struct DohConn {
+    ip: Ipv4Addr,
+    conn: ClientConnection,
+    stream: TcpStream,
+}
+
+/// 쉬고 있는 DoH 연결들. 꺼낸 연결은 풀에 없는 동안 한 요청만 쓴다.
+static DOH_POOL: Mutex<Vec<DohConn>> = Mutex::new(Vec::new());
+
+/// 지금까지 새로 맺은 DoH TLS 연결 수. 재사용 실측 테스트가 읽는다.
+static DOH_NEW_CONNS: AtomicUsize = AtomicUsize::new(0);
+
+/// 네트워크를 쓰는 테스트끼리 DoH 풀과 계측 카운터를 함께 쓰므로, 이 잠금을 잡고 직렬로 돌린다.
+#[cfg(test)]
+pub(crate) static DOH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// 풀에서 `ip`로 가는 연결 하나를 꺼낸다.
+fn pool_take(ip: Ipv4Addr) -> Option<DohConn> {
+    let mut pool = DOH_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let i = pool.iter().position(|c| c.ip == ip)?;
+    Some(pool.swap_remove(i))
+}
+
+/// 재사용할 수 있는 연결을 풀에 돌려준다. 풀이 찼으면 버려서 소켓을 닫는다.
+fn pool_put(c: DohConn) {
+    let mut pool = DOH_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < DOH_POOL_MAX {
+        pool.push(c);
+    }
+}
+
+/// HTTP/1.1 keep-alive 요청 바이트를 만든다.
+fn doh_request(host: &str, query: &[u8]) -> Vec<u8> {
+    let mut req = format!(
+        "POST /dns-query HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+        query.len()
+    )
+    .into_bytes();
+    req.extend_from_slice(query);
+    req
+}
+
+/// 응답이 온전히 끝났고 연결을 다음 요청에 써도 되는지 본다.
+/// HTTP/1.1이고, `Connection: close`가 없고, 길이가 Content-Length 또는 chunked로 정해져 있어야 한다.
+fn keep_alive_ok(raw: &[u8]) -> bool {
+    let Some(pos) = find_sub(raw, b"\r\n\r\n") else {
+        return false;
+    };
+    let head = &raw[..pos];
+    if !head.starts_with(b"HTTP/1.1 ") || !response_complete(raw) {
+        return false;
+    }
+    let closes = head.split(|&b| b == b'\n').any(|line| {
+        let l = String::from_utf8_lossy(trim_cr(line)).to_ascii_lowercase();
+        l.starts_with("connection:") && l.contains("close")
+    });
+    let (content_len, chunked) = framing(head);
+    !closes && (chunked || content_len == Some(raw.len() - pos - 4))
+}
+
+/// 연결 하나로 DoH 요청을 보내고 응답 전체를 받는다. 응답이 비었으면(서버가 닫은 유휴 연결) 실패다.
+/// 두 번째 값은 연결을 풀에 돌려줘도 되는지다.
+fn doh_exchange(conn: &mut ClientConnection, stream: &mut TcpStream, host: &str, req: &[u8]) -> Result<(Vec<u8>, bool), String> {
+    let raw = http_over_tls(conn, stream, host, req)?;
+    if raw.is_empty() {
+        return Err("서버가 응답 없이 연결을 닫았습니다".into());
+    }
+    let reusable = keep_alive_ok(&raw);
+    Ok((raw, reusable))
+}
+
 /// One DoH request to a single server. The connection is not split.
+/// 풀의 연결을 먼저 쓰고, 실패하면 새 연결로 한 번 다시 한다. 그래도 실패하면 Err다. 다음 서버로 넘기는 일은 호출하는 쪽이 한다.
 fn doh_query_at(cfg: &Arc<ClientConfig>, ip: Ipv4Addr, query: &[u8], logs: &mut Vec<String>) -> Result<Vec<u8>, String> {
     let host = ip.to_string();
+    let req = doh_request(&host, query);
+    if let Some(mut pooled) = pool_take(ip) {
+        let started = Instant::now();
+        match doh_exchange(&mut pooled.conn, &mut pooled.stream, &host, &req) {
+            Ok((raw, reusable)) => {
+                logs.push(format!("DoH {ip} 질의 {}ms, 연결 재사용", started.elapsed().as_millis()));
+                if reusable {
+                    pool_put(pooled);
+                }
+                return doh_body(&raw);
+            }
+            Err(e) => logs.push(format!("DoH {ip} 재사용 연결 실패({e}), 새 연결로 재시도")),
+        }
+    }
+    let started = Instant::now();
     let (mut conn, mut stream) = connect_tls(cfg, &host, ip, 443, false, logs)?;
-    let mut req = Vec::new();
-    req.extend_from_slice(
-        format!(
-            "POST /dns-query HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            query.len()
-        )
-        .as_bytes(),
-    );
-    req.extend_from_slice(query);
-    let raw = http_over_tls(&mut conn, &mut stream, &host, &req)?;
+    DOH_NEW_CONNS.fetch_add(1, Ordering::Relaxed);
+    let (raw, reusable) = doh_exchange(&mut conn, &mut stream, &host, &req)?;
+    logs.push(format!("DoH {ip} 질의 {}ms, 새 연결", started.elapsed().as_millis()));
+    if reusable {
+        pool_put(DohConn { ip, conn, stream });
+    }
     doh_body(&raw)
 }
 
@@ -568,10 +656,36 @@ mod tests {
         assert!(doh_body(b"HTTP/1.1 200 OK").is_err());
     }
 
+    #[test]
+    fn doh_request_asks_for_keep_alive() {
+        let req = doh_request("1.1.1.1", b"abc");
+        let text = String::from_utf8_lossy(&req);
+        assert!(text.contains("Connection: keep-alive\r\n"), "{text}");
+        assert!(text.contains("Content-Length: 3\r\n"), "{text}");
+        assert!(req.ends_with(b"abc"));
+    }
+
+    #[test]
+    fn keep_alive_needs_exact_length_and_no_close() {
+        let ok = resp("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n", b"abc");
+        assert!(keep_alive_ok(&ok));
+        let chunked = resp("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", b"3\r\nabc\r\n0\r\n\r\n");
+        assert!(keep_alive_ok(&chunked));
+        let closes = resp("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n", b"abc");
+        assert!(!keep_alive_ok(&closes));
+        let no_length = resp("HTTP/1.1 200 OK\r\n\r\n", b"abc");
+        assert!(!keep_alive_ok(&no_length));
+        let http10 = resp("HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\n", b"abc");
+        assert!(!keep_alive_ok(&http10));
+        let incomplete = resp("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", b"abc");
+        assert!(!keep_alive_ok(&incomplete));
+    }
+
     /// 실제 네트워크로 DoH 서버 각각에 질의한다. 기본 실행에서는 건너뛴다(`cargo test -- --ignored`).
     #[test]
     #[ignore]
     fn doh_servers_answer_over_network() {
+        let _guard = DOH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = build_config();
         for ip in DOH_SERVERS {
             let q = doh::build_query(0x1234, "www.youtube.com");
@@ -581,5 +695,41 @@ mod tests {
             let addrs = doh::parse_answers(&answer, 0x1234).unwrap();
             assert!(!addrs.is_empty(), "{ip}: A 레코드가 없습니다");
         }
+    }
+
+    /// 서로 다른 호스트 10개를 연속 질의할 때 DoH TLS 연결이 1개만 맺어지는지 본다. 총 소요 시간도 출력한다.
+    /// 실행: `cargo test doh_reuses_one_connection -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn doh_reuses_one_connection_for_ten_hosts() {
+        let _guard = DOH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = build_config();
+        DOH_POOL.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let hosts = [
+            "www.youtube.com",
+            "i.ytimg.com",
+            "s.ytimg.com",
+            "yt3.ggpht.com",
+            "fonts.gstatic.com",
+            "www.gstatic.com",
+            "accounts.google.com",
+            "play.google.com",
+            "www.google.com",
+            "apis.google.com",
+        ];
+        let before = DOH_NEW_CONNS.load(Ordering::Relaxed);
+        let started = Instant::now();
+        for host in hosts {
+            let q = doh::build_query(0x4321, host);
+            let mut logs = Vec::new();
+            let answer = doh_query(&cfg, &q, &mut logs).unwrap_or_else(|e| panic!("{host}: {e}\n{logs:?}"));
+            let addrs = doh::parse_answers(&answer, 0x4321).unwrap_or_else(|e| panic!("{host}: {e}"));
+            assert!(!addrs.is_empty(), "{host}: A 레코드가 없습니다");
+            println!("{host}: {logs:?}");
+        }
+        let total = started.elapsed();
+        let new_conns = DOH_NEW_CONNS.load(Ordering::Relaxed) - before;
+        println!("10개 질의 총 {}ms, 새 TLS 연결 {new_conns}개", total.as_millis());
+        assert_eq!(new_conns, 1, "연결 재사용이 깨졌습니다");
     }
 }
