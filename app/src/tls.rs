@@ -23,6 +23,13 @@ pub const SNI_HEAD_BYTES: usize = 1;
 /// Size of the following pieces.
 pub const CHUNK: usize = 64;
 
+/// DoH 서버는 1.1.1.1, 1.0.0.1, 8.8.8.8 순서로 시도한다. 서버 이름을 IP로 검증하므로 인증서에 IP SAN이 있어야 한다.
+const DOH_SERVERS: [Ipv4Addr; 3] = [
+    Ipv4Addr::new(1, 1, 1, 1),
+    Ipv4Addr::new(1, 0, 0, 1),
+    Ipv4Addr::new(8, 8, 8, 8),
+];
+
 pub fn build_config() -> Arc<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -46,6 +53,27 @@ fn flush_tls(conn: &mut ClientConnection, stream: &mut TcpStream) -> Result<usiz
     Ok(out.len())
 }
 
+/// 첫 레코드를 보낼 조각 구간 목록을 만든다. 네트워크를 쓰지 않는 순수 함수다.
+/// `sni`가 있고 `split`이면 서버 이름 시작에서 `SNI_HEAD_BYTES`(이름보다 길면 이름 길이)만큼 첫 조각에 두고,
+/// 나머지는 `CHUNK` 단위로 나눈다. 그 밖의 경우는 한 조각이다. 빈 버퍼는 빈 목록이다.
+pub fn split_plan(hello: &[u8], sni: Option<(usize, usize)>, split: bool) -> Vec<std::ops::Range<usize>> {
+    if hello.is_empty() {
+        return Vec::new();
+    }
+    let Some((at, len)) = sni.filter(|_| split) else {
+        return vec![0..hello.len()];
+    };
+    let cut = at.saturating_add(SNI_HEAD_BYTES.min(len)).min(hello.len());
+    let mut plan = vec![0..cut];
+    let mut p = cut;
+    while p < hello.len() {
+        let e = (p + CHUNK).min(hello.len());
+        plan.push(p..e);
+        p = e;
+    }
+    plan
+}
+
 /// Sends the first TLS flight. With `split`, the bytes are written in pieces so
 /// the host name is cut across TCP segments.
 fn send_first_flight(
@@ -66,46 +94,26 @@ fn send_first_flight(
     if hello.is_empty() {
         return Ok(());
     }
-    if !split {
+    let sni = find_sni(&hello);
+    let plan = split_plan(&hello, sni, split);
+    for (i, piece) in plan.iter().enumerate() {
         stream
-            .write_all(&hello)
+            .write_all(&hello[piece.clone()])
             .map_err(|e| format!("소켓 쓰기 실패: {e}"))?;
-        logs.push(format!("ClientHello {}바이트를 한 번에 보냄", hello.len()));
-        return Ok(());
+        let _ = stream.flush();
+        if i + 1 < plan.len() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
-    match find_sni(&hello) {
-        Some((at, len)) => {
-            let cut = (at + SNI_HEAD_BYTES.min(len)).min(hello.len());
-            let mut pieces: Vec<&[u8]> = Vec::new();
-            pieces.push(&hello[..cut]);
-            let mut p = cut;
-            while p < hello.len() {
-                let e = (p + CHUNK).min(hello.len());
-                pieces.push(&hello[p..e]);
-                p = e;
-            }
-            for (i, piece) in pieces.iter().enumerate() {
-                stream
-                    .write_all(piece)
-                    .map_err(|e| format!("소켓 쓰기 실패: {e}"))?;
-                let _ = stream.flush();
-                if i + 1 < pieces.len() {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-            }
-            logs.push(format!(
-                "ClientHello {}바이트를 {}조각으로 나눠 보냄 — 서버 이름은 {at}번 위치, 첫 조각에서 {}바이트만 노출",
-                hello.len(),
-                pieces.len(),
-                cut.saturating_sub(at)
-            ));
-        }
-        None => {
-            stream
-                .write_all(&hello)
-                .map_err(|e| format!("소켓 쓰기 실패: {e}"))?;
-            logs.push("ClientHello에서 서버 이름을 찾지 못해 나누지 않음".into());
-        }
+    match (split, sni) {
+        (false, _) => logs.push(format!("ClientHello {}바이트를 한 번에 보냄", hello.len())),
+        (true, Some((at, _))) => logs.push(format!(
+            "ClientHello {}바이트를 {}조각으로 나눠 보냄 — 서버 이름은 {at}번 위치, 첫 조각에서 {}바이트만 노출",
+            hello.len(),
+            plan.len(),
+            plan[0].end.saturating_sub(at)
+        )),
+        (true, None) => logs.push("ClientHello에서 서버 이름을 찾지 못해 나누지 않음".into()),
     }
     Ok(())
 }
@@ -203,12 +211,27 @@ pub fn http_over_tls(
     Ok(raw)
 }
 
-/// True when the response headers arrived and the body length is known.
+/// True when the response headers arrived and the body is complete: by the
+/// chunked terminator, or by Content-Length.
 fn response_complete(raw: &[u8]) -> bool {
     let Some(pos) = find_sub(raw, b"\r\n\r\n") else {
         return false;
     };
-    let head = &raw[..pos];
+    let (content_len, chunked) = framing(&raw[..pos]);
+    let body = &raw[pos + 4..];
+    if chunked {
+        walk_chunks(body, |_| {}).is_some()
+    } else if let Some(len) = content_len {
+        body.len() >= len
+    } else {
+        // No length: the server must close the connection to end the body.
+        // (Connection: close is sent, so EOF ends the loop.)
+        false
+    }
+}
+
+/// 응답 헤더에서 Content-Length 값과 chunked 여부를 찾는다. 헤더 이름은 대소문자를 가리지 않는다.
+fn framing(head: &[u8]) -> (Option<usize>, bool) {
     let mut content_len: Option<usize> = None;
     let mut chunked = false;
     for line in head.split(|&b| b == b'\n') {
@@ -223,15 +246,34 @@ fn response_complete(raw: &[u8]) -> bool {
             }
         }
     }
-    let body = &raw[pos + 4..];
-    if chunked {
-        body.ends_with(b"0\r\n\r\n")
-    } else if let Some(len) = content_len {
-        body.len() >= len
-    } else {
-        // No length: the server must close the connection to end the body.
-        // (Connection: close is sent, so EOF ends the loop.)
-        false
+    (content_len, chunked)
+}
+
+/// chunked 본문을 한 청크씩 읽어 데이터를 `sink`에 넘긴다.
+/// 0 길이 청크와 그 뒤 빈 줄까지 와야 Some이다. 덜 왔거나 형식이 잘못되었으면 None이다.
+fn walk_chunks(body: &[u8], mut sink: impl FnMut(&[u8])) -> Option<()> {
+    let mut p = 0;
+    loop {
+        let eol = find_sub(&body[p..], b"\r\n")?;
+        let size_line = std::str::from_utf8(&body[p..p + eol]).ok()?;
+        let size = usize::from_str_radix(size_line.split(';').next()?.trim(), 16).ok()?;
+        p += eol + 2;
+        if size == 0 {
+            // 트레일러 헤더 줄이 있을 수 있다. 빈 줄이 와야 끝이다.
+            loop {
+                let eol = find_sub(&body[p..], b"\r\n")?;
+                p += eol + 2;
+                if eol == 0 {
+                    return Some(());
+                }
+            }
+        }
+        let end = p.checked_add(size)?;
+        if !body.get(end..)?.starts_with(b"\r\n") {
+            return None;
+        }
+        sink(&body[p..end]);
+        p = end + 2;
     }
 }
 
@@ -270,17 +312,45 @@ pub fn http_plain(ip: Ipv4Addr, port: u16, request: &[u8]) -> Result<Vec<u8>, St
     Ok(raw)
 }
 
-/// DNS over HTTPS: POSTs the wire-format query to 1.1.1.1 and returns the answer.
+/// DNS over HTTPS: POSTs the wire-format query to DOH_SERVERS in order and
+/// returns the first answer. Every failed server is logged.
 pub fn doh_query(cfg: &Arc<ClientConfig>, query: &[u8], logs: &mut Vec<String>) -> Result<Vec<u8>, String> {
-    let ip = Ipv4Addr::new(1, 1, 1, 1);
-    let (mut conn, mut stream) = connect_tls(cfg, "1.1.1.1", ip, 443, false, logs)?;
+    let mut failures = Vec::new();
+    for ip in DOH_SERVERS {
+        match doh_query_at(cfg, ip, query, logs) {
+            Ok(answer) => {
+                logs.push(format!("DoH {ip} 응답: {}바이트", answer.len()));
+                return Ok(answer);
+            }
+            Err(e) => {
+                logs.push(format!("DoH {ip} 실패: {e}"));
+                failures.push(format!("{ip} {e}"));
+            }
+        }
+    }
+    Err(format!("모든 DoH 서버 실패 — {}", failures.join(" / ")))
+}
+
+/// One DoH request to a single server. The connection is not split.
+fn doh_query_at(cfg: &Arc<ClientConfig>, ip: Ipv4Addr, query: &[u8], logs: &mut Vec<String>) -> Result<Vec<u8>, String> {
+    let host = ip.to_string();
+    let (mut conn, mut stream) = connect_tls(cfg, &host, ip, 443, false, logs)?;
     let mut req = Vec::new();
-    req.extend_from_slice(b"POST /dns-query HTTP/1.1\r\nHost: 1.1.1.1\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: ");
-    req.extend_from_slice(query.len().to_string().as_bytes());
-    req.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+    req.extend_from_slice(
+        format!(
+            "POST /dns-query HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            query.len()
+        )
+        .as_bytes(),
+    );
     req.extend_from_slice(query);
-    let raw = http_over_tls(&mut conn, &mut stream, "1.1.1.1", &req)?;
-    let Some(pos) = find_sub(&raw, b"\r\n\r\n") else {
+    let raw = http_over_tls(&mut conn, &mut stream, &host, &req)?;
+    doh_body(&raw)
+}
+
+/// DoH 응답 전체에서 DNS 메시지(본문)만 꺼낸다. 200이 아니거나 본문이 덜 왔으면 Err다.
+fn doh_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let Some(pos) = find_sub(raw, b"\r\n\r\n") else {
         return Err("DoH 응답에 헤더가 없습니다".into());
     };
     let head = String::from_utf8_lossy(&raw[..pos]).to_string();
@@ -288,5 +358,155 @@ pub fn doh_query(cfg: &Arc<ClientConfig>, query: &[u8], logs: &mut Vec<String>) 
         let first = head.lines().next().unwrap_or("").to_string();
         return Err(format!("DoH 서버 응답: {first}"));
     }
-    Ok(raw[pos + 4..].to_vec())
+    let body = &raw[pos + 4..];
+    let (content_len, chunked) = framing(&raw[..pos]);
+    if chunked {
+        let mut out = Vec::new();
+        walk_chunks(body, |data| out.extend_from_slice(data))
+            .ok_or_else(|| "DoH chunked 본문이 끝나지 않았거나 잘못되었습니다".to_string())?;
+        return Ok(out);
+    }
+    match content_len {
+        Some(n) if body.len() < n => Err(format!(
+            "DoH 본문이 Content-Length {n}보다 짧습니다 ({}바이트)",
+            body.len()
+        )),
+        Some(n) => Ok(body[..n].to_vec()),
+        None => Ok(body.to_vec()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doh;
+
+    fn resp(head: &str, body: &[u8]) -> Vec<u8> {
+        let mut v = head.as_bytes().to_vec();
+        v.extend_from_slice(body);
+        v
+    }
+
+    #[test]
+    fn split_plan_cuts_one_byte_into_sni_then_chunks() {
+        let hello: Vec<u8> = (0..200).map(|i| i as u8).collect();
+        let plan = split_plan(&hello, Some((100, 15)), true);
+        assert_eq!(plan, vec![0..101, 101..165, 165..200]);
+    }
+
+    #[test]
+    fn split_plan_is_one_piece_without_split_or_sni() {
+        let hello = vec![0u8; 50];
+        assert_eq!(split_plan(&hello, Some((10, 5)), false), vec![0..50]);
+        assert_eq!(split_plan(&hello, None, true), vec![0..50]);
+        assert!(split_plan(&[], None, true).is_empty());
+    }
+
+    #[test]
+    fn split_plan_covers_buffer_in_order_without_gaps() {
+        for len in [1usize, 2, 63, 64, 65, 300] {
+            let hello = vec![0u8; len];
+            let plan = split_plan(&hello, Some((0, 1)), true);
+            let mut next = 0;
+            for r in &plan {
+                assert_eq!(r.start, next, "길이 {len}");
+                next = r.end;
+            }
+            assert_eq!(next, len, "길이 {len}");
+        }
+    }
+
+    #[test]
+    fn response_complete_by_content_length() {
+        let head = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
+        assert!(!response_complete(&resp(head, b"abcd")));
+        assert!(response_complete(&resp(head, b"abcde")));
+        assert!(response_complete(&resp(head, b"abcdeXYZ")));
+        assert!(!response_complete(&resp("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n", b"abcde")));
+    }
+
+    #[test]
+    fn response_complete_by_chunked_terminator() {
+        let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert!(!response_complete(&resp(head, b"4\r\nWiki\r\n")));
+        assert!(!response_complete(&resp(head, b"4\r\nWiki\r\n0\r\n")));
+        assert!(response_complete(&resp(head, b"4\r\nWiki\r\n0\r\n\r\n")));
+        assert!(response_complete(&resp(head, b"4\r\nWiki\r\n0\r\nX-Trailer: 1\r\n\r\n")));
+        assert!(!response_complete(&resp(head, b"4\r\nWiki\r\n0\r\nX-Trailer: 1\r\n")));
+    }
+
+    #[test]
+    fn chunk_data_that_looks_like_terminator_is_not_complete() {
+        let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        // 데이터 안의 "0\r\n\r\n"을 끝으로 오인하면 안 된다.
+        assert!(!response_complete(&resp(head, b"5\r\n0\r\n\r\n")));
+        assert!(response_complete(&resp(head, b"5\r\n0\r\n\r\n\r\n0\r\n\r\n")));
+    }
+
+    #[test]
+    fn response_complete_headers_are_case_insensitive() {
+        assert!(response_complete(&resp("HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n", b"abc")));
+        assert!(response_complete(&resp("HTTP/1.1 200 OK\r\nCONTENT-LENGTH:3\r\n\r\n", b"abc")));
+        assert!(response_complete(&resp("HTTP/1.1 200 OK\r\nTRANSFER-ENCODING: CHUNKED\r\n\r\n", b"0\r\n\r\n")));
+        assert!(response_complete(&resp("HTTP/1.1 200 OK\r\nTransfer-encoding: Chunked\r\n\r\n", b"0\r\n\r\n")));
+    }
+
+    #[test]
+    fn response_without_length_waits_for_close() {
+        assert!(!response_complete(&resp("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", b"anything")));
+    }
+
+    #[test]
+    fn walk_chunks_decodes_and_rejects_bad_input() {
+        let mut out = Vec::new();
+        walk_chunks(b"4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n", |d| out.extend_from_slice(d)).unwrap();
+        assert_eq!(out, b"Wikipedia");
+        assert!(walk_chunks(b"zz\r\nabc\r\n0\r\n\r\n", |_| {}).is_none());
+        assert!(walk_chunks(b"ffffffffffffffff\r\nabc", |_| {}).is_none());
+        assert!(walk_chunks(b"", |_| {}).is_none());
+    }
+
+    #[test]
+    fn doh_body_uses_content_length_only() {
+        let raw = resp("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n", b"abcTRAIL");
+        assert_eq!(doh_body(&raw).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn doh_body_decodes_chunked() {
+        let raw = resp("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", b"3\r\nabc\r\n0\r\n\r\n");
+        assert_eq!(doh_body(&raw).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn doh_body_without_length_takes_rest() {
+        let raw = resp("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", b"xyz");
+        assert_eq!(doh_body(&raw).unwrap(), b"xyz");
+    }
+
+    #[test]
+    fn doh_body_errors() {
+        let short = resp("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", b"abc");
+        assert!(doh_body(&short).unwrap_err().contains("짧습니다"));
+        let unfinished = resp("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", b"3\r\nabc\r\n");
+        assert!(doh_body(&unfinished).is_err());
+        let bad_status = resp("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", b"");
+        assert_eq!(doh_body(&bad_status).unwrap_err(), "DoH 서버 응답: HTTP/1.1 403 Forbidden");
+        assert!(doh_body(b"HTTP/1.1 200 OK").is_err());
+    }
+
+    /// 실제 네트워크로 DoH 서버 각각에 질의한다. 기본 실행에서는 건너뛴다(`cargo test -- --ignored`).
+    #[test]
+    #[ignore]
+    fn doh_servers_answer_over_network() {
+        let cfg = build_config();
+        for ip in DOH_SERVERS {
+            let q = doh::build_query(0x1234, "www.youtube.com");
+            let mut logs = Vec::new();
+            let answer = doh_query_at(&cfg, ip, &q, &mut logs)
+                .unwrap_or_else(|e| panic!("{ip}: {e}\n{logs:?}"));
+            let addrs = doh::parse_answers(&answer, 0x1234).unwrap();
+            assert!(!addrs.is_empty(), "{ip}: A 레코드가 없습니다");
+        }
+    }
 }
