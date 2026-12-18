@@ -58,3 +58,11 @@
 - 영상 상태는 모든 프레임의 `video` 이벤트(재생/일시정지 즉시, `timeupdate` 2초 제한)를 IPC로 받아 호스트 기준으로 `영상 재생 시작: <호스트>`, 10초 간격 `영상 재생 중: <호스트> t=N.N초`, `영상 일시정지`를 남긴다.
 - 광고 도메인 차단은 기본 끔(`block_ads: false`)이다. 내장 목록 33개(`DEFAULT_AD_DOMAINS`)와 `%APPDATA%\SNI Browser\blocklist.txt`를 합치며, `#` 주석·앞뒤 점 제거·소문자·공백 줄 무시·하위 도메인 일치 규칙을 쓴다. 60초마다 수정 시각이 바뀐 경우에만 다시 읽고, CONNECT와 평문 HTTP 모두 업스트림 연결·이름 해석 없이 403을 보낸다. `--proxy-only`에는 켜는 옵션이 없어 꺼진 상태로 시작하며, UI 체크박스가 `ProxyConfig.block_ads`를 직접 바꾸는 것은 코드와 단위 테스트로 확인한다.
 - wry 0.58.2는 `file:///C:/...` 출처 IPC를 `http::Uri` 파싱 실패로 버린다. 그래서 로컬 파일 페이지에서는 팝업 차단 목록 기록과 영상 상태 보고가 동작하지 않으며, `popup_check`는 검증 페이지를 127.0.0.1 로컬 HTTP 서버로 제공해 엄격 모드에서 `POPUP_CHECK_OK`를 확인한다.
+
+## 2026-12-19 라운드 8 — 뒤에서 열기
+
+- 기본 팝업 정책을 Background(뒤에서 열기)로 바꾼다. 설정 키 `popup_policy`는 `background`(기본)/`fake`/`block`/`same`이고, 값이 없거나 모르는 값이면 예전 `popup_block`만 있어도 `background`다. 콤보는 "뒤에서 열기(권장)"가 맨 앞이고 "가짜 열기"에서 권장 표시를 뗐다.
+- 뒤에서 열기는 wry 0.58의 `NewWindowResponse::Create { webview }`를 쓴다. 페이지의 `window.open`에 opener 관계가 있는 실제 창을 돌려주고, Background에서는 모든 프레임의 `window.open` 덮어쓰기를 하지 않는다. 숨긴 웹뷰는 부모와 같은 WebView2 환경(프로필·프록시 인자)을 쓰는 보이지 않는 1×1 자식 웹뷰이며, 동시 최대 2개(초과 시 가장 오래된 것 교체), 15초 자동 닫힘, 소리 끄기 스크립트, 안쪽 팝업 Deny를 적용한다. 로그는 `뒤에서 연 팝업: <주소> (15초 후 닫음)`, `뒤에서 연 팝업 닫음: <호스트>`다.
+- 사용자 차단 도메인은 '광고 도메인 차단' 체크박스와 상관없이 항상 차단한다. `AdBlocklist`는 내장 규칙(`default_rules`)과 사용자 규칙(`user_rules`)을 나눠 `is_blocked_with(host, now, builtin)`로 판정하고, 프록시는 사용자 규칙을 항상, 내장 규칙은 `block_ads`가 켜졌을 때만 본다. '이 도메인 차단'은 `dns::registrable_domain(호스트)`로 등록 도메인을 만들어 `blocklist.txt`에 한 줄 추가하고 활성 목록을 즉시 다시 읽는다.
+- 프레임 영상 감시 누락의 원인은 iframe 초기화 스크립트가 첫 `about:blank` 문서(readyState complete) 시점에 실행되면 MutationObserver와 DOMContentLoaded 리스너가 실제 문서가 아닌 이전 문서에 붙는 것이었다. 스크립트가 지금 `document`를 0.5초마다 다시 보고 문서가 바뀌면 관찰자를 다시 붙이며, `load`/`pageshow`에서도 다시 훑고, 이미 재생 중인 video는 붙이자마자 보고하며 `playing`/`ended` 사건도 받도록 고쳤다. 로컬 iframe 영상 페이지로 play_check 10회 반복 모두 PLAY_OK였다.
+- 검증: popup_check 엄격 모드 POPUP_CHECK_OK(쿠키 시나리오에서 Background 최상위·iframe만 재생 표시, FakeOpen·Block 없음, 숨긴 팝업 최대 2), verify.ps1 전 단계 PASS(경고 0, 테스트 141/0/4, selftest YouTube, 프록시 HTTP 200, play_check PLAY_OK 재생 시작 1.25초, popup_check POPUP_CHECK_OK). 설치 프로그램은 `installer/dist/sni-browser-0.5.0-setup.exe`(4,656,787바이트)다.

@@ -123,6 +123,27 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 - 광고 도메인 차단 연결 확인: 툴바 체크박스가 `self.settings.block_ads`(=`ProxyConfig.block_ads`)를 바꾸고 `on_setting_changed`로 저장되며, `--proxy-only`는 `block_ads=false`로 고정 시작한다. 프록시 단위 테스트가 켬/끔 403 동작을 검증한다.
 - M4 설치 프로그램 빌드: `installer/dist/sni-browser-0.4.0-setup.exe` (4.42MB, 4,638,947바이트). 설치 실행과 설치본 테스트는 지휘자 몫으로 남음.
 
+## 라운드 8 — 뒤에서 열기 (Haiku 워커 4개 + MCode)
+
+배경: 광고 팝업이 실제 페이지로 로드되어 노출 기록(쿠키 등)이 남아야 다음 클릭이 플레이어로 넘어가는 사이트가 있다. 가짜 열기로는 다음 클릭도 팝업이 반복됐다.
+완료 기준: 보이지 않는 실제 팝업(뒤에서 열기) 기본, 사용자 차단 도메인 항상 적용, 프레임 영상 감시 누락 수정, 문서 정합성, 검증·설치 프로그램 0.5.0.
+
+- [x] H1 r8-blocklist: `proxy.rs` `add_user_block_domain` 구현, `dns.rs` `registrable_domain`(`aaf57b5`)
+- [x] H2 r8-docs: README·app/CLAUDE.md 라운드 8 초안과 버전 0.5.0(`3b3ba44`, `7b2eb31`)
+- [x] H3 r8-popupcheck: `popup_check` 쿠키 시나리오 6건·`RESULT_JSON`, `verify.ps1` 팝업 실패 시나리오 이름 표시(`7e8300e`, `bc74411`)
+- [x] H4 r8-playcheck: `play_check` `--popup-policy background`·`--click-until-play`(`7ebec58`)
+- [x] MCode M5: `webview.rs` Background 숨긴 웹뷰(`NewWindowResponse::Create`, 최대 2개, 15초, 소리 끄기, 안쪽 팝업 Deny, `hidden_popup_count`), `main.rs` 뒤에서 열기 기본·콤보·로그·차단 메뉴 항목·이 도메인 차단 버튼·테스트 (`3aefca9`, `85153a0`)
+- [x] MCode M6: r8 브랜치 네 개 `--no-ff` 병합(`72cb839`, `96e09a4`, `28d8983`, `5b3760b`), 사용자 차단 도메인 항상 적용(`7c0e1b0`), 프레임 영상 감시 수정(`e3eb72f`), 문서 정합성(`0c6bc43`), verify 전 단계 PASS, 설치 프로그램 0.5.0 빌드
+
+### 라운드 8 통합 결과 (MCode M6)
+
+- H1~H4 브랜치는 파일 범위가 겹치지 않아 충돌 없이 `--no-ff` 병합했다.
+- 사용자 차단 도메인은 '광고 도메인 차단' 설정과 상관없이 항상 막는다. `AdBlocklist`를 내장/사용자 규칙으로 나눠 `is_blocked_with(host, now, builtin)`로 판정하고, '이 도메인 차단'은 `dns::registrable_domain`으로 등록 도메인을 만들어 `add_user_block_domain`을 부르며 활성 목록을 즉시 다시 읽는다. README의 잘못된 설명(예전 `popup_block` 호환, Background가 가짜 창을 돌려준다는 설명, 닫힘 로그 주소, `PLAY_AFTER_CLICKS` 표기, `block_ads`가 사용자 목록에도 적용된다는 설명)을 실제 구현에 맞게 고쳤다.
+- 프레임 영상 감시 누락의 원인은 iframe 초기화 스크립트가 첫 `about:blank` 문서(readyState complete) 시점에 실행되면 MutationObserver와 DOMContentLoaded 리스너가 실제 문서가 아닌 이전 문서에 붙는 것이었다. 0.5초마다 지금 `document`를 다시 보고 문서가 바뀌면 관찰자를 다시 붙이며, `load`/`pageshow`에서도 다시 훑고, 이미 재생 중인 video는 즉시 보고하며 `playing`/`ended`를 받도록 고쳤다. 로컬 iframe 영상 페이지로 `play_check` 10회 반복에서 10/10 `PLAY_OK`(수정 전에는 5회 중 3회 실패)를 확인했다.
+- 엄격 `popup_check` `POPUP_CHECK_OK`: 쿠키 시나리오 6건에서 Background 최상위·iframe만 재생 표시, FakeOpen·Block은 표시 없음, 숨긴 팝업 최대 2.
+- M6 verify.ps1 전 단계 PASS: 경고 0, 테스트 141/0/4, selftest YouTube, 프록시 HTTP 200, play_check PLAY_OK 재생 시작 1.25초·현재 5.41초, popup_check POPUP_CHECK_OK(86.4초).
+- M6 설치 프로그램 빌드: `installer/dist/sni-browser-0.5.0-setup.exe` (4.44MB, 4,656,787바이트). 설치 실행 금지 지침에 따라 설치 실행은 하지 않았다.
+
 ## 라운드 7 이후
 
 - [ ] 실사용 테스트에서 나온 문제 수정 (라운드마다 추가)
