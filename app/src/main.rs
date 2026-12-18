@@ -218,6 +218,7 @@ fn onoff(on: bool) -> &'static str {
 /// 설정 파일에 쓰는 팝업 정책 문자열.
 fn popup_policy_key(policy: PopupPolicy) -> &'static str {
     match policy {
+        PopupPolicy::Background => "background",
         PopupPolicy::FakeOpen => "fake",
         PopupPolicy::Block => "block",
         PopupPolicy::SameView => "same",
@@ -227,6 +228,7 @@ fn popup_policy_key(policy: PopupPolicy) -> &'static str {
 /// 화면에 보여 주는 팝업 정책 이름.
 fn popup_policy_label(policy: PopupPolicy) -> &'static str {
     match policy {
+        PopupPolicy::Background => "뒤에서 열기",
         PopupPolicy::FakeOpen => "가짜 열기(권장)",
         PopupPolicy::Block => "차단",
         PopupPolicy::SameView => "같은 화면",
@@ -236,6 +238,7 @@ fn popup_policy_label(policy: PopupPolicy) -> &'static str {
 /// 설정 파일의 popup_policy 값("fake"/"block"/"same", 따옴표 포함 가능)을 정책으로 바꾼다. 모르는 값이면 None이다.
 fn parse_popup_policy(value: &str) -> Option<PopupPolicy> {
     match value.trim().trim_matches('"') {
+        "background" => Some(PopupPolicy::Background),
         "fake" => Some(PopupPolicy::FakeOpen),
         "block" => Some(PopupPolicy::Block),
         "same" => Some(PopupPolicy::SameView),

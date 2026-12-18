@@ -597,6 +597,13 @@ fn is_peer_teardown(e: &io::Error) -> bool {
     )
 }
 
+/// 사용자 차단 목록(blocklist.txt)에 도메인 한 줄을 추가하고 다음 연결부터 적용한다. 아직 구현 전이다.
+#[allow(dead_code)]
+pub fn add_user_block_domain(host: &str) -> Result<(), String> {
+    let _ = host;
+    Err("아직 구현되지 않았다".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

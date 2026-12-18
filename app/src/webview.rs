@@ -75,6 +75,9 @@ pub enum PopupPolicy {
     /// 모든 프레임의 window.open이 실제 창 없이 '열린 것처럼 보이는 가짜 창'을 돌려준다. 주소는 차단 목록에 남긴다.
     /// 아직 구현 전이라 Block과 같게 동작한다.
     FakeOpen = 2,
+    /// 페이지에는 열린 창을 주되, 그 주소를 화면에 보이지 않는 웹뷰에서 실제로 잠시 로드한 뒤 닫는다.
+    /// 아직 구현 전이라 FakeOpen과 같게 동작한다.
+    Background = 3,
 }
 
 /// 어떤 프레임의 video 요소 재생 상태 한 건
@@ -370,6 +373,12 @@ impl BrowserView {
         self.navigate(url)
     }
 
+    /// 지금 화면 뒤에서 로드 중인 팝업 웹뷰 수. 아직 구현 전이라 항상 0이다.
+    #[allow(dead_code)]
+    pub fn hidden_popup_count(&self) -> usize {
+        0
+    }
+
     /// 모든 프레임의 video 재생 상태 보고를 모두 가져온다. 보고가 없으면 빈 목록이다.
     #[allow(dead_code)]
     pub fn poll_video_status(&self) -> Vec<VideoStatus> {
@@ -396,6 +405,8 @@ impl PopupPolicy {
             PopupPolicy::SameView
         } else if value == PopupPolicy::FakeOpen as u8 {
             PopupPolicy::FakeOpen
+        } else if value == PopupPolicy::Background as u8 {
+            PopupPolicy::Background
         } else {
             PopupPolicy::Block
         }
@@ -414,7 +425,9 @@ enum PopupAction {
 /// 정책과 요청 주소로 처리 방식을 정한다. 웹뷰 없이 테스트할 수 있게 순수 함수로 둔다.
 fn decide_popup(policy: PopupPolicy, url: &str) -> PopupAction {
     match policy {
-        PopupPolicy::Block | PopupPolicy::FakeOpen => PopupAction::Block(blocked_label(url)),
+        PopupPolicy::Block | PopupPolicy::FakeOpen | PopupPolicy::Background => {
+            PopupAction::Block(blocked_label(url))
+        }
         PopupPolicy::SameView => PopupAction::SameView(url.to_string()),
     }
 }
