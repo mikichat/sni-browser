@@ -2,6 +2,7 @@
 //
 // 사용법: play_check <url>... [--urls-file 파일] [--proxy] [--no-split] [--no-doh] [--no-tlsrec]
 //                    [--compare] [--seek] [--play-secs N] [--timeout-secs N]
+//                    [--popup-policy fake|block|same] [--click <선택자> [--click-count N] [--click-interval-ms M]]
 //         play_check --handshake-only <호스트>
 //   <url>             검사할 주소. 여러 개를 나열할 수 있다.
 //   --urls-file       주소를 한 줄에 하나씩 적은 파일. 빈 줄과 #으로 시작하는 줄은 건너뛴다.
@@ -14,6 +15,10 @@
 //   --play-secs N     currentTime이 N초 이상 늘면 PLAY_OK다(기본 5).
 //   --timeout-secs N  재생 확인 제한 시간(기본 60초). 탐색 확인도 같은 시간을 따로 쓴다.
 //   --handshake-only  웹뷰 없이 프로세스 안의 프록시에 CONNECT해 rustls로 TLS 핸드셰이크만 해 본다. 설정 조합마다 OK/FAIL을 낸다. 페이지 본문은 읽지 않는다.
+//   --popup-policy    새 창 요청 처리 방식(기본 fake). fake는 실제 창 없이 가짜 창 객체를 돌려주고, block은 열지 않고, same은 같은 화면에서 연다. 차단 목록 수를 결과에 싣는다.
+//   --click           로드가 끝나면 최상위 문서의 선택자 요소를 element.click()으로 누른다. 클릭 전후 최상위 주소가 바뀌면 NAV_CHANGED를 낸다.
+//   --click-count     클릭 횟수(기본 1). --click-interval-ms는 클릭 간격(기본 1000ms)이다. 클릭 뒤에도 영상 상태를 계속 본다.
+//   영상은 최상위 문서의 video뿐 아니라 모든 프레임의 보고(BrowserView::poll_video_status)로도 판정한다. 프레임 판정은 호스트만 보여 준다.
 //
 // 창 이벤트 루프는 프로세스당 한 번만 만들 수 있어서 URL마다 자식 프로세스(--child --result-file <파일>)를 띄운다.
 
@@ -36,6 +41,7 @@ mod proxy;
 #[path = "../src/webview.rs"]
 mod webview;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -50,7 +56,7 @@ use eframe::egui;
 use proxy::ProxyConfig;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection};
-use webview::{BrowserView, WebEvent};
+use webview::{BrowserView, PopupPolicy, VideoStatus, WebEvent};
 
 /// 영상 상태를 읽는 주기.
 const PROBE_EVERY: Duration = Duration::from_secs(2);
@@ -70,6 +76,11 @@ const WINDOW_SIZE: [f32; 2] = [1280.0, 800.0];
 const TOP_BAR_HEIGHT: f32 = 40.0;
 /// 요약 줄에 싣는 사유의 최대 글자 수.
 const REASON_CHARS: usize = 160;
+/// --click 기본 횟수와 간격(ms).
+const DEFAULT_CLICK_COUNT: u32 = 1;
+const DEFAULT_CLICK_INTERVAL_MS: u64 = 1000;
+/// 로드 완료 이벤트가 없어도 클릭을 시작하는 시각. 광고 때문에 로드가 끝나지 않는 페이지를 위한 대비다.
+const CLICK_START_FALLBACK: Duration = Duration::from_secs(10);
 
 /// 영상 상태를 읽는 JS. 재생 시작 시각은 페이지 안에서 50ms마다 살펴 한 번 기록한다. 일시정지면 음소거 후 재생을 시도한다.
 const PROBE_JS: &str = r#"(() => {
@@ -111,6 +122,12 @@ struct Cli {
     result_file: Option<PathBuf>,
     /// --handshake-only 대상 호스트. 있으면 재생 판정 대신 핸드셰이크만 본다.
     handshake_only: Option<String>,
+    /// 새 창 요청 처리 방식. --popup-policy로 고르고 기본은 가짜 창(FakeOpen)이다.
+    popup: PopupPolicy,
+    /// --click 선택자. 있으면 로드 뒤 이 요소를 클릭한다.
+    click: Option<String>,
+    click_count: u32,
+    click_interval_ms: u64,
 }
 
 impl Cli {
@@ -152,11 +169,31 @@ fn parse_args() -> Result<Cli, String> {
         child: false,
         result_file: None,
         handshake_only: None,
+        popup: PopupPolicy::FakeOpen,
+        click: None,
+        click_count: DEFAULT_CLICK_COUNT,
+        click_interval_ms: DEFAULT_CLICK_INTERVAL_MS,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--proxy" => cli.proxy = true,
+            "--popup-policy" => {
+                cli.popup = parse_popup_policy(&next_value(&mut it, "--popup-policy")?)?;
+            }
+            "--click" => cli.click = Some(next_value(&mut it, "--click")?),
+            "--click-count" => {
+                let v = next_value(&mut it, "--click-count")?;
+                cli.click_count = v
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| *n >= 1)
+                    .ok_or_else(|| format!("잘못된 클릭 횟수: {v}"))?;
+            }
+            "--click-interval-ms" => {
+                let v = next_value(&mut it, "--click-interval-ms")?;
+                cli.click_interval_ms = v.parse().map_err(|_| format!("잘못된 클릭 간격(ms): {v}"))?;
+            }
             "--no-split" => cli.split = false,
             "--no-doh" => cli.doh = false,
             "--no-tlsrec" => cli.record = false,
@@ -262,6 +299,48 @@ fn json_token<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     Some(rest[..end].trim())
 }
 
+/// URL에서 호스트(포트 포함)만 남긴다. 경로, 쿼리, 사용자 정보는 뺀다. 스킴이 없으면 원문을 그대로 돌려준다.
+fn host_of(url: &str) -> String {
+    let Some((_, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    if host.is_empty() {
+        "(호스트 없음)".to_string()
+    } else {
+        host.to_string()
+    }
+}
+
+/// --popup-policy 값을 새 창 정책으로 바꾼다.
+fn parse_popup_policy(v: &str) -> Result<PopupPolicy, String> {
+    match v {
+        "fake" => Ok(PopupPolicy::FakeOpen),
+        "block" => Ok(PopupPolicy::Block),
+        "same" => Ok(PopupPolicy::SameView),
+        _ => Err(format!("잘못된 팝업 정책: {v} (fake, block, same 중 하나)")),
+    }
+}
+
+/// 정책의 명령줄 이름. 자식 프로세스에 넘기고 결과 JSON에도 쓴다.
+fn popup_arg(p: PopupPolicy) -> &'static str {
+    match p {
+        PopupPolicy::FakeOpen => "fake",
+        PopupPolicy::Block => "block",
+        PopupPolicy::SameView => "same",
+    }
+}
+
+/// 선택자 요소를 클릭하는 JS. 요소가 없으면 missing, 선택자가 잘못되면 bad-selector를 돌려준다.
+fn click_js(selector: &str) -> String {
+    format!(
+        "(() => {{ try {{ const el = document.querySelector({}); if (!el) return 'missing'; el.click(); return 'ok'; }} catch (e) {{ return 'bad-selector'; }} }})()",
+        jstr(selector)
+    )
+}
+
 /// 영상 한 번 측정한 값. 빠진 값은 None이다.
 #[derive(Default)]
 struct Sample {
@@ -323,6 +402,13 @@ struct Outcome {
     fields: Fields,
 }
 
+/// --click 설정. 선택자 요소를 total번 interval 간격으로 클릭한다.
+struct ClickPlan {
+    selector: String,
+    total: u32,
+    interval: Duration,
+}
+
 /// 판정 한 번을 담당하는 앱. 웹뷰, 측정 결과 채널, 판정 상태를 든다.
 struct Check {
     view: BrowserView,
@@ -345,6 +431,27 @@ struct Check {
     title: String,
     blocked: bool,
     done: bool,
+    /// 클릭 스크립트 결과 채널. 결과 문자열(ok, missing, bad-selector)이 들어온다.
+    click_tx: Sender<String>,
+    click_rx: Receiver<String>,
+    click: Option<ClickPlan>,
+    /// 페이지 로드 완료 이벤트를 받았는지. 클릭은 로드 뒤에 시작한다.
+    load_done: bool,
+    clicks_sent: u32,
+    clicks_ok: u32,
+    last_click: Option<Instant>,
+    /// 첫 클릭 직전의 최상위 주소. 이 주소와 달라지면 NAV_CHANGED다.
+    nav_base: Option<String>,
+    nav_changed: bool,
+    /// 프레임별 최신 영상 상태. 키는 프레임 주소다.
+    frames: BTreeMap<String, VideoStatus>,
+    /// 프레임별로 처음 본 재생 위치. 여기서 play_secs만큼 늘면 재생 성공이다.
+    frame_base: BTreeMap<String, f64>,
+    /// 영상이 있는 프레임의 호스트(경로·쿼리 제외).
+    frame_hosts: BTreeSet<String>,
+    popup_name: &'static str,
+    /// 차단된 새 창 요청 수.
+    blocked_count: u32,
 }
 
 impl Check {
@@ -372,7 +479,7 @@ impl Check {
             Phase::Play => {
                 let base = *self.base_t.get_or_insert(t);
                 if t - base >= self.play_secs {
-                    self.play_passed(ctx, t);
+                    self.play_passed(ctx, format!("PLAY_OK t={t:.2}"));
                 }
             }
             Phase::Seek {
@@ -400,12 +507,9 @@ impl Check {
         }
     }
 
-    /// 재생 확인을 통과했다. 탐색 옵션이 없으면 끝내고, 있으면 길이의 절반으로 옮긴다.
-    fn play_passed(&mut self, ctx: &egui::Context, t: f64) {
-        self.play = Some(Step {
-            ok: true,
-            detail: format!("PLAY_OK t={t:.2}"),
-        });
+    /// 재생 확인을 통과했다. detail은 근거(최상위 t 또는 프레임 호스트)다. 탐색 옵션이 없으면 끝내고, 있으면 길이의 절반으로 옮긴다.
+    fn play_passed(&mut self, ctx: &egui::Context, detail: String) {
+        self.play = Some(Step { ok: true, detail });
         if !self.seek_on {
             self.finish(ctx, None);
             return;
@@ -466,6 +570,96 @@ impl Check {
         }
     }
 
+    /// 차단된 새 창 요청을 센다.
+    fn on_popups(&mut self) {
+        for url in self.view.poll_blocked_popups() {
+            self.blocked_count += 1;
+            println!("[팝업] 차단 {} (합계 {})", host_of(&url), self.blocked_count);
+        }
+    }
+
+    /// 모든 프레임의 영상 보고를 받아 프레임별 최신 상태를 갱신한다. 영상 프레임 호스트는 처음 볼 때 한 번 알린다.
+    fn on_frames(&mut self, ctx: &egui::Context) {
+        for status in self.view.poll_video_status() {
+            let host = host_of(&status.frame_url);
+            if self.frame_hosts.insert(host.clone()) {
+                println!("[프레임] 영상 호스트 {host} · 재생 위치 {:.2}초", status.current_time);
+            }
+            self.frames.insert(status.frame_url.clone(), status);
+        }
+        if !self.done && matches!(self.phase, Phase::Play) {
+            self.check_frames(ctx);
+        }
+    }
+
+    /// 프레임마다 처음 본 재생 위치에서 play_secs만큼 늘었는지 본다. 하나라도 늘면 재생 성공이다.
+    fn check_frames(&mut self, ctx: &egui::Context) {
+        let mut hit: Option<(String, f64)> = None;
+        for (url, status) in &self.frames {
+            let base = *self.frame_base.entry(url.clone()).or_insert(status.current_time);
+            if hit.is_none() && status.current_time - base >= self.play_secs {
+                hit = Some((host_of(url), status.current_time));
+            }
+        }
+        if let Some((host, t)) = hit {
+            self.play_passed(ctx, format!("PLAY_OK 프레임 {host} t={t:.2}"));
+        }
+    }
+
+    /// --click이 있으면 로드가 끝난 뒤(또는 대비 시각 뒤) 선택자 요소를 간격을 두고 클릭한다.
+    fn drive_clicks(&mut self) {
+        let Some(plan) = self.click.as_ref() else {
+            return;
+        };
+        if self.clicks_sent >= plan.total {
+            return;
+        }
+        if !self.load_done && self.started.elapsed() < CLICK_START_FALLBACK {
+            return;
+        }
+        if self.last_click.map_or(false, |t| t.elapsed() < plan.interval) {
+            return;
+        }
+        let js = click_js(&plan.selector);
+        let total = plan.total;
+        if self.clicks_sent == 0 {
+            self.nav_base = Some(self.url.clone());
+        }
+        self.clicks_sent += 1;
+        self.last_click = Some(Instant::now());
+        println!("[클릭] {}/{total} 시도", self.clicks_sent);
+        let tx = self.click_tx.clone();
+        if let Err(e) = self.view.eval_with_callback(&js, move |json| {
+            let _ = tx.send(json);
+        }) {
+            println!("[클릭] 스크립트 실행 실패: {e}");
+        }
+    }
+
+    /// 클릭 스크립트의 결과를 센다. ok는 요소를 찾아 클릭했다는 뜻이다.
+    fn on_click_results(&mut self) {
+        while let Ok(json) = self.click_rx.try_recv() {
+            let res = unjson(&json);
+            if res == "ok" {
+                self.clicks_ok += 1;
+            }
+            println!("[클릭] 결과 {res}");
+        }
+    }
+
+    /// 클릭 전 최상위 주소와 지금 주소가 다르면 한 번 알린다.
+    fn check_nav(&mut self) {
+        if self.nav_changed {
+            return;
+        }
+        if let Some(base) = &self.nav_base {
+            if *base != self.url {
+                println!("NAV_CHANGED {base} -> {}", self.url);
+                self.nav_changed = true;
+            }
+        }
+    }
+
     /// 주소 변경을 기록하고, 동의·로그인 화면이면 한 번 알린다.
     fn on_url(&mut self, url: String) {
         if !self.blocked {
@@ -506,6 +700,15 @@ impl Check {
             Some(_) => jstr("SEEK_FAIL"),
             None => "null".into(),
         };
+        let frame_hosts = if self.frame_hosts.is_empty() {
+            "null".to_string()
+        } else {
+            let list: Vec<&str> = self.frame_hosts.iter().map(String::as_str).collect();
+            jstr(&list.join(", "))
+        };
+        let click_on = self.click.is_some();
+        let clicks_sent = if click_on { self.clicks_sent.to_string() } else { "null".into() };
+        let clicks_ok = if click_on { self.clicks_ok.to_string() } else { "null".into() };
         let fields: Fields = vec![
             ("verdict", jstr(if play.ok { "PLAY_OK" } else { "PLAY_FAIL" })),
             ("seek", seek_lit),
@@ -523,6 +726,12 @@ impl Check {
             ("title", jstr(&self.title)),
             ("final_url", jstr(&self.url)),
             ("blocked", self.blocked.to_string()),
+            ("video_frame_hosts", frame_hosts),
+            ("popup_policy", jstr(self.popup_name)),
+            ("blocked_popups", self.blocked_count.to_string()),
+            ("clicks_sent", clicks_sent),
+            ("clicks_ok", clicks_ok),
+            ("nav_changed", self.nav_changed.to_string()),
         ];
         if let Ok(mut slot) = self.outcome.lock() {
             *slot = Some(Outcome { ok, fields });
@@ -543,16 +752,22 @@ impl eframe::App for Check {
             match event {
                 WebEvent::UrlChanged(url) => self.on_url(url),
                 WebEvent::TitleChanged(title) => self.title = title,
-                WebEvent::LoadStarted | WebEvent::LoadFinished => {}
+                WebEvent::LoadStarted => {}
+                WebEvent::LoadFinished => self.load_done = true,
             }
         }
 
         while let Ok(json) = self.probe_rx.try_recv() {
             self.on_sample(ctx, json);
         }
+        self.on_popups();
+        self.on_frames(ctx);
+        self.on_click_results();
+        self.check_nav();
 
         if !self.done {
             self.check_timeout(ctx);
+            self.drive_clicks();
             if !self.done && self.last_probe.map_or(true, |t| t.elapsed() >= PROBE_EVERY) {
                 self.last_probe = Some(Instant::now());
                 self.probe();
@@ -685,6 +900,12 @@ fn child_session(cli: &Cli) -> (bool, Fields) {
     let timeout = Duration::from_secs(cli.timeout_secs);
     let play_secs = cli.play_secs;
     let seek_on = cli.seek;
+    let popup = cli.popup;
+    let click = cli.click.clone().map(|selector| ClickPlan {
+        selector,
+        total: cli.click_count,
+        interval: Duration::from_millis(cli.click_interval_ms),
+    });
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(WINDOW_SIZE)
@@ -697,6 +918,7 @@ fn child_session(cli: &Cli) -> (bool, Fields) {
         options,
         Box::new(move |cc| {
             let (probe_tx, probe_rx) = channel::<String>();
+            let (click_tx, click_rx) = channel::<String>();
             // 처음 위치는 임시값이다. 첫 프레임의 set_rect가 패널 영역에 맞춘다.
             let placeholder = egui::Rect::from_min_size(
                 egui::pos2(0.0, TOP_BAR_HEIGHT),
@@ -709,6 +931,7 @@ fn child_session(cli: &Cli) -> (bool, Fields) {
                 placeholder,
                 cc.egui_ctx.pixels_per_point(),
             )?;
+            view.set_popup_policy(popup);
             view.set_repaint_context(cc.egui_ctx.clone());
             Ok(Box::new(Check {
                 view,
@@ -734,6 +957,20 @@ fn child_session(cli: &Cli) -> (bool, Fields) {
                 title: String::new(),
                 blocked: false,
                 done: false,
+                click_tx,
+                click_rx,
+                click,
+                load_done: false,
+                clicks_sent: 0,
+                clicks_ok: 0,
+                last_click: None,
+                nav_base: None,
+                nav_changed: false,
+                frames: BTreeMap::new(),
+                frame_base: BTreeMap::new(),
+                frame_hosts: BTreeSet::new(),
+                popup_name: popup_arg(popup),
+                blocked_count: 0,
             }))
         }),
     );
@@ -831,6 +1068,15 @@ fn summary_line(run: &Run, doh: bool) -> String {
     parts.push(format!("해상도 {}", res_cell(r)));
     parts.push(format!("버퍼 여유 {}초", fmt_num(get_num(r, "buffer_headroom"))));
     parts.push(format!("드롭 {}", drop_cell(r)));
+    let hosts = text_or_dash(r, "video_frame_hosts");
+    if hosts != "-" {
+        parts.push(format!("영상 프레임 {hosts}"));
+    }
+    parts.push(format!(
+        "팝업 {} 차단 {}",
+        text_or_dash(r, "popup_policy"),
+        text_or_dash(r, "blocked_popups")
+    ));
     if run.code != 0 {
         let reason: String = text_or_dash(r, "reason").chars().take(REASON_CHARS).collect();
         parts.push(format!("사유 {reason}"));
@@ -909,6 +1155,15 @@ fn run_child_process(
     }
     if cli.seek {
         cmd.arg("--seek");
+    }
+    cmd.arg("--popup-policy").arg(popup_arg(cli.popup));
+    if let Some(selector) = &cli.click {
+        cmd.arg("--click")
+            .arg(selector)
+            .arg("--click-count")
+            .arg(cli.click_count.to_string())
+            .arg("--click-interval-ms")
+            .arg(cli.click_interval_ms.to_string());
     }
     cmd.arg(url);
 
@@ -1106,7 +1361,7 @@ fn main() {
         Ok(cli) => cli,
         Err(e) => {
             eprintln!(
-                "{e}\n사용법: play_check <url>... [--urls-file 파일] [--proxy] [--no-split] [--no-doh] [--no-tlsrec] [--compare] [--seek] [--play-secs N] [--timeout-secs N]\n        play_check --handshake-only <호스트>"
+                "{e}\n사용법: play_check <url>... [--urls-file 파일] [--proxy] [--no-split] [--no-doh] [--no-tlsrec] [--compare] [--seek] [--play-secs N] [--timeout-secs N] [--popup-policy fake|block|same] [--click 선택자] [--click-count N] [--click-interval-ms M]\n        play_check --handshake-only <호스트>"
             );
             process::exit(2);
         }
@@ -1152,6 +1407,31 @@ mod tests {
     fn json_string_round_trips() {
         let s = "a\"b\\c\nd\te 한글";
         assert_eq!(unjson(&jstr(s)), s);
+    }
+
+    #[test]
+    fn host_drops_path_query_and_userinfo() {
+        assert_eq!(host_of("https://ads.example.test:8443/a/b?x=1#f"), "ads.example.test:8443");
+        assert_eq!(host_of("http://user:pw@127.0.0.1:8000/x"), "127.0.0.1:8000");
+        assert_eq!(host_of("https://h.example.test"), "h.example.test");
+        assert_eq!(host_of("about:blank"), "about:blank");
+        assert_eq!(host_of("file:///C:/x/y.html"), "(호스트 없음)");
+    }
+
+    #[test]
+    fn popup_policy_names_round_trip() {
+        for name in ["fake", "block", "same"] {
+            assert_eq!(popup_arg(parse_popup_policy(name).unwrap()), name);
+        }
+        assert!(parse_popup_policy("open").is_err());
+    }
+
+    #[test]
+    fn click_script_quotes_selector() {
+        let sel = "button[data-x=\"a\"]";
+        let js = click_js(sel);
+        assert!(js.contains(&format!("querySelector({})", jstr(sel))));
+        assert!(js.contains("'missing'") && js.contains("'ok'"));
     }
 
     #[test]
