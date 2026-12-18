@@ -61,6 +61,16 @@ pub enum Shortcut {
     Escape,
 }
 
+/// 새 창 요청(window.open, target=_blank)을 어떻게 처리할지
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PopupPolicy {
+    /// 열지 않고 차단 목록에 남긴다.
+    Block,
+    /// 지금 화면을 그 주소로 바꾼다(기존 동작).
+    SameView,
+}
+
 /// eframe 창 안에 붙인 WebView2 자식 웹뷰 한 개
 pub struct BrowserView {
     // 필드는 선언 순서대로 버려지므로 웹뷰가 먼저 닫히고 WebContext가 나중에 닫힌다.
@@ -262,6 +272,18 @@ impl BrowserView {
             }
         }
         self.events.try_iter().collect()
+    }
+
+    /// 새 창 요청 처리 방식을 바꾼다. 아직 구현 전이라 항상 SameView로 동작한다.
+    #[allow(dead_code)]
+    pub fn set_popup_policy(&self, policy: PopupPolicy) {
+        let _ = policy;
+    }
+
+    /// 차단된 새 창 요청 주소를 모두 가져온다. 아직 구현 전이라 항상 비어 있다.
+    #[allow(dead_code)]
+    pub fn poll_blocked_popups(&self) -> Vec<String> {
+        Vec::new()
     }
 
     /// 쌓인 단축키·포커스·전체 화면 이벤트를 모두 가져온다.
