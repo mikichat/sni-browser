@@ -179,7 +179,7 @@ fn play_mismatches(policy: PopupPolicy, result: &PlayResult) -> Vec<String> {
                 ));
             }
         }
-        PopupPolicy::Block | PopupPolicy::FakeOpen => {
+        PopupPolicy::Block | PopupPolicy::FakeOpen | PopupPolicy::Background => {
             let want_started = policy == PopupPolicy::FakeOpen;
             if result.started != want_started {
                 out.push(if want_started {
