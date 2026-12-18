@@ -26,7 +26,7 @@ use eframe::egui;
 use rustls::ClientConfig;
 
 use proxy::ProxyConfig;
-use webview::{BrowserView, PopupPolicy, Shortcut, UiEvent, WebEvent};
+use webview::{BrowserView, PopupPolicy, Shortcut, UiEvent, VideoStatus, WebEvent};
 
 const FONT_PATH: &str = r"C:\Windows\Fonts\malgun.ttf";
 
@@ -44,6 +44,12 @@ const HOME_URL: &str = "https://www.youtube.com/";
 
 /// 툴바 팝업 메뉴에 보여 주는 최근 차단 주소 수.
 const BLOCKED_LIMIT: usize = 10;
+
+/// 가짜 열기로 기록된 차단 목록 항목의 접두사. webview.rs의 표기와 맞춰야 한다.
+const FAKE_OPEN_PREFIX: &str = "가짜 열기: ";
+
+/// 재생 중 영상 위치를 다시 기록하는 간격(초).
+const VIDEO_LOG_STEP: f64 = 10.0;
 
 /// 설정 파일이 없거나 창 크기 값이 잘못되었을 때 쓰는 창 크기(논리 픽셀).
 const DEFAULT_WINDOW: [f32; 2] = [1120.0, 760.0];
@@ -98,11 +104,12 @@ fn main() -> eframe::Result<()> {
     let (saved, load_note) = match load_settings() {
         Ok(s) => {
             let note = format!(
-                "설정 불러옴: SNI 쪼개기 {}, 암호화 DNS {}, TLS 레코드 분할 {}, 팝업 차단 {}, 창 {}×{}",
+                "설정 불러옴: SNI 쪼개기 {}, 암호화 DNS {}, TLS 레코드 분할 {}, 팝업 {}, 광고 도메인 차단 {}, 창 {}×{}",
                 onoff(s.split_sni),
                 onoff(s.use_doh),
                 onoff(s.tls_record_split),
-                onoff(s.popup_block),
+                popup_policy_label(s.popup_policy),
+                onoff(s.block_ads),
                 s.window[0],
                 s.window[1]
             );
@@ -178,8 +185,10 @@ struct Settings {
     split_sni: bool,
     use_doh: bool,
     tls_record_split: bool,
-    /// 새 창 요청(팝업)을 열지 않고 기록만 남길지. 설정 파일에 키가 없으면 켬이다.
-    popup_block: bool,
+    /// 팝업 정책. 설정 파일에 키가 없으면 FakeOpen(가짜 열기)이다.
+    popup_policy: PopupPolicy,
+    /// 광고 도메인 차단. 기본은 끔이다.
+    block_ads: bool,
     /// 마지막으로 연 창의 안쪽 크기. 전체 화면일 때는 갱신하지 않는다.
     window: [f32; 2],
 }
@@ -190,7 +199,8 @@ impl Default for Settings {
             split_sni: true,
             use_doh: true,
             tls_record_split: true,
-            popup_block: true,
+            popup_policy: PopupPolicy::FakeOpen,
+            block_ads: false,
             window: DEFAULT_WINDOW,
         }
     }
@@ -205,12 +215,31 @@ fn onoff(on: bool) -> &'static str {
     }
 }
 
-/// 팝업 차단 설정을 웹뷰의 새 창 처리 정책으로 바꾼다.
-fn popup_policy(block: bool) -> PopupPolicy {
-    if block {
-        PopupPolicy::Block
-    } else {
-        PopupPolicy::SameView
+/// 설정 파일에 쓰는 팝업 정책 문자열.
+fn popup_policy_key(policy: PopupPolicy) -> &'static str {
+    match policy {
+        PopupPolicy::FakeOpen => "fake",
+        PopupPolicy::Block => "block",
+        PopupPolicy::SameView => "same",
+    }
+}
+
+/// 화면에 보여 주는 팝업 정책 이름.
+fn popup_policy_label(policy: PopupPolicy) -> &'static str {
+    match policy {
+        PopupPolicy::FakeOpen => "가짜 열기(권장)",
+        PopupPolicy::Block => "차단",
+        PopupPolicy::SameView => "같은 화면",
+    }
+}
+
+/// 설정 파일의 popup_policy 값("fake"/"block"/"same", 따옴표 포함 가능)을 정책으로 바꾼다. 모르는 값이면 None이다.
+fn parse_popup_policy(value: &str) -> Option<PopupPolicy> {
+    match value.trim().trim_matches('"') {
+        "fake" => Some(PopupPolicy::FakeOpen),
+        "block" => Some(PopupPolicy::Block),
+        "same" => Some(PopupPolicy::SameView),
+        _ => None,
     }
 }
 
@@ -223,14 +252,21 @@ fn keep_recent(list: &mut Vec<String>, url: String) {
     }
 }
 
-/// 차단 목록 항목을 메뉴에서 다시 열 수 있는지 본다. 웹뷰가 주소 대신 넣은 표시용 라벨
-/// ("(빈 주소)")과 빈 값은 실제 주소가 아니므로 열지 않는다.
-fn can_open_blocked(label: &str) -> bool {
-    let trimmed = label.trim();
-    if trimmed.is_empty() {
-        return false;
+/// 차단 목록 항목에서 '다시 열기'로 열 수 있는 실제 주소를 꺼낸다. '가짜 열기: ' 접두사가 있으면 떼어 낸다.
+/// 웹뷰가 주소 대신 넣은 표시용 라벨("(빈 주소)")과 빈 값은 실제 주소가 아니므로 None이다.
+fn blocked_open_target(entry: &str) -> Option<&str> {
+    let trimmed = entry.trim();
+    let target = trimmed.strip_prefix(FAKE_OPEN_PREFIX).unwrap_or(trimmed).trim();
+    if target.is_empty() || (target.starts_with('(') && target.ends_with(')')) {
+        return None;
     }
-    !(trimmed.starts_with('(') && trimmed.ends_with(')'))
+    Some(target)
+}
+
+/// 차단 목록 항목을 메뉴에서 다시 열 수 있는지 본다.
+#[allow(dead_code)]
+fn can_open_blocked(entry: &str) -> bool {
+    blocked_open_target(entry).is_some()
 }
 
 /// 설정 파일 경로. `APPDATA` 환경 변수가 없으면 실패한다.
@@ -255,11 +291,17 @@ fn save_settings(s: &Settings) -> Result<(), String> {
     std::fs::write(&path, format_settings(s)).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// 설정 값을 JSON 텍스트로 만든다. 값이 bool과 숫자뿐이라 직접 쓴다.
+/// 설정 값을 JSON 텍스트로 만든다. 값이 bool, 숫자, 문자열뿐이라 직접 쓴다.
 fn format_settings(s: &Settings) -> String {
     format!(
-        "{{\n  \"split_sni\": {},\n  \"use_doh\": {},\n  \"tls_record_split\": {},\n  \"popup_block\": {},\n  \"window_width\": {},\n  \"window_height\": {}\n}}\n",
-        s.split_sni, s.use_doh, s.tls_record_split, s.popup_block, s.window[0], s.window[1]
+        "{{\n  \"split_sni\": {},\n  \"use_doh\": {},\n  \"tls_record_split\": {},\n  \"popup_policy\": \"{}\",\n  \"block_ads\": {},\n  \"window_width\": {},\n  \"window_height\": {}\n}}\n",
+        s.split_sni,
+        s.use_doh,
+        s.tls_record_split,
+        popup_policy_key(s.popup_policy),
+        s.block_ads,
+        s.window[0],
+        s.window[1]
     )
 }
 
@@ -282,12 +324,93 @@ fn parse_settings(text: &str) -> Settings {
             .filter(|v| (200.0..=10000.0).contains(v))
             .unwrap_or(default)
     };
+    // 팝업 정책은 popup_policy 문자열을 먼저 보고, 없으면 예전 popup_block(bool)을 읽는다(true→fake, false→same).
+    let policy = json_raw(text, "popup_policy")
+        .and_then(parse_popup_policy)
+        .or_else(|| {
+            json_raw(text, "popup_block")
+                .and_then(|v| v.parse::<bool>().ok())
+                .map(|b| if b { PopupPolicy::FakeOpen } else { PopupPolicy::SameView })
+        })
+        .unwrap_or(d.popup_policy);
     Settings {
         split_sni: flag("split_sni", d.split_sni),
         use_doh: flag("use_doh", d.use_doh),
         tls_record_split: flag("tls_record_split", d.tls_record_split),
-        popup_block: flag("popup_block", d.popup_block),
+        popup_policy: policy,
+        block_ads: flag("block_ads", d.block_ads),
         window: [size("window_width", d.window[0]), size("window_height", d.window[1])],
+    }
+}
+
+/// 프레임별 영상 재생 상태. 같은 프레임의 재생 시작·10초 간격·일시정지를 한 번씩만 기록해 로그가 쏟아지지 않게 한다.
+#[derive(Default)]
+struct VideoLog {
+    /// frame_url별 (재생 중인지, 마지막으로 기록한 재생 위치(초)).
+    frames: std::collections::HashMap<String, (bool, f64)>,
+}
+
+impl VideoLog {
+    /// 상태 한 건을 반영하고 기록할 줄이 있으면 돌려준다. 같은 상태의 반복 보고는 무시한다.
+    fn update(&mut self, status: &VideoStatus) -> Option<String> {
+        let host = frame_host(&status.frame_url);
+        let entry = self
+            .frames
+            .entry(status.frame_url.clone())
+            .or_insert((false, 0.0));
+        if status.paused {
+            // 재생 중이던 프레임이 멈췄을 때만 한 번 기록한다.
+            if entry.0 {
+                entry.0 = false;
+                return Some("영상 일시정지".to_string());
+            }
+            return None;
+        }
+        let t = status.current_time;
+        if !entry.0 {
+            entry.0 = true;
+            entry.1 = t;
+            return Some(format!("영상 재생 시작: {host}"));
+        }
+        // 반복 재생·탐색으로 위치가 뒤로 가면 그 위치부터 다시 10초를 센다.
+        if t < entry.1 {
+            entry.1 = t;
+            return None;
+        }
+        if t - entry.1 >= VIDEO_LOG_STEP {
+            entry.1 = t;
+            return Some(format!("영상 재생 중: {host} t={t:.1}초"));
+        }
+        None
+    }
+
+    /// 최상위 페이지가 바뀌면 이전 페이지 프레임의 상태를 잊는다.
+    fn clear(&mut self) {
+        self.frames.clear();
+    }
+}
+
+/// 영상 상태를 보낸 프레임 주소에서 호스트만 뽑는다. 포트와 경로는 뺀다.
+/// file 주소는 '로컬 파일', 주소를 읽지 못하면 '알 수 없음'이다.
+fn frame_host(frame_url: &str) -> String {
+    let s = frame_url.trim();
+    if s.to_ascii_lowercase().starts_with("file:") {
+        return "로컬 파일".to_string();
+    }
+    let Some((_, rest)) = s.split_once("://") else {
+        return "알 수 없음".to_string();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(inner) = authority.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        "알 수 없음".to_string()
+    } else {
+        host.to_string()
     }
 }
 
@@ -341,12 +464,14 @@ struct App {
     settings: Arc<ProxyConfig>,
     // 마지막으로 연 창의 안쪽 크기. 전체 화면이 아닐 때 갱신하고 종료할 때 저장한다.
     window: [f32; 2],
-    // 팝업 차단 체크박스 값. 설정 파일에 저장하고 웹뷰 정책에 반영한다.
-    popup_block: bool,
+    // 팝업 콤보 값. 설정 파일에 저장하고 웹뷰 정책에 반영한다.
+    popup_policy: PopupPolicy,
     // 현재 페이지에서 차단된 새 창 요청 수. 페이지 주소가 바뀌면 0이 된다.
     blocked_count: usize,
-    // 차단된 주소 최근 BLOCKED_LIMIT개. 툴바 메뉴에 보여 준다.
+    // 차단된 주소 최근 BLOCKED_LIMIT개(가짜 열기 항목 포함). 툴바 메뉴에 보여 준다.
     blocked_recent: Vec<String>,
+    // 모든 프레임의 영상 재생 상태를 모아 로그로 남긴다.
+    video_log: VideoLog,
     proxy_port: Option<u16>,
     view: Option<BrowserView>,
     // 프록시나 웹뷰 생성 실패 문구. 있으면 본문 자리에 보여 준다.
@@ -367,7 +492,7 @@ impl App {
             split_sni: AtomicBool::new(saved.split_sni),
             use_doh: AtomicBool::new(saved.use_doh),
             tls_record_split: AtomicBool::new(saved.tls_record_split),
-            block_ads: AtomicBool::new(false),
+            block_ads: AtomicBool::new(saved.block_ads),
         });
         // 포트 0은 빈 포트를 고른다. 실제 포트는 프록시 시작 로그에 남는다.
         let (proxy_port, view_error) =
@@ -389,9 +514,10 @@ impl App {
             log_open: true,
             settings,
             window: saved.window,
-            popup_block: saved.popup_block,
+            popup_policy: saved.popup_policy,
             blocked_count: 0,
             blocked_recent: Vec::new(),
+            video_log: VideoLog::default(),
             proxy_port,
             view: None,
             view_error,
@@ -425,6 +551,18 @@ impl App {
         }
     }
 
+    /// 모든 프레임이 보고한 video 재생 상태를 받아 기록 패널에 남긴다.
+    fn drain_video_status(&mut self) {
+        let Some(view) = &self.view else {
+            return;
+        };
+        for status in view.poll_video_status() {
+            if let Some(line) = self.video_log.update(&status) {
+                self.logs.push(line);
+            }
+        }
+    }
+
     /// 웹뷰 이벤트를 처리한다. 주소창에 입력 중이면 주소는 바꾸지 않는다.
     fn drain_web_events(&mut self, ctx: &egui::Context) {
         let Some(view) = &self.view else {
@@ -433,9 +571,10 @@ impl App {
         for event in view.poll_events() {
             match event {
                 WebEvent::UrlChanged(url) => {
-                    // 최상위 주소가 바뀌면 이전 페이지에서 차단된 팝업 기록을 비운다.
+                    // 최상위 주소가 바뀌면 이전 페이지에서 차단된 팝업 기록과 영상 상태를 비운다.
                     self.blocked_count = 0;
                     self.blocked_recent.clear();
+                    self.video_log.clear();
                     if !self.addr_focused {
                         self.addr = url;
                     }
@@ -557,12 +696,16 @@ impl App {
         }
     }
 
-    /// 팝업 차단 체크박스가 바뀌었을 때 웹뷰 정책을 바꾸고 설정 파일에 저장한다.
-    fn on_popup_block_changed(&mut self) {
+    /// 팝업 콤보가 바뀌었을 때 웹뷰 정책을 바꾸고 설정 파일에 저장한다.
+    /// window.open을 감싼 스크립트는 페이지에 심겨 있으므로 다음 페이지 로드부터 새 정책을 쓴다.
+    fn on_popup_policy_changed(&mut self) {
         if let Some(view) = &self.view {
-            view.set_popup_policy(popup_policy(self.popup_block));
+            view.set_popup_policy(self.popup_policy);
         }
-        self.logs.push(format!("팝업 차단 설정: {}", onoff(self.popup_block)));
+        self.logs.push(format!(
+            "팝업 설정: {}. 다음 페이지 로드부터 적용됩니다.",
+            popup_policy_label(self.popup_policy)
+        ));
         if let Err(e) = save_settings(&self.current_settings()) {
             self.logs.push(format!("설정 저장 실패: {e}"));
         }
@@ -574,7 +717,8 @@ impl App {
             split_sni: self.settings.split_sni.load(Ordering::Relaxed),
             use_doh: self.settings.use_doh.load(Ordering::Relaxed),
             tls_record_split: self.settings.tls_record_split.load(Ordering::Relaxed),
-            popup_block: self.popup_block,
+            popup_policy: self.popup_policy,
+            block_ads: self.settings.block_ads.load(Ordering::Relaxed),
             window: self.window,
         }
     }
@@ -608,6 +752,7 @@ impl eframe::App for App {
         // 차단 기록을 먼저 받은 뒤 주소 변경을 처리해야, 같은 프레임에서 이전 페이지의 기록이 비워진다.
         self.drain_blocked_popups();
         self.drain_web_events(ctx);
+        self.drain_video_status();
         self.drain_ui_events(ctx);
 
         // 전체 화면이 아닐 때의 창 크기를 기억해 두었다가 종료할 때 저장한다.
@@ -738,26 +883,47 @@ impl eframe::App for App {
                         self.settings.tls_record_split.store(record, Ordering::Relaxed);
                         self.on_setting_changed("TLS 레코드 분할", record);
                     }
+                    ui.separator();
+                    ui.label("팝업:");
+                    let mut policy = self.popup_policy;
+                    egui::ComboBox::from_id_salt("popup_policy")
+                        .selected_text(popup_policy_label(policy))
+                        .show_ui(ui, |ui| {
+                            for p in [PopupPolicy::FakeOpen, PopupPolicy::Block, PopupPolicy::SameView] {
+                                ui.selectable_value(&mut policy, p, popup_policy_label(p));
+                            }
+                        })
+                        .response
+                        .on_hover_text("가짜 열기: 새 창 없이 열린 것처럼 보이는 창을 돌려줍니다. 바꾼 값은 다음 페이지 로드부터 적용됩니다.");
+                    if policy != self.popup_policy {
+                        self.popup_policy = policy;
+                        self.on_popup_policy_changed();
+                    }
+                    let mut block_ads = self.settings.block_ads.load(Ordering::Relaxed);
                     let r = ui
-                        .checkbox(&mut self.popup_block, "팝업 차단")
-                        .on_hover_text("새 창·광고 팝업을 열지 않고 기록에 남깁니다.");
+                        .checkbox(&mut block_ads, "광고 도메인 차단")
+                        .on_hover_text("광고 도메인 목록에 있는 호스트로 가는 연결을 거부합니다.");
                     if r.changed() {
-                        self.on_popup_block_changed();
+                        self.settings.block_ads.store(block_ads, Ordering::Relaxed);
+                        self.on_setting_changed("광고 도메인 차단", block_ads);
                     }
                     if self.blocked_count > 0 {
                         let mut open: Option<String> = None;
                         ui.menu_button(format!("차단된 팝업 {}", self.blocked_count), |ui| {
-                            for url in &self.blocked_recent {
-                                let label: String = url.chars().take(80).collect();
-                                if can_open_blocked(url) {
-                                    if ui.button(label).on_hover_text(url).clicked() {
-                                        open = Some(url.clone());
-                                        ui.close_menu();
+                            for entry in &self.blocked_recent {
+                                let label: String = entry.chars().take(80).collect();
+                                match blocked_open_target(entry) {
+                                    Some(target) => {
+                                        if ui.button(label).on_hover_text(entry).clicked() {
+                                            open = Some(target.to_string());
+                                            ui.close_menu();
+                                        }
                                     }
-                                } else {
-                                    // '(빈 주소)' 같은 표시용 라벨은 실제 주소가 아니므로 클릭할 수 없게 보여 준다.
-                                    ui.add_enabled(false, egui::Button::new(label))
-                                        .on_hover_text("주소가 없어 다시 열 수 없습니다.");
+                                    None => {
+                                        // '(빈 주소)' 같은 표시용 라벨은 실제 주소가 아니므로 클릭할 수 없게 보여 준다.
+                                        ui.add_enabled(false, egui::Button::new(label))
+                                            .on_hover_text("주소가 없어 다시 열 수 없습니다.");
+                                    }
                                 }
                             }
                         });
@@ -802,11 +968,16 @@ impl eframe::App for App {
                 let rect = ui.max_rect();
                 self.web_rect = rect;
                 if self.view.is_none() && self.view_error.is_none() {
-                    match BrowserView::new(&*frame, &self.start_url, self.proxy_port, rect, ppp) {
+                    match BrowserView::new_with_policy(
+                        &*frame,
+                        &self.start_url,
+                        self.proxy_port,
+                        rect,
+                        ppp,
+                        self.popup_policy,
+                    ) {
                         Ok(view) => {
                             view.set_repaint_context(ctx.clone());
-                            // 저장된 팝업 정책을 웹뷰를 만든 직후 적용한다.
-                            view.set_popup_policy(popup_policy(self.popup_block));
                             self.view = Some(view);
                         }
                         Err(e) => self.view_error = Some(e),
@@ -1087,34 +1258,136 @@ mod tests {
             split_sni: false,
             use_doh: true,
             tls_record_split: false,
-            popup_block: false,
+            popup_policy: PopupPolicy::Block,
+            block_ads: true,
             window: [900.5, 640.0],
         };
         let text = format_settings(&s);
-        assert!(text.contains("\"popup_block\": false"));
+        assert!(text.contains("\"popup_policy\": \"block\""));
+        assert!(text.contains("\"block_ads\": true"));
+        // 예전 bool 키는 더 이상 쓰지 않는다.
+        assert!(!text.contains("popup_block"));
         assert_eq!(parse_settings(&text), s);
     }
 
     #[test]
-    fn settings_without_popup_key_block_by_default() {
-        // 키가 없는 예전 설정 파일은 팝업 차단을 켠 상태로 읽는다.
+    fn popup_policy_serializes_and_parses_all_values() {
+        for (policy, key) in [
+            (PopupPolicy::FakeOpen, "fake"),
+            (PopupPolicy::Block, "block"),
+            (PopupPolicy::SameView, "same"),
+        ] {
+            assert_eq!(popup_policy_key(policy), key);
+            assert_eq!(parse_popup_policy(&format!("\"{key}\"")), Some(policy));
+            assert_eq!(parse_popup_policy(key), Some(policy));
+        }
+        assert_eq!(parse_popup_policy("\"other\""), None);
+    }
+
+    #[test]
+    fn settings_popup_policy_defaults_to_fake_and_reads_legacy_block() {
+        // 키가 없는 예전 설정 파일은 가짜 열기(기본 정책)로 읽는다.
         let old = "{\"split_sni\": true, \"use_doh\": true, \"tls_record_split\": true, \"window_width\": 1120, \"window_height\": 760}";
-        assert!(parse_settings(old).popup_block);
-        let off = "{\"popup_block\": false}";
-        assert!(!parse_settings(off).popup_block);
+        assert_eq!(parse_settings(old).popup_policy, PopupPolicy::FakeOpen);
+        // 예전 popup_block(bool)은 읽기만 호환한다. true→fake, false→same.
+        assert_eq!(parse_settings("{\"popup_block\": true}").popup_policy, PopupPolicy::FakeOpen);
+        assert_eq!(parse_settings("{\"popup_block\": false}").popup_policy, PopupPolicy::SameView);
+        // popup_policy가 있으면 그 값이 우선이다.
+        let both = "{\"popup_policy\": \"block\", \"popup_block\": true}";
+        assert_eq!(parse_settings(both).popup_policy, PopupPolicy::Block);
+        assert_eq!(
+            parse_settings("{\"popup_policy\": \"same\"}").popup_policy,
+            PopupPolicy::SameView
+        );
+        // 모르는 문자열은 예전 키도 없으면 기본값 fake다.
+        assert_eq!(parse_settings("{\"popup_policy\": \"wat\"}").popup_policy, PopupPolicy::FakeOpen);
+    }
+
+    #[test]
+    fn block_ads_defaults_to_off_and_round_trips() {
+        assert!(!Settings::default().block_ads);
+        assert!(!parse_settings("").block_ads);
+        assert!(parse_settings("{\"block_ads\": true}").block_ads);
+        assert!(!parse_settings("{\"block_ads\": false}").block_ads);
     }
 
     #[test]
     fn blocked_popup_menu_does_not_open_display_labels() {
         // 실제 주소는 다시 열 수 있다.
-        assert!(can_open_blocked("https://example.com/ad"));
+        assert_eq!(blocked_open_target("https://example.com/ad"), Some("https://example.com/ad"));
         assert!(can_open_blocked("http://example.com/blank"));
         assert!(can_open_blocked("https://example.com/a(b)"));
+        // 가짜 열기 항목은 접두사를 떼고 실제 주소를 연다.
+        assert_eq!(
+            blocked_open_target("가짜 열기: https://example.com/ad"),
+            Some("https://example.com/ad")
+        );
+        assert!(!can_open_blocked("가짜 열기: (빈 주소)"));
         // '(빈 주소)' 같은 표시용 라벨과 빈 값은 다시 열지 않는다.
         assert!(!can_open_blocked("(빈 주소)"));
         assert!(!can_open_blocked("  (빈 주소)  "));
         assert!(!can_open_blocked(""));
         assert!(!can_open_blocked("   "));
+    }
+
+    #[test]
+    fn video_log_reports_start_periodic_and_pause_once() {
+        let mut log = VideoLog::default();
+        let status = |url: &str, t: f64, paused: bool| VideoStatus {
+            frame_url: url.to_string(),
+            current_time: t,
+            paused,
+        };
+        let player = "https://player.example/embed/1";
+        // 처음 일시정지 보고는 기록하지 않는다.
+        assert_eq!(log.update(&status(player, 0.0, true)), None);
+        // 재생 시작은 한 번만 남긴다.
+        assert_eq!(
+            log.update(&status(player, 0.5, false)),
+            Some("영상 재생 시작: player.example".to_string())
+        );
+        assert_eq!(log.update(&status(player, 2.5, false)), None);
+        assert_eq!(log.update(&status(player, 9.9, false)), None);
+        // 시작 위치(0.5)에서 10초가 지나면 한 줄 남기고, 그 뒤 다시 10초를 센다.
+        assert_eq!(
+            log.update(&status(player, 10.6, false)),
+            Some("영상 재생 중: player.example t=10.6초".to_string())
+        );
+        assert_eq!(log.update(&status(player, 15.0, false)), None);
+        assert_eq!(
+            log.update(&status(player, 20.7, false)),
+            Some("영상 재생 중: player.example t=20.7초".to_string())
+        );
+        // 반복 재생으로 위치가 뒤로 가면 새 위치부터 다시 센다.
+        assert_eq!(log.update(&status(player, 0.2, false)), None);
+        assert_eq!(log.update(&status(player, 10.3, false)),
+            Some("영상 재생 중: player.example t=10.3초".to_string()));
+        // 일시정지는 재생 중이던 프레임에서 한 번만 남긴다.
+        assert_eq!(log.update(&status(player, 11.0, true)), Some("영상 일시정지".to_string()));
+        assert_eq!(log.update(&status(player, 11.0, true)), None);
+        // 다른 프레임은 따로 센다.
+        let other = "https://video.example:8443/watch";
+        assert_eq!(
+            log.update(&status(other, 3.0, false)),
+            Some("영상 재생 시작: video.example".to_string())
+        );
+        assert_eq!(log.update(&status(other, 13.0, false)),
+            Some("영상 재생 중: video.example t=13.0초".to_string()));
+        log.clear();
+        assert_eq!(
+            log.update(&status(player, 1.0, false)),
+            Some("영상 재생 시작: player.example".to_string())
+        );
+    }
+
+    #[test]
+    fn frame_host_extracts_hostname_without_port() {
+        assert_eq!(frame_host("https://www.youtube.com/embed/abc?x=1"), "www.youtube.com");
+        assert_eq!(frame_host("http://player.example:8080/x"), "player.example");
+        assert_eq!(frame_host("https://user@cdn.example/a"), "cdn.example");
+        assert_eq!(frame_host("http://[::1]:8080/x"), "::1");
+        assert_eq!(frame_host("file:///C:/tmp/a.html"), "로컬 파일");
+        assert_eq!(frame_host(""), "알 수 없음");
     }
 
     #[test]
@@ -1136,7 +1409,8 @@ mod tests {
         // 잘못된 값과 없는 키는 각각 기본값을 쓴다.
         assert!(s.use_doh);
         assert!(s.tls_record_split);
-        assert!(s.popup_block);
+        assert_eq!(s.popup_policy, PopupPolicy::FakeOpen);
+        assert!(!s.block_ads);
         // 너무 작은 너비는 버리고 기본 너비를 쓴다.
         assert_eq!(s.window, [DEFAULT_WINDOW[0], 600.0]);
     }
