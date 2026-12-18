@@ -991,9 +991,14 @@ fn init_script(initial_policy: PopupPolicy) -> String {
     };
   } catch (e) {}
 
-  // video 재생 상태를 앱에 보낸다. timeupdate는 video마다 2초에 한 번만 보낸다.
+  // video 재생 상태를 앱에 보낸다. timeupdate와 주기 확인은 video마다 2초에 한 번만 보낸다.
+  // iframe에서는 초기화 스크립트가 첫 about:blank 문서 시점에 실행되고 실제 문서가 뒤에 오는 경우가 있다.
+  // 그래서 문서 객체를 고정하지 않고, 지금 document를 주기적으로 다시 보며 새 문서에 관찰자를 다시 붙인다.
   var watched = typeof WeakSet === 'function' ? new WeakSet() : null;
   var VIDEO_INTERVAL_MS = 2000;
+  var VIDEO_SCAN_MS = 500;
+  var observedDoc = null;
+  var mutationObserver = null;
   function sendVideo(v) {
     try {
       var t = Number(v.currentTime);
@@ -1015,17 +1020,22 @@ fn init_script(initial_policy: PopupPolicy) -> String {
       if (v.__sniVideoWatched) return;
       v.__sniVideoWatched = true;
     }
-    var last = 0;
     function report() {
-      last = Date.now();
+      v.__sniLastReport = Date.now();
       sendVideo(v);
     }
     v.addEventListener('play', report);
+    v.addEventListener('playing', report);
     v.addEventListener('pause', report);
+    v.addEventListener('ended', report);
     v.addEventListener('timeupdate', function () {
       var now = Date.now();
-      if (now - last >= VIDEO_INTERVAL_MS) report();
+      if (now - (v.__sniLastReport || 0) >= VIDEO_INTERVAL_MS) report();
     });
+    // 이미 재생 중이거나 위치가 0이 아닌 video는 붙이자마자 한 번 보고한다.
+    try {
+      if (!v.paused || Number(v.currentTime) > 0) report();
+    } catch (e) {}
   }
   function scanVideos(root) {
     try {
@@ -1035,9 +1045,24 @@ fn init_script(initial_policy: PopupPolicy) -> String {
       for (var i = 0; i < list.length; i++) watchVideo(list[i]);
     } catch (e) {}
   }
-  scanVideos(document);
+  // 지금 document에 관찰자와 이벤트 리스너를 다시 붙이고 video를 훑는다.
+  function watchDocument() {
+    var doc = document;
+    if (doc !== observedDoc) {
+      observedDoc = doc;
+      if (mutationObserver) {
+        try {
+          mutationObserver.observe(doc, { childList: true, subtree: true });
+        } catch (e) {}
+      }
+      try {
+        doc.addEventListener('DOMContentLoaded', function () { watchDocument(); });
+      } catch (e) {}
+    }
+    scanVideos(doc);
+  }
   try {
-    new MutationObserver(function (muts) {
+    mutationObserver = new MutationObserver(function (muts) {
       for (var i = 0; i < muts.length; i++) {
         var added = muts[i].addedNodes;
         for (var j = 0; j < added.length; j++) {
@@ -1045,11 +1070,30 @@ fn init_script(initial_policy: PopupPolicy) -> String {
           if (n && n.nodeType === 1) scanVideos(n);
         }
       }
-    }).observe(document, { childList: true, subtree: true });
+    });
   } catch (e) {}
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', function () { scanVideos(document); });
-  }
+  watchDocument();
+  window.addEventListener('load', function () { watchDocument(); });
+  window.addEventListener('pageshow', function () { watchDocument(); });
+  try {
+    setInterval(function () {
+      watchDocument();
+      try {
+        var list = document.querySelectorAll ? document.querySelectorAll('video') : [];
+        for (var i = 0; i < list.length; i++) {
+          watchVideo(list[i]);
+          var el = list[i];
+          if (!el.paused) {
+            var now = Date.now();
+            if (now - (el.__sniLastReport || 0) >= VIDEO_INTERVAL_MS) {
+              el.__sniLastReport = now;
+              sendVideo(el);
+            }
+          }
+        }
+      } catch (e) {}
+    }, VIDEO_SCAN_MS);
+  } catch (e) {}
 
   function sendUrl() {
     send({ t: 'url', href: location.href });
@@ -1694,6 +1738,30 @@ mod tests {
                 "숨긴 팝업 스크립트에 {needle}가 없다"
             );
         }
+    }
+
+    #[test]
+    fn init_script_watches_videos_across_document_replacement() {
+        let script = init_script(PopupPolicy::Background);
+        for needle in [
+            // iframe 첫 문서가 about:blank일 때 실행돼도 실제 문서로 바뀌면 다시 붙도록 문서를 주기적으로 확인한다.
+            "var observedDoc = null;",
+            "function watchDocument()",
+            "doc !== observedDoc",
+            "mutationObserver.observe(doc, { childList: true, subtree: true })",
+            "setInterval(function ()",
+            "VIDEO_SCAN_MS = 500",
+            "window.addEventListener('load'",
+            "window.addEventListener('pageshow'",
+            // 늦게 추가된 요소와 이미 재생 중인 요소, 재생·종료 사건도 보고한다.
+            "addEventListener('playing', report)",
+            "addEventListener('ended', report)",
+            "if (!v.paused || Number(v.currentTime) > 0) report()",
+            "now - (v.__sniLastReport || 0) >= VIDEO_INTERVAL_MS",
+        ] {
+            assert!(script.contains(needle), "스크립트에 {needle}가 없다");
+        }
+        assert!(!script.contains("__sniDbg"));
     }
 
     #[test]
