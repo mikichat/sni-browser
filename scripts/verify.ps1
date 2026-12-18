@@ -1,6 +1,6 @@
 ﻿# 빌드 경고, 테스트, 프록시 HTTP 200, 유튜브 재생 판정, 팝업 차단 검사를 한 번에 돌려 결과 표와 종료 코드를 내는 회귀 검증 스크립트
 # 사용법: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify.ps1 [-Quick] [-TimeoutSec 180] [-BlockedHost <호스트>]
-#   -Quick         유튜브 재생 판정(play_check)과 팝업 검사(popup_check) 단계를 건너뛴다
+#   -Quick         유튜브 재생 판정(play_check)과 팝업 검사(popup_check) 단계를 건너뛴다. 가림막 검사(overlay_check)는 실행한다
 #   -TimeoutSec    단계마다 허용하는 시간(초). 넘기면 프로세스 트리를 끈다
 #   -BlockedHost   차단 확인용 호스트. 주면 --selftest https://<호스트>/ 와 프록시 curl 상태 코드를 추가로 본다.
 #                  결과 출력에는 호스트 이름 대신 'blocked-host'로 쓰고, 페이지 내용과 출력 로그는 남기지 않는다. 기본은 생략한다.
@@ -31,6 +31,8 @@ if ($env:CARGO_TARGET_DIR) {
 $exe = Join-Path $target "debug\$exeName"
 $example = Join-Path $target 'debug\examples\play_check.exe'
 $popupExample = Join-Path $target 'debug\examples\popup_check.exe'
+$overlayExample = Join-Path $target 'debug\examples\overlay_check.exe'
+$overlaySource = Join-Path $app 'examples\overlay_check.rs'
 $cargo = (Get-Command cargo -ErrorAction Stop).Source
 $curl = (Get-Command curl.exe -ErrorAction Stop).Source
 
@@ -213,7 +215,7 @@ $examplesOk = $false
 
 try {
     # 1. 앱 빌드와 경고 집계
-    Write-Host '[1/7] cargo build (app/)'
+    Write-Host '[1/8] cargo build (app/)'
     $run = Invoke-Limited $cargo @('build') $app $TimeoutSec
     $buildOk = ($run.Code -eq 0 -and -not $run.TimedOut)
     if ($buildOk) {
@@ -225,7 +227,7 @@ try {
     Add-Row 'cargo build' (Get-Status $buildOk) $detail $run.Seconds
 
     # 2. 예제 빌드(play_check 포함)
-    Write-Host '[2/7] cargo build --examples'
+    Write-Host '[2/8] cargo build --examples'
     $run = Invoke-Limited $cargo @('build', '--examples') $app $TimeoutSec
     $examplesOk = ($run.Code -eq 0 -and -not $run.TimedOut)
     if ($examplesOk) {
@@ -237,7 +239,7 @@ try {
     Add-Row 'cargo build --examples' (Get-Status $examplesOk) $detail $run.Seconds
 
     # 3. 테스트 통과, 실패, 무시 수 파싱
-    Write-Host '[3/7] cargo test'
+    Write-Host '[3/8] cargo test'
     $run = Invoke-Limited $cargo @('test') $app $TimeoutSec
     $tests = Sum-Tests ($run.Out + "`n" + $run.Err)
     $testOk = ($run.Code -eq 0 -and -not $run.TimedOut -and $tests.Blocks -gt 0 -and $tests.Failed -eq 0)
@@ -252,7 +254,7 @@ try {
     Add-Row 'cargo test' (Get-Status $testOk) $detail $run.Seconds
 
     # 4. 자체 진단: 임시 폴더에서 --selftest www.youtube.com 이 OK로 끝나는지 본다
-    Write-Host '[4/7] exe --selftest www.youtube.com'
+    Write-Host '[4/8] exe --selftest www.youtube.com'
     if (-not $buildOk) {
         Add-Row '--selftest www.youtube.com' 'SKIP' '빌드 실패로 건너뜀' 0
     } else {
@@ -269,7 +271,7 @@ try {
     }
 
     # 5. 프록시 스모크: 빈 포트에 --proxy-only를 띄우고 curl.exe로 HTTP 200을 확인한 뒤 프로세스를 끈다
-    Write-Host '[5/7] exe --proxy-only (빈 포트) + curl.exe -x'
+    Write-Host '[5/8] exe --proxy-only (빈 포트) + curl.exe -x'
     if (-not $buildOk) {
         Add-Row 'curl -x 프록시 HTTP 200' 'SKIP' '빌드 실패로 건너뜀' 0
     } else {
@@ -278,7 +280,7 @@ try {
     }
 
     # 6. 유튜브 재생 판정(play_check). -Quick이면 생략한다
-    Write-Host '[6/7] examples play_check (유튜브 재생 판정)'
+    Write-Host '[6/8] examples play_check (유튜브 재생 판정)'
     if ($Quick) {
         Add-Row 'play_check 재생' 'SKIP' '-Quick 으로 생략' 0
     } elseif (-not $examplesOk) {
@@ -309,7 +311,7 @@ try {
     }
 
     # 7. 팝업 검사(popup_check). 새 창 요청이 차단되는지 본다. 없으면 SKIP, -Quick이면 생략한다
-    Write-Host '[7/7] examples popup_check (팝업 차단 검사)'
+    Write-Host '[7/8] examples popup_check (팝업 차단 검사)'
     if ($Quick) {
         Add-Row 'popup_check 팝업' 'SKIP' '-Quick 으로 생략' 0
     } elseif (-not $examplesOk) {
@@ -349,6 +351,41 @@ try {
             Add-Row 'popup_check 팝업' 'FAIL' $detail $run.Seconds
         } else {
             Add-Row 'popup_check 팝업' 'FAIL' "결과 줄 확인 실패 · 종료 코드 $($run.Code)" $run.Seconds
+        }
+    }
+
+    # 8. 가림막 검사(overlay_check). 예제 파일이 없으면 SKIP하고 실패로 치지 않는다. -Quick이어도 실행한다
+    Write-Host '[8/8] examples overlay_check (가림막 검사)'
+    if (-not (Test-Path -LiteralPath $overlaySource)) {
+        Add-Row 'overlay_check 가림막' 'SKIP' 'overlay_check 예제 없음' 0
+    } elseif (-not $examplesOk) {
+        Add-Row 'overlay_check 가림막' 'SKIP' '예제 빌드 실패로 건너뜀' 0
+    } elseif (-not (Test-Path -LiteralPath $overlayExample)) {
+        Add-Row 'overlay_check 가림막' 'FAIL' 'overlay_check 실행 파일이 없다' 0
+    } else {
+        # 웹뷰 데이터와 APPDATA를 임시 폴더로 돌려 실제 사용자 설정을 건드리지 않는다
+        $overlayAppData = Join-Path $work 'appdata-overlay'
+        New-Item -ItemType Directory -Path $overlayAppData -Force | Out-Null
+        $prevWv2 = $env:WEBVIEW2_USER_DATA_FOLDER
+        $prevAppData = $env:APPDATA
+        $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $work 'webview2-overlay'
+        $env:APPDATA = $overlayAppData
+        try {
+            $run = Invoke-Limited $overlayExample ([string[]]@()) $work $TimeoutSec
+        } finally {
+            $env:WEBVIEW2_USER_DATA_FOLDER = $prevWv2
+            $env:APPDATA = $prevAppData
+        }
+        $okLine = Find-Line $run.Out 'OVERLAY_CHECK_OK'
+        $failLine = Find-Line $run.Out '^OVERLAY_CHECK_FAIL'
+        if ($run.TimedOut) {
+            Add-Row 'overlay_check 가림막' 'FAIL' (Get-Note $run) $run.Seconds
+        } elseif ($okLine -and $run.Code -eq 0) {
+            Add-Row 'overlay_check 가림막' 'PASS' $okLine.Trim() $run.Seconds
+        } elseif ($failLine) {
+            Add-Row 'overlay_check 가림막' 'FAIL' $failLine.Trim() $run.Seconds
+        } else {
+            Add-Row 'overlay_check 가림막' 'FAIL' "결과 줄 확인 실패 · 종료 코드 $($run.Code)" $run.Seconds
         }
     }
 
