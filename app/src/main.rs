@@ -27,8 +27,8 @@ use rustls::ClientConfig;
 
 use proxy::ProxyConfig;
 use webview::{
-    BackgroundPopupEvent, BrowserView, PopupPolicy, Shortcut, UiEvent, VideoStatus, WebEvent,
-    HIDDEN_POPUP_TTL_SECS,
+    BackgroundPopupEvent, BrowserView, OverlayRemoval, PopupPolicy, Shortcut, UiEvent, VideoStatus,
+    WebEvent, HIDDEN_POPUP_TTL_SECS,
 };
 
 const FONT_PATH: &str = r"C:\Windows\Fonts\malgun.ttf";
@@ -110,12 +110,13 @@ fn main() -> eframe::Result<()> {
     let (saved, load_note) = match load_settings() {
         Ok(s) => {
             let note = format!(
-                "설정 불러옴: SNI 쪼개기 {}, 암호화 DNS {}, TLS 레코드 분할 {}, 팝업 {}, 광고 도메인 차단 {}, 창 {}×{}",
+                "설정 불러옴: SNI 쪼개기 {}, 암호화 DNS {}, TLS 레코드 분할 {}, 팝업 {}, 광고 도메인 차단 {}, 가림막·레이어 광고 제거 {}, 창 {}×{}",
                 onoff(s.split_sni),
                 onoff(s.use_doh),
                 onoff(s.tls_record_split),
                 popup_policy_label(s.popup_policy),
                 onoff(s.block_ads),
+                onoff(s.remove_overlays),
                 s.window[0],
                 s.window[1]
             );
@@ -195,6 +196,8 @@ struct Settings {
     popup_policy: PopupPolicy,
     /// 광고 도메인 차단. 기본은 끔이다.
     block_ads: bool,
+    /// 가림막·레이어 광고 제거. 기본은 켬이다.
+    remove_overlays: bool,
     /// 마지막으로 연 창의 안쪽 크기. 전체 화면일 때는 갱신하지 않는다.
     window: [f32; 2],
 }
@@ -207,6 +210,7 @@ impl Default for Settings {
             tls_record_split: true,
             popup_policy: PopupPolicy::Background,
             block_ads: false,
+            remove_overlays: true,
             window: DEFAULT_WINDOW,
         }
     }
@@ -348,12 +352,13 @@ fn save_settings(s: &Settings) -> Result<(), String> {
 /// 설정 값을 JSON 텍스트로 만든다. 값이 bool, 숫자, 문자열뿐이라 직접 쓴다.
 fn format_settings(s: &Settings) -> String {
     format!(
-        "{{\n  \"split_sni\": {},\n  \"use_doh\": {},\n  \"tls_record_split\": {},\n  \"popup_policy\": \"{}\",\n  \"block_ads\": {},\n  \"window_width\": {},\n  \"window_height\": {}\n}}\n",
+        "{{\n  \"split_sni\": {},\n  \"use_doh\": {},\n  \"tls_record_split\": {},\n  \"popup_policy\": \"{}\",\n  \"block_ads\": {},\n  \"remove_overlays\": {},\n  \"window_width\": {},\n  \"window_height\": {}\n}}\n",
         s.split_sni,
         s.use_doh,
         s.tls_record_split,
         popup_policy_key(s.popup_policy),
         s.block_ads,
+        s.remove_overlays,
         s.window[0],
         s.window[1]
     )
@@ -389,6 +394,7 @@ fn parse_settings(text: &str) -> Settings {
         tls_record_split: flag("tls_record_split", d.tls_record_split),
         popup_policy: policy,
         block_ads: flag("block_ads", d.block_ads),
+        remove_overlays: flag("remove_overlays", d.remove_overlays),
         window: [size("window_width", d.window[0]), size("window_height", d.window[1])],
     }
 }
@@ -437,6 +443,40 @@ impl VideoLog {
     /// 최상위 페이지가 바뀌면 이전 페이지 프레임의 상태를 잊는다.
     fn clear(&mut self) {
         self.frames.clear();
+    }
+}
+
+/// 지운 가림막·레이어 광고를 기록 패널 줄로 만든다. 같은 페이지에서 같은 종류·호스트가
+/// 여러 번 보고되면 첫 줄 하나로 묶어 로그가 넘치지 않게 한다.
+#[derive(Default)]
+struct OverlayLog {
+    /// 현재 페이지에서 이미 기록한 (종류, 호스트) 목록.
+    seen: std::collections::HashSet<(String, String)>,
+}
+
+impl OverlayLog {
+    /// 보고 한 건을 반영하고 새로 기록할 줄이 있으면 돌려준다. 같은 페이지의 반복 보고는 묶어서 None이다.
+    fn update(&mut self, removal: &OverlayRemoval) -> Option<String> {
+        let label = overlay_log_label(&removal.kind)?;
+        let host = frame_host(&removal.frame_url);
+        if !self.seen.insert((removal.kind.clone(), host.clone())) {
+            return None;
+        }
+        Some(format!("{label}: {host}"))
+    }
+
+    /// 최상위 페이지가 바뀌면 이전 페이지의 묶음 상태를 잊는다.
+    fn clear(&mut self) {
+        self.seen.clear();
+    }
+}
+
+/// 지운 요소 종류에 맞는 기록 문구. 모르는 종류면 None이다.
+fn overlay_log_label(kind: &str) -> Option<&'static str> {
+    match kind {
+        "catcher" => Some("가림막 제거"),
+        "layer" => Some("레이어 광고 제거"),
+        _ => None,
     }
 }
 
@@ -516,6 +556,10 @@ struct App {
     window: [f32; 2],
     // 팝업 콤보 값. 설정 파일에 저장하고 웹뷰 정책에 반영한다.
     popup_policy: PopupPolicy,
+    // 가림막·레이어 광고 제거 켬·끔. 설정 파일에 저장하고 모든 프레임의 제거기에 반영한다.
+    remove_overlays: bool,
+    // 현재 페이지에서 지운 가림막·레이어 광고 수를 종류·호스트별로 묶어 기록한다.
+    overlay_log: OverlayLog,
     // 현재 페이지에서 차단된 새 창 요청 수. 페이지 주소가 바뀌면 0이 된다.
     blocked_count: usize,
     // 차단된 주소 최근 BLOCKED_LIMIT개(가짜 열기·뒤에서 열기 항목 포함). 툴바 메뉴에 보여 준다.
@@ -565,6 +609,8 @@ impl App {
             settings,
             window: saved.window,
             popup_policy: saved.popup_policy,
+            remove_overlays: saved.remove_overlays,
+            overlay_log: OverlayLog::default(),
             blocked_count: 0,
             blocked_recent: Vec::new(),
             video_log: VideoLog::default(),
@@ -630,6 +676,19 @@ impl App {
         self.logs.push(block_domain_log(&domain, &result));
     }
 
+    /// 모든 프레임이 보고한 가림막·레이어 광고 제거 결과를 받아 기록 패널에 남긴다.
+    /// 같은 페이지에서 같은 종류·호스트가 반복되면 한 줄로 묶는다.
+    fn drain_overlay_removals(&mut self) {
+        let Some(view) = &self.view else {
+            return;
+        };
+        for removal in view.poll_overlay_removals() {
+            if let Some(line) = self.overlay_log.update(&removal) {
+                self.logs.push(line);
+            }
+        }
+    }
+
     /// 모든 프레임이 보고한 video 재생 상태를 받아 기록 패널에 남긴다.
     fn drain_video_status(&mut self) {
         let Some(view) = &self.view else {
@@ -654,6 +713,7 @@ impl App {
                     self.blocked_count = 0;
                     self.blocked_recent.clear();
                     self.video_log.clear();
+                    self.overlay_log.clear();
                     if !self.addr_focused {
                         self.addr = url;
                     }
@@ -790,6 +850,20 @@ impl App {
         }
     }
 
+    /// 가림막·레이어 광고 제거 체크박스가 바뀌었을 때 모든 프레임에 바로 반영하고 설정 파일에 저장한다.
+    fn on_remove_overlays_changed(&mut self) {
+        if let Some(view) = &self.view {
+            view.set_remove_overlays(self.remove_overlays);
+        }
+        self.logs.push(format!(
+            "가림막·레이어 광고 제거: {}. 지금 페이지부터 바로 적용됩니다.",
+            onoff(self.remove_overlays)
+        ));
+        if let Err(e) = save_settings(&self.current_settings()) {
+            self.logs.push(format!("설정 저장 실패: {e}"));
+        }
+    }
+
     /// 지금 값을 설정 항목으로 모은다.
     fn current_settings(&self) -> Settings {
         Settings {
@@ -798,6 +872,7 @@ impl App {
             tls_record_split: self.settings.tls_record_split.load(Ordering::Relaxed),
             popup_policy: self.popup_policy,
             block_ads: self.settings.block_ads.load(Ordering::Relaxed),
+            remove_overlays: self.remove_overlays,
             window: self.window,
         }
     }
@@ -831,6 +906,7 @@ impl eframe::App for App {
         // 차단 기록을 먼저 받은 뒤 주소 변경을 처리해야, 같은 프레임에서 이전 페이지의 기록이 비워진다.
         self.drain_blocked_popups();
         self.drain_background_popups();
+        self.drain_overlay_removals();
         self.drain_web_events(ctx);
         self.drain_video_status();
         self.drain_ui_events(ctx);
@@ -992,6 +1068,14 @@ impl eframe::App for App {
                         self.settings.block_ads.store(block_ads, Ordering::Relaxed);
                         self.on_setting_changed("광고 도메인 차단", block_ads);
                     }
+                    let mut remove_overlays = self.remove_overlays;
+                    let r = ui
+                        .checkbox(&mut remove_overlays, "가림막·레이어 광고 제거")
+                        .on_hover_text("투명 전체 화면 클릭 가림막과 고정 위치 레이어 광고를 지워 첫 클릭이 플레이어에 바로 닿게 합니다. 바꾼 값은 지금 페이지부터 바로 적용됩니다.");
+                    if r.changed() {
+                        self.remove_overlays = remove_overlays;
+                        self.on_remove_overlays_changed();
+                    }
                     if self.blocked_count > 0 {
                         let mut open: Option<String> = None;
                         let mut block_host: Option<String> = None;
@@ -1070,13 +1154,14 @@ impl eframe::App for App {
                 let rect = ui.max_rect();
                 self.web_rect = rect;
                 if self.view.is_none() && self.view_error.is_none() {
-                    match BrowserView::new_with_policy(
+                    match BrowserView::new_with_options(
                         &*frame,
                         &self.start_url,
                         self.proxy_port,
                         rect,
                         ppp,
                         self.popup_policy,
+                        self.remove_overlays,
                     ) {
                         Ok(view) => {
                             view.set_repaint_context(ctx.clone());
@@ -1362,11 +1447,13 @@ mod tests {
             tls_record_split: false,
             popup_policy: PopupPolicy::Block,
             block_ads: true,
+            remove_overlays: false,
             window: [900.5, 640.0],
         };
         let text = format_settings(&s);
         assert!(text.contains("\"popup_policy\": \"block\""));
         assert!(text.contains("\"block_ads\": true"));
+        assert!(text.contains("\"remove_overlays\": false"));
         // 예전 bool 키는 더 이상 쓰지 않는다.
         assert!(!text.contains("popup_block"));
         assert_eq!(parse_settings(&text), s);
@@ -1431,6 +1518,51 @@ mod tests {
         assert!(!parse_settings("").block_ads);
         assert!(parse_settings("{\"block_ads\": true}").block_ads);
         assert!(!parse_settings("{\"block_ads\": false}").block_ads);
+    }
+
+    #[test]
+    fn remove_overlays_defaults_to_on_and_round_trips() {
+        // 가림막·레이어 광고 제거는 기본이 켬이고 settings.json에 저장·로드한다.
+        assert!(Settings::default().remove_overlays);
+        assert!(parse_settings("").remove_overlays);
+        assert!(parse_settings("{\"split_sni\": false}").remove_overlays);
+        assert!(format_settings(&Settings::default()).contains("\"remove_overlays\": true"));
+        assert!(!parse_settings("{\"remove_overlays\": false}").remove_overlays);
+        assert!(parse_settings("{\"remove_overlays\": true}").remove_overlays);
+        // 잘못된 값은 기본값(켬)을 쓴다.
+        assert!(parse_settings("{\"remove_overlays\": \"no\"}").remove_overlays);
+    }
+
+    #[test]
+    fn overlay_log_uses_required_wording_and_groups_repeats_per_page() {
+        let removal = |kind: &str, url: &str| OverlayRemoval {
+            frame_url: url.to_string(),
+            kind: kind.to_string(),
+        };
+        let mut log = OverlayLog::default();
+        assert_eq!(
+            log.update(&removal("catcher", "https://watch.example/play")),
+            Some("가림막 제거: watch.example".to_string())
+        );
+        // 같은 페이지에서 같은 종류·호스트가 반복되면 한 줄로 묶는다.
+        assert_eq!(log.update(&removal("catcher", "https://watch.example/other")), None);
+        // 종류가 다르거나 호스트가 다르면 따로 남긴다.
+        assert_eq!(
+            log.update(&removal("layer", "https://watch.example/play")),
+            Some("레이어 광고 제거: watch.example".to_string())
+        );
+        assert_eq!(
+            log.update(&removal("layer", "https://ads.example/embed")),
+            Some("레이어 광고 제거: ads.example".to_string())
+        );
+        // 페이지가 바뀌면 묶음 상태를 잊어 다시 남긴다.
+        log.clear();
+        assert_eq!(
+            log.update(&removal("catcher", "https://watch.example/play")),
+            Some("가림막 제거: watch.example".to_string())
+        );
+        // 모르는 종류는 기록하지 않는다.
+        assert_eq!(log.update(&removal("other", "https://watch.example/")), None);
     }
 
     #[test]

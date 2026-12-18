@@ -7,7 +7,7 @@ use std::iter::Peekable;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::str::Chars;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -135,6 +135,10 @@ pub struct BrowserView {
     blocked_urls: Receiver<String>,
     // 모든 프레임이 보고한 video 재생 상태. poll_video_status로 받는다.
     video_status: Receiver<VideoStatus>,
+    // 모든 프레임이 보고한 가림막·레이어 광고 제거 결과. poll_overlay_removals로 받는다.
+    overlay_removals: Receiver<OverlayRemoval>,
+    // 가림막·레이어 광고 제거 켬·끔. set_remove_overlays가 바꾼다.
+    remove_overlays: Arc<AtomicBool>,
     // 새 창 요청 처리 방식. 핸들러가 요청마다 읽고, set_popup_policy가 바꾼다.
     popup_policy: Arc<AtomicU8>,
     // 뒤에서 연 팝업 웹뷰. 새 창 요청 핸들러와 공유한다.
@@ -163,7 +167,7 @@ impl BrowserView {
     }
 
     /// `new`와 같지만 처음부터 `initial_policy`로 동작한다. 초기화 스크립트에 이 값이 박혀 첫 페이지와
-    /// 모든 프레임에 앱 시작 정책이 바로 적용된다.
+    /// 모든 프레임에 앱 시작 정책이 바로 적용된다. 가림막·레이어 광고 제거는 켜진 상태로 시작한다.
     pub fn new_with_policy(
         parent: &impl HasWindowHandle,
         url: &str,
@@ -172,15 +176,39 @@ impl BrowserView {
         pixels_per_point: f32,
         initial_policy: PopupPolicy,
     ) -> Result<Self, String> {
+        Self::new_with_options(
+            parent,
+            url,
+            proxy_port,
+            rect,
+            pixels_per_point,
+            initial_policy,
+            true,
+        )
+    }
+
+    /// `new_with_policy`와 같지만 가림막·레이어 광고 제거의 초기 켬·끔 값도 정한다.
+    /// 초기화 스크립트에 박혀 첫 페이지와 모든 프레임에 바로 적용되며, 앱은 설정 값이 꺼짐일 때 false를 넘긴다.
+    pub fn new_with_options(
+        parent: &impl HasWindowHandle,
+        url: &str,
+        proxy_port: Option<u16>,
+        rect: egui::Rect,
+        pixels_per_point: f32,
+        initial_policy: PopupPolicy,
+        remove_overlays: bool,
+    ) -> Result<Self, String> {
         let mut web_context = WebContext::new(Some(user_data_dir()?));
         let (event_tx, events) = channel::<WebEvent>();
         let (url_tx, pending_urls) = channel::<String>();
         let (blocked_tx, blocked_urls) = channel::<String>();
         let (ui_tx, ui_events) = channel::<UiEvent>();
         let (video_tx, video_status) = channel::<VideoStatus>();
+        let (overlay_tx, overlay_removals) = channel::<OverlayRemoval>();
         let (background_tx, background_events) = channel::<BackgroundPopupEvent>();
         let hidden_popups = Rc::new(RefCell::new(HiddenPopups::default()));
         let popup_policy = Arc::new(AtomicU8::new(initial_policy as u8));
+        let remove_overlays_flag = Arc::new(AtomicBool::new(remove_overlays));
         let repaint: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
         // 새 창 요청 핸들러 안에서도 자식 웹뷰를 만들 수 있게 부모 창 핸들을 복사해 둔다.
         let hidden_parent = ParentHandle(
@@ -217,7 +245,7 @@ impl BrowserView {
             .with_url(url)
             .with_bounds(to_wry_rect(rect, pixels_per_point))
             .with_additional_browser_args(browser_args(proxy_port))
-            .with_initialization_script(init_script(initial_policy))
+            .with_initialization_script(init_script_with(initial_policy, remove_overlays))
             .with_on_page_load_handler({
                 let notify = notify.clone();
                 move |event, page_url| match event {
@@ -236,6 +264,7 @@ impl BrowserView {
                 let notify = notify.clone();
                 let wake = wake.clone();
                 let blocked_tx = blocked_tx.clone();
+                let overlay_tx = overlay_tx.clone();
                 move |request| {
                     let body = request.body();
                     // 주소·제목 메시지는 웹 이벤트로, 단축키·포커스·전체 화면은 조작 이벤트로 보낸다.
@@ -251,6 +280,9 @@ impl BrowserView {
                         wake();
                     } else if let Some(status) = parse_video_message(body) {
                         let _ = video_tx.send(status);
+                        wake();
+                    } else if let Some(removal) = parse_overlay_message(body) {
+                        let _ = overlay_tx.send(removal);
                         wake();
                     }
                 }
@@ -344,6 +376,8 @@ impl BrowserView {
             pending_urls,
             blocked_urls,
             video_status,
+            overlay_removals,
+            remove_overlays: remove_overlays_flag,
             popup_policy,
             hidden_popups,
             background_tx,
@@ -440,6 +474,7 @@ impl BrowserView {
             .any(|e| matches!(e, WebEvent::LoadStarted | WebEvent::LoadFinished))
         {
             self.apply_popup_policy_now();
+            self.apply_remove_overlays_now();
         }
         events
     }
@@ -455,6 +490,17 @@ impl BrowserView {
     fn apply_popup_policy_now(&self) {
         let policy = self.popup_policy.load(Ordering::Relaxed);
         let js = format!("window.__sniSetPopupPolicy && window.__sniSetPopupPolicy({policy})");
+        let _ = self.webview.evaluate_script(&js);
+    }
+
+    /// 지금 가림막·레이어 광고 제거 설정을 최상위 문서에 알린다. 초기화 스크립트가 만든 함수가 하위 프레임 전체에 다시 알린다.
+    fn apply_remove_overlays_now(&self) {
+        let on = if self.remove_overlays.load(Ordering::Relaxed) {
+            1
+        } else {
+            0
+        };
+        let js = format!("window.__sniSetRemoveOverlays && window.__sniSetRemoveOverlays({on})");
         let _ = self.webview.evaluate_script(&js);
     }
 
@@ -504,14 +550,17 @@ impl BrowserView {
         self.video_status.try_iter().collect()
     }
 
-    /// 가림막·레이어 광고 제거를 켜거나 끈다. 라운드 9 뼈대: 아직 동작 없음.
-    #[allow(dead_code)]
-    pub fn set_remove_overlays(&self, _on: bool) {}
+    /// 가림막·레이어 광고 제거를 켜거나 끈다. 지금 문서와 모든 하위 프레임의 제거기에 바로 알리고,
+    /// 다음 페이지 로드 때도 `apply_remove_overlays_now`가 같은 값을 다시 심는다.
+    pub fn set_remove_overlays(&self, on: bool) {
+        self.remove_overlays.store(on, Ordering::Relaxed);
+        self.apply_remove_overlays_now();
+    }
 
-    /// 지운 가림막·레이어 광고 보고를 모두 가져온다. 라운드 9 뼈대: 아직 빈 목록.
+    /// 지운 가림막·레이어 광고 보고를 모두 가져온다. 보고가 없으면 빈 목록이다.
     #[allow(dead_code)]
     pub fn poll_overlay_removals(&self) -> Vec<OverlayRemoval> {
-        Vec::new()
+        self.overlay_removals.try_iter().collect()
     }
 
     /// 쌓인 단축키·포커스·전체 화면 이벤트를 모두 가져온다.
@@ -795,7 +844,13 @@ const HIDDEN_POPUP_SCRIPT: &str = r#"
 /// video 요소의 재생 상태(play/pause/timeupdate 2초 간격)를 `t:'video'` 메시지로 보낸다.
 /// `initial_policy`는 스크립트를 만들 때 박히는 기본 정책이다. 앱은 문서가 로드될 때 최상위 프레임의
 /// `window.__sniSetPopupPolicy`를 불러 정책을 다시 심고, 그 함수가 모든 프레임에 알린다.
+#[cfg(test)]
 fn init_script(initial_policy: PopupPolicy) -> String {
+    init_script_with(initial_policy, true)
+}
+
+/// `init_script`와 같지만 가림막·레이어 광고 제거의 초기 켬·끔 값도 정한다. 기본값은 켜짐이다.
+fn init_script_with(initial_policy: PopupPolicy, remove_overlays: bool) -> String {
     r##"
 (function () {
   // 최상위 프레임만 주소와 제목을 앱에 보낸다. 하위 프레임(iframe)의 키·포커스·누름·전체 화면·팝업·영상 메시지는
@@ -803,10 +858,12 @@ fn init_script(initial_policy: PopupPolicy) -> String {
   var isTop = window.top === window;
   var BRIDGE = 'sni-frame';
   // 하위 프레임에서 올라올 수 있는 메시지 종류. 주소와 제목은 최상위 프레임만 보내므로 막는다.
-  var RELAYED = ['key', 'focus', 'press', 'fullscreen', 'popup', 'video'];
+  var RELAYED = ['key', 'focus', 'press', 'fullscreen', 'popup', 'video', 'overlay'];
   // 팝업 정책 값. 0=차단, 1=같은 화면, 2=가짜 열기.
   var POLICY_FAKE = 2;
   var popupPolicy = __SNI_INITIAL_POLICY__;
+  // 가림막·레이어 광고 제거 켬·끔. 앱 시작 설정이 박히고, window.__sniSetRemoveOverlays로 바뀐다.
+  var removeOverlays = __SNI_INITIAL_REMOVE_OVERLAYS__;
 
   function send(message) {
     // IPC 실패가 페이지 스크립트를 깨지 않게 한다.
@@ -828,6 +885,15 @@ fn init_script(initial_policy: PopupPolicy) -> String {
     } catch (e) {}
   }
 
+  // 가림막·레이어 광고 제거 설정을 하위 프레임 전체에 알린다. 받은 프레임은 자기 자식들에게 다시 전달한다.
+  function forwardOverlays(on) {
+    try {
+      for (var i = 0; i < window.frames.length; i++) {
+        window.frames[i].postMessage({ sni: BRIDGE, msg: { t: 'overlays', on: on } }, '*');
+      }
+    } catch (e) {}
+  }
+
   if (isTop) {
     // 앱이 문서 로드 때 evaluate_script로 부른다.
     window.__sniSetPopupPolicy = function (p) {
@@ -835,10 +901,18 @@ fn init_script(initial_policy: PopupPolicy) -> String {
       popupPolicy = p;
       forwardPolicy(p);
     };
+    window.__sniSetRemoveOverlays = function (on) {
+      removeOverlays = !!on;
+      forwardOverlays(removeOverlays);
+      if (removeOverlays) scanAllOverlays();
+    };
   } else {
-    // 최상위 프레임에 지금 정책을 묻는다. 답은 아래 message 리스너가 받는다.
+    // 최상위 프레임에 지금 정책과 가림막 제거 설정을 묻는다. 답은 아래 message 리스너가 받는다.
     try {
       window.top.postMessage({ sni: BRIDGE, msg: { t: 'policy-query' } }, '*');
+    } catch (e) {}
+    try {
+      window.top.postMessage({ sni: BRIDGE, msg: { t: 'overlays-query' } }, '*');
     } catch (e) {}
   }
 
@@ -859,6 +933,20 @@ fn init_script(initial_policy: PopupPolicy) -> String {
       if (isTop) {
         try {
           e.source.postMessage({ sni: BRIDGE, msg: { t: 'policy', p: popupPolicy } }, '*');
+        } catch (err) {}
+      }
+      return;
+    }
+    if (m.t === 'overlays') {
+      removeOverlays = !!m.on;
+      forwardOverlays(removeOverlays);
+      if (removeOverlays) scanAllOverlays();
+      return;
+    }
+    if (m.t === 'overlays-query') {
+      if (isTop) {
+        try {
+          e.source.postMessage({ sni: BRIDGE, msg: { t: 'overlays', on: removeOverlays } }, '*');
         } catch (err) {}
       }
       return;
@@ -1093,11 +1181,12 @@ fn init_script(initial_policy: PopupPolicy) -> String {
     });
   } catch (e) {}
   watchDocument();
-  window.addEventListener('load', function () { watchDocument(); });
-  window.addEventListener('pageshow', function () { watchDocument(); });
+  window.addEventListener('load', function () { watchDocument(); watchOverlaysTick(); });
+  window.addEventListener('pageshow', function () { watchDocument(); watchOverlaysTick(); });
   try {
     setInterval(function () {
       watchDocument();
+      watchOverlaysTick();
       try {
         var list = document.querySelectorAll ? document.querySelectorAll('video') : [];
         for (var i = 0; i < list.length; i++) {
@@ -1114,6 +1203,321 @@ fn init_script(initial_policy: PopupPolicy) -> String {
       } catch (e) {}
     }, VIDEO_SCAN_MS);
   } catch (e) {}
+
+
+  // 라운드 9: 투명 전체 화면 클릭 가림막(catcher)과 고정 위치 레이어 광고(layer)를 지운다.
+  // DOMContentLoaded, MutationObserver(속성·자식 변화), 캡처 단계 pointerdown 세 곳에서 검사한다.
+  var overlayObservedDoc = null;
+  var overlayObserver = null;
+  // 광고형 id·class 토큰. 단어 경계 단위로만 맞춰 header, download, admin 같은 말이 걸리지 않게 한다.
+  var AD_TOKEN = /(^|[^a-z0-9])(ad|ads|advert|banner|popup|promo|msg-im)([^a-z0-9]|$)/i;
+  var CONTENT_TAGS = 'img, video, iframe, svg, canvas';
+  var TEXT_INPUTS = 'input:not([type]), input[type="text"], input[type="search"], input[type="email"], input[type="password"], input[type="tel"], input[type="url"], input[type="number"], textarea, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]';
+
+  function frameUrl() {
+    try { return String(location.href || ''); } catch (e) { return ''; }
+  }
+  function reportOverlay(kind) {
+    try { send({ t: 'overlay', kind: kind, frame_url: frameUrl() }); } catch (e) {}
+  }
+  function styleOf(el) {
+    try { return window.getComputedStyle(el); } catch (e) { return null; }
+  }
+  function viewportSize() {
+    var doc = document;
+    var de = doc && doc.documentElement;
+    var vw = window.innerWidth || (de ? de.clientWidth : 0) || 0;
+    var vh = window.innerHeight || (de ? de.clientHeight : 0) || 0;
+    return { w: vw, h: vh };
+  }
+  function visibleArea(r, vw, vh) {
+    var left = Math.max(0, r.left);
+    var top = Math.max(0, r.top);
+    var right = Math.min(vw, r.right);
+    var bottom = Math.min(vh, r.bottom);
+    if (right <= left || bottom <= top) return 0;
+    return (right - left) * (bottom - top);
+  }
+  function isTransparentColor(color) {
+    if (!color) return true;
+    var c = String(color).replace(/\s+/g, '').toLowerCase();
+    if (c === 'transparent') return true;
+    if (c.indexOf('/') >= 0) {
+      var slash = c.split('/');
+      return slash.length > 1 && parseFloat(slash[1]) === 0;
+    }
+    var m = c.match(/^(rgba|hsla)\(([^)]*)\)$/);
+    if (m) {
+      var parts = m[2].split(',');
+      return parts.length >= 4 && parseFloat(parts[3]) === 0;
+    }
+    return false;
+  }
+  function isContentTag(tag) {
+    return tag === 'IMG' || tag === 'VIDEO' || tag === 'IFRAME' || tag === 'SVG' || tag === 'CANVAS';
+  }
+  function hasNoVisibleContent(el) {
+    if (isContentTag(el.tagName)) return false;
+    if (String(el.textContent || '').replace(/\s+/g, '') !== '') return false;
+    try {
+      if (el.querySelector(CONTENT_TAGS)) return false;
+    } catch (e) { return false; }
+    return true;
+  }
+  // 가림막: 고정·절대 위치, 뷰포트 90% 이상, z-index 1000 이상, 보이는 내용 없음,
+  // 배경 투명 또는 opacity 0.1 미만, pointer-events가 none이 아님.
+  function isCatcher(el) {
+    try {
+      if (!el || el.nodeType !== 1) return false;
+      var tag = el.tagName;
+      if (!tag || tag === 'HTML' || tag === 'BODY' || tag === 'HEAD') return false;
+      var st = styleOf(el);
+      if (!st) return false;
+      if (st.position !== 'fixed' && st.position !== 'absolute') return false;
+      if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse') return false;
+      if (st.pointerEvents === 'none') return false;
+      var z = parseInt(st.zIndex, 10);
+      if (!(z >= 1000)) return false;
+      var opacity = parseFloat(st.opacity);
+      if (isNaN(opacity)) opacity = 1;
+      if (!isTransparentColor(st.backgroundColor) && !(opacity < 0.1)) return false;
+      var size = viewportSize();
+      if (size.w <= 0 || size.h <= 0) return false;
+      var r = el.getBoundingClientRect();
+      if (!(r.width > 0) || !(r.height > 0)) return false;
+      if (visibleArea(r, size.w, size.h) < size.w * size.h * 0.9) return false;
+      return hasNoVisibleContent(el);
+    } catch (e) { return false; }
+  }
+  function hasAdToken(el) {
+    var parts = [];
+    try {
+      if (el.id) parts.push(String(el.id));
+      var cls = el.getAttribute ? el.getAttribute('class') : null;
+      if (cls) parts.push(String(cls));
+      else if (typeof el.className === 'string' && el.className) parts.push(el.className);
+    } catch (e) {}
+    if (!parts.length) return false;
+    return AD_TOKEN.test(parts.join(' '));
+  }
+  function containsBlankFrame(el) {
+    try {
+      var frames = el.querySelectorAll('iframe');
+      for (var i = 0; i < frames.length; i++) {
+        var f = frames[i];
+        if (f.hasAttribute('srcdoc')) return true;
+        var src = f.getAttribute('src');
+        if (src === null) return true;
+        var s = String(src).replace(/^\s+|\s+$/g, '').toLowerCase();
+        if (s === '' || s === 'about:blank') return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+  function isDialog(el) {
+    try {
+      var tag = el.tagName ? String(el.tagName).toUpperCase() : '';
+      if (tag === 'DIALOG') return true;
+      var role = el.getAttribute ? el.getAttribute('role') : null;
+      return !!role && String(role).toLowerCase() === 'dialog';
+    } catch (e) { return false; }
+  }
+  // 정상 요소 보호: 플레이어 video, 텍스트 입력, 대화상자(role=dialog)를 품은 고정 요소는 건드리지 않는다.
+  function hasProtectedContent(el) {
+    try {
+      var tag = el.tagName ? String(el.tagName).toUpperCase() : '';
+      if (tag === 'VIDEO' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'DIALOG') return true;
+      if (isDialog(el)) return true;
+      if (el.matches && el.matches('[contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]')) return true;
+      if (el.querySelector('video')) return true;
+      if (el.querySelector('dialog, [role]')) {
+        var roles = el.querySelectorAll('[role]');
+        for (var i = 0; i < roles.length; i++) {
+          if (isDialog(roles[i])) return true;
+        }
+      }
+      if (el.querySelector('dialog')) return true;
+      if (el.querySelector(TEXT_INPUTS)) return true;
+    } catch (e) {}
+    return false;
+  }
+  // 레이어 광고: 고정 위치, 뷰포트 면적의 60% 미만, (srcdoc/about:blank iframe 포함) 또는 광고형 id·class 토큰.
+  function isLayer(el) {
+    try {
+      if (!el || el.nodeType !== 1) return false;
+      var tag = el.tagName;
+      if (!tag || tag === 'HTML' || tag === 'BODY' || tag === 'HEAD') return false;
+      var st = styleOf(el);
+      if (!st) return false;
+      if (st.position !== 'fixed') return false;
+      if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse') return false;
+      var r = el.getBoundingClientRect();
+      if (!(r.width > 0) || !(r.height > 0)) return false;
+      var size = viewportSize();
+      if (size.w <= 0 || size.h <= 0) return false;
+      if (!(visibleArea(r, size.w, size.h) < size.w * size.h * 0.6)) return false;
+      if (!(containsBlankFrame(el) || hasAdToken(el))) return false;
+      return !hasProtectedContent(el);
+    } catch (e) { return false; }
+  }
+  function removeCatcher(el) {
+    try {
+      el.style.setProperty('pointer-events', 'none', 'important');
+      el.style.setProperty('display', 'none', 'important');
+      if (el.parentNode) el.parentNode.removeChild(el);
+      reportOverlay('catcher');
+      return true;
+    } catch (e) { return false; }
+  }
+  function hideLayer(el) {
+    try {
+      el.style.setProperty('display', 'none', 'important');
+      reportOverlay('layer');
+      return true;
+    } catch (e) { return false; }
+  }
+  function handleOverlayElement(el) {
+    if (!removeOverlays || !el || el.nodeType !== 1) return null;
+    if (isCatcher(el)) {
+      removeCatcher(el);
+      return 'catcher';
+    }
+    if (isLayer(el)) {
+      hideLayer(el);
+      return 'layer';
+    }
+    return null;
+  }
+  function scanOverlaySubtree(root) {
+    if (!removeOverlays || !root || root.nodeType !== 1) return;
+    handleOverlayElement(root);
+    try {
+      var list = root.querySelectorAll('*');
+      for (var i = 0; i < list.length; i++) handleOverlayElement(list[i]);
+    } catch (e) {}
+  }
+  function checkOverlayAncestors(node) {
+    var el = node && node.nodeType === 1 ? node : (node ? node.parentNode : null);
+    var depth = 0;
+    while (el && el.nodeType === 1 && depth < 12) {
+      var parent = el.parentNode;
+      var tag = el.tagName;
+      if (!tag || tag === 'HTML' || tag === 'BODY' || tag === 'HEAD') break;
+      handleOverlayElement(el);
+      el = parent;
+      depth++;
+    }
+  }
+  function scanAllOverlays() {
+    if (!removeOverlays) return;
+    try {
+      var root = document.body || document.documentElement;
+      if (!root || root.nodeType !== 1) return;
+      handleOverlayElement(root);
+      var list = root.querySelectorAll('*');
+      for (var i = 0; i < list.length; i++) handleOverlayElement(list[i]);
+    } catch (e) {}
+  }
+  function onOverlayMutations(muts) {
+    if (!removeOverlays) return;
+    for (var i = 0; i < muts.length; i++) {
+      var m = muts[i];
+      if (!m) continue;
+      if (m.type === 'attributes') {
+        checkOverlayAncestors(m.target);
+      } else if (m.type === 'childList') {
+        var added = m.addedNodes;
+        for (var j = 0; j < added.length; j++) {
+          var n = added[j];
+          if (n && n.nodeType === 1) {
+            scanOverlaySubtree(n);
+            checkOverlayAncestors(n.parentNode);
+          }
+        }
+        if (added && added.length) checkOverlayAncestors(m.target);
+      }
+    }
+  }
+  function watchOverlayDocument() {
+    var doc = document;
+    if (doc !== overlayObservedDoc) {
+      overlayObservedDoc = doc;
+      if (overlayObserver) {
+        try {
+          overlayObserver.observe(doc, { childList: true, subtree: true, attributes: true });
+        } catch (e) {}
+      }
+      try {
+        doc.addEventListener('DOMContentLoaded', function () {
+          if (doc === document) {
+            watchOverlayDocument();
+            scanAllOverlays();
+          }
+        });
+      } catch (e) {}
+    }
+  }
+  // iframe 첫 문서가 about:blank일 때 실행돼도 새 문서에 관찰자를 다시 붙이고 검사한다.
+  function watchOverlaysTick() {
+    if (!removeOverlays) return;
+    var before = overlayObservedDoc;
+    watchOverlayDocument();
+    if (overlayObservedDoc !== before) scanAllOverlays();
+  }
+  function findCatcherAncestor(target) {
+    var el = target && target.nodeType === 1 ? target : null;
+    var depth = 0;
+    while (el && el.nodeType === 1 && depth < 8) {
+      if (el.tagName === 'HTML' || el.tagName === 'BODY' || el.tagName === 'HEAD') return null;
+      if (isCatcher(el)) return el;
+      el = el.parentNode;
+      depth++;
+    }
+    return null;
+  }
+  // 캡처 단계 pointerdown: 대상이 가림막이면 그 자리에서 무력화하고 원래 이벤트를 버린 뒤,
+  // elementFromPoint로 드러난 실제 요소에 click을 한 번 넘긴다.
+  function onOverlayPointerDown(e) {
+    if (!removeOverlays) return;
+    var catcher = findCatcherAncestor(e.target);
+    if (!catcher) return;
+    var x = e.clientX;
+    var y = e.clientY;
+    var button = typeof e.button === 'number' ? e.button : 0;
+    try {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    } catch (err) {}
+    removeCatcher(catcher);
+    var under = null;
+    for (var k = 0; k < 5; k++) {
+      try { under = document.elementFromPoint(x, y); } catch (err) { under = null; break; }
+      if (!under || under.nodeType !== 1) break;
+      if (under === document.documentElement || under === document.body) break;
+      var next = findCatcherAncestor(under);
+      if (!next) break;
+      removeCatcher(next);
+      under = null;
+    }
+    if (!under || under === document.documentElement || under === document.body) return;
+    try {
+      under.dispatchEvent(new MouseEvent('click', {
+        bubbles: true,
+        cancelable: true,
+        view: window,
+        clientX: x,
+        clientY: y,
+        button: button
+      }));
+    } catch (err) {}
+  }
+  try {
+    overlayObserver = new MutationObserver(onOverlayMutations);
+  } catch (e) {}
+  window.addEventListener('pointerdown', onOverlayPointerDown, true);
+  watchOverlayDocument();
+  if (document.readyState !== 'loading') scanAllOverlays();
+
 
   function sendUrl() {
     send({ t: 'url', href: location.href });
@@ -1182,6 +1586,10 @@ fn init_script(initial_policy: PopupPolicy) -> String {
 })();
 "##
     .replace("__SNI_INITIAL_POLICY__", &(initial_policy as u8).to_string())
+    .replace(
+        "__SNI_INITIAL_REMOVE_OVERLAYS__",
+        if remove_overlays { "true" } else { "false" },
+    )
 }
 
 /// 평평한 JSON 객체에서 키에 해당하는 문자열 값을 찾는다.
@@ -1240,6 +1648,23 @@ fn parse_video_message(body: &str) -> Option<VideoStatus> {
         frame_url,
         current_time: time,
         paused: field(&fields, "paused")? == "1",
+    })
+}
+
+/// 초기화 스크립트가 보낸 가림막·레이어 광고 제거 보고(`{t:'overlay', kind:..., frame_url:...}`)를 OverlayRemoval로 바꾼다.
+/// kind가 "catcher" 또는 "layer"가 아니거나 항목이 빠지면 None이다.
+fn parse_overlay_message(body: &str) -> Option<OverlayRemoval> {
+    let fields = parse_flat_object(body)?;
+    if field(&fields, "t")? != "overlay" {
+        return None;
+    }
+    let kind = field(&fields, "kind")?;
+    if kind != "catcher" && kind != "layer" {
+        return None;
+    }
+    Some(OverlayRemoval {
+        frame_url: field(&fields, "frame_url")?,
+        kind,
     })
 }
 
@@ -1534,7 +1959,7 @@ mod tests {
         for needle in [
             "window.parent.postMessage({ sni: BRIDGE, msg: message }, '*')",
             "addEventListener('message'",
-            "RELAYED = ['key', 'focus', 'press', 'fullscreen', 'popup', 'video']",
+            "RELAYED = ['key', 'focus', 'press', 'fullscreen', 'popup', 'video', 'overlay']",
         ] {
             assert!(script.contains(needle), "스크립트에 {needle}가 없다");
         }
@@ -1826,6 +2251,108 @@ mod tests {
                 "주소 {url:?}"
             );
         }
+    }
+
+    #[test]
+    fn init_script_removes_catchers_and_layer_ads() {
+        let script = init_script(PopupPolicy::Block);
+        for needle in [
+            // 세 검사 지점: DOMContentLoaded, MutationObserver(자식·속성), 캡처 단계 pointerdown
+            "DOMContentLoaded",
+            "observe(doc, { childList: true, subtree: true, attributes: true })",
+            "addEventListener('pointerdown', onOverlayPointerDown, true)",
+            "preventDefault()",
+            "stopImmediatePropagation()",
+            "document.elementFromPoint(x, y)",
+            "dispatchEvent(new MouseEvent('click'",
+            // catcher 판정 조건
+            "function isCatcher(el)",
+            "st.position !== 'fixed' && st.position !== 'absolute'",
+            "parseInt(st.zIndex, 10)",
+            "z >= 1000",
+            "st.pointerEvents === 'none'",
+            "isTransparentColor(st.backgroundColor)",
+            "opacity < 0.1",
+            "size.w * size.h * 0.9",
+            "hasNoVisibleContent(el)",
+            "'img, video, iframe, svg, canvas'",
+            // layer 판정 조건과 오탐 방지
+            "function isLayer(el)",
+            "st.position !== 'fixed'",
+            "size.w * size.h * 0.6",
+            "containsBlankFrame(el) || hasAdToken(el)",
+            "f.hasAttribute('srcdoc')",
+            "s === 'about:blank'",
+            "ad|ads|advert|banner|popup|promo|msg-im",
+            "hasProtectedContent(el)",
+            "el.querySelector('video')",
+            "TEXT_INPUTS",
+            "isDialog(el)",
+            "role=dialog",
+            // 처리와 보고, 켜고 끄기
+            "setProperty('display', 'none', 'important')",
+            "setProperty('pointer-events', 'none', 'important')",
+            "t: 'overlay'",
+            "kind: kind",
+            "frame_url: frameUrl()",
+            "window.__sniSetRemoveOverlays",
+            "t: 'overlays-query'",
+            "var removeOverlays = true;",
+        ] {
+            assert!(script.contains(needle), "스크립트에 {needle}가 없다");
+        }
+        assert!(!script.contains("__SNI_INITIAL_REMOVE_OVERLAYS__"));
+        // 오타 방지: role=dialog는 주석에만 있고 실제 코드는 속성 선택자로 본다.
+        assert!(script.contains("getAttribute('role')"));
+    }
+
+    #[test]
+    fn init_script_embeds_initial_remove_overlays_flag() {
+        assert!(init_script_with(PopupPolicy::Background, true).contains("var removeOverlays = true;"));
+        let off = init_script_with(PopupPolicy::Background, false);
+        assert!(off.contains("var removeOverlays = false;"));
+        assert!(!off.contains("__SNI_INITIAL_REMOVE_OVERLAYS__"));
+        // 기본 생성 경로는 켜짐이다.
+        assert!(init_script(PopupPolicy::Block).contains("var removeOverlays = true;"));
+    }
+
+    #[test]
+    fn parse_overlay_removal_messages() {
+        assert_eq!(
+            parse_overlay_message(
+                r#"{"t":"overlay","kind":"catcher","frame_url":"https://a.example/watch"}"#
+            ),
+            Some(OverlayRemoval {
+                frame_url: "https://a.example/watch".to_string(),
+                kind: "catcher".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_overlay_message(
+                r#"{"t":"overlay","kind":"layer","frame_url":"http://127.0.0.1:8000/"}"#
+            ),
+            Some(OverlayRemoval {
+                frame_url: "http://127.0.0.1:8000/".to_string(),
+                kind: "layer".to_string(),
+            })
+        );
+        // 모르는 kind, 빠진 항목, 다른 메시지는 버린다.
+        assert_eq!(
+            parse_overlay_message(r#"{"t":"overlay","kind":"other","frame_url":"https://a/"}"#),
+            None
+        );
+        assert_eq!(
+            parse_overlay_message(r#"{"t":"overlay","kind":"layer"}"#),
+            None
+        );
+        assert_eq!(
+            parse_overlay_message(r#"{"t":"overlay","frame_url":"https://a/"}"#),
+            None
+        );
+        assert_eq!(
+            parse_overlay_message(r#"{"t":"video","frame_url":"https://a/","current_time":"1","paused":"0"}"#),
+            None
+        );
     }
 
     #[test]
