@@ -105,10 +105,13 @@ pub fn fragment_hello_records_with_cuts(hello: &[u8], sni: Option<(usize, usize)
         return unchanged(hello);
     }
     let rec_end = REC_HEAD + u16::from_be_bytes([hello[3], hello[4]]) as usize;
-    if rec_end > hello.len() || at + len > rec_end {
+    // 위치와 길이의 합이 넘쳐도 패닉하지 않고 나누지 않는다. 호출자가 넘긴 sni 값도 그대로 검사한다.
+    let Some(name_end) = at.checked_add(len) else {
+        return unchanged(hello);
+    };
+    if rec_end > hello.len() || name_end > rec_end {
         return unchanged(hello);
     }
-    let name_end = at + len;
     // 레코드 본문 경계(입력 기준): 이름 시작+1, (긴 이름이면) 이름 중간, 레코드 끝.
     let mut bounds = vec![REC_HEAD, at + 1];
     if len >= MID_SPLIT_MIN_NAME {
@@ -1070,5 +1073,22 @@ mod tests {
         let new_conns = DOH_NEW_CONNS.load(Ordering::Relaxed) - before;
         println!("10개 질의 총 {}ms, 새 TLS 연결 {new_conns}개", total.as_millis());
         assert_eq!(new_conns, 1, "연결 재사용이 깨졌습니다");
+    }
+
+    /// SNI 위치나 길이가 버퍼 범위를 넘어도 넘침으로 패닉하지 않고 입력을 그대로 돌려준다.
+    #[test]
+    fn fragment_handles_out_of_range_sni_without_overflow() {
+        let hello = hello_for("www.youtube.com");
+        let (at, _) = find_sni(&hello).unwrap();
+        for sni in [
+            (usize::MAX, 2usize),
+            (at, usize::MAX),
+            (usize::MAX, usize::MAX),
+            (at + 1, usize::MAX - 1),
+        ] {
+            let (out, cuts) = fragment_hello_records_with_cuts(&hello, Some(sni));
+            assert_eq!(out, hello, "sni {sni:?}");
+            assert_eq!(cuts, vec![0], "sni {sni:?}");
+        }
     }
 }
