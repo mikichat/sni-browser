@@ -46,12 +46,24 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 
 - [x] W1 installer/sni-browser.iss + scripts/build-installer.ps1 (한국어/영어 선택, 바로가기, WebView2 확인)
 - [x] W2 릴리스 콘솔 창 숨김, 이름 'SNI Browser', 포커스 견고화, iframe 단축키, ■ 검증
-- [ ] W3 proxy 간헐 실패 테스트 근본 수정
+- [x] W3 proxy 간헐 실패 테스트 근본 수정 (원인: Windows connect_timeout 소켓 종료 문제와 테스트 포트가 동적 범위와 충돌. 수정 후 30회 연속 통과)
 - [x] W4 README/app/CLAUDE.md 확정
 - [x] W5 scripts/verify.ps1 회귀 검증
 - [x] 지휘자: setup.exe 대화형 설치를 deskcrew로 실행(언어 선택 포함), 설치된 앱의 메뉴·버튼 클릭 테스트
   - 설치: 설치 모드(현재 사용자), 언어 선택(한국어 기본, English 있음), 대상 위치, 바탕화면 바로가기, 설치, 지금 실행 — 모두 정상. 바로가기 'SNI 브라우저', 시작 메뉴 제거 바로가기 생성
   - 앱: 썸네일 클릭 이동, ◀ ▶ ⟳ ■, SNI/DoH 체크박스(끄면 '분할 설정이 꺼져 있음 · 1조각'), 지우기, 접기/펼치기, 유튜브 전체 화면(f) 진입·해제, 영상 재생, 주소창 입력(--real) — 모두 정상
+
+## 라운드 4 최종 검증
+
+- [x] scripts/verify.ps1 전 단계 통과(경고 0, 테스트 80/0/4, selftest, 프록시 200, PLAY_OK 재생 시작 0.91초)
+- [x] 설치 프로그램 재빌드(4.38MB) 후 deskcrew로 덮어쓰기 설치, 설치본에서 Big Buck Bunny 재생(2초→30초) 확인
+
+## 남은 과제 (다음 작업 후보)
+
+- [ ] 덮어쓰기 설치 때 '바탕 화면에 바로가기 만들기'가 꺼진 상태로 표시됨(첫 설치는 켜짐)
+- [ ] 앱 프록시 bind(0) 포트가 동적 포트 범위와 겹칠 가능성(테스트에서 확인된 충돌 유형)
+- [ ] proxy 테스트 connect_forwards의 첫 읽기 크기 검사가 타이밍에 의존
+- [ ] tls.rs build_config의 deprecated 허용(근본 해결은 aws_lc_rs 전환)
 
 ## 라운드 5 이후
 
