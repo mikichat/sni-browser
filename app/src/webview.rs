@@ -95,6 +95,16 @@ pub struct VideoStatus {
     pub paused: bool,
 }
 
+/// 페이지에서 지운 가림막·레이어 광고 한 건. 라운드 9에서 구현한다.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverlayRemoval {
+    /// 요소를 지운 프레임의 주소
+    pub frame_url: String,
+    /// "catcher"(투명 전체 화면 클릭 가림막) 또는 "layer"(고정 위치 레이어 광고)
+    pub kind: String,
+}
+
 /// 화면 뒤에서 연 팝업 웹뷰의 열기·닫힘 사건. main이 로그와 차단 목록 메뉴에 쓴다.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackgroundPopupEvent {
@@ -492,6 +502,16 @@ impl BrowserView {
     #[allow(dead_code)]
     pub fn poll_video_status(&self) -> Vec<VideoStatus> {
         self.video_status.try_iter().collect()
+    }
+
+    /// 가림막·레이어 광고 제거를 켜거나 끈다. 라운드 9 뼈대: 아직 동작 없음.
+    #[allow(dead_code)]
+    pub fn set_remove_overlays(&self, _on: bool) {}
+
+    /// 지운 가림막·레이어 광고 보고를 모두 가져온다. 라운드 9 뼈대: 아직 빈 목록.
+    #[allow(dead_code)]
+    pub fn poll_overlay_removals(&self) -> Vec<OverlayRemoval> {
+        Vec::new()
     }
 
     /// 쌓인 단축키·포커스·전체 화면 이벤트를 모두 가져온다.
@@ -1366,6 +1386,13 @@ fn browser_args(proxy_port: Option<u16>) -> String {
     );
     if let Some(port) = proxy_port {
         args.push_str(&format!(" --proxy-server=http://127.0.0.1:{port}"));
+    }
+    // 진단용: SNI_REMOTE_DEBUG_PORT 가 있으면 개발자 도구 원격 디버깅 포트를 연다.
+    if let Some(port) = std::env::var("SNI_REMOTE_DEBUG_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+    {
+        args.push_str(&format!(" --remote-debugging-port={port}"));
     }
     args
 }
