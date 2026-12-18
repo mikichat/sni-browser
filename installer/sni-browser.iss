@@ -1,6 +1,6 @@
 ﻿; SNI Browser Windows 설치 프로그램 스크립트: 언어 선택, WebView2 확인, 바로가기, 제거 시 데이터 질문
 #ifndef AppVersion
-  #define AppVersion "0.3.0"
+  #define AppVersion "0.4.0"
 #endif
 #ifndef ExePath
   #define ExePath "..\app\target\release\unicorn-https-browser.exe"
