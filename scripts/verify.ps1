@@ -332,12 +332,21 @@ try {
         }
         $okLine = Find-Line $run.Out 'POPUP_CHECK_OK'
         $failLine = Find-Line $run.Out '^POPUP_CHECK_FAIL'
+        $scenarioLine = Find-Line $run.Out '^FAILED_SCENARIOS: '
         if ($run.TimedOut) {
             Add-Row 'popup_check 팝업' 'FAIL' (Get-Note $run) $run.Seconds
         } elseif ($okLine -and -not $failLine -and $run.Code -eq 0) {
             Add-Row 'popup_check 팝업' 'PASS' $okLine.Trim() $run.Seconds
         } elseif ($failLine) {
-            Add-Row 'popup_check 팝업' 'FAIL' $failLine.Trim() $run.Seconds
+            # 세부에는 실패한 시나리오 이름을 쓰고, 어긋난 항목 전체는 실패 시 남는 로그 폴더의 popup_check 출력에 있다
+            if ($scenarioLine) {
+                $names = $scenarioLine.Substring('FAILED_SCENARIOS: '.Length).Trim()
+                $count = @($names -split ', ').Count
+                $detail = "실패 시나리오 $count 건: $names"
+            } else {
+                $detail = $failLine.Trim()
+            }
+            Add-Row 'popup_check 팝업' 'FAIL' $detail $run.Seconds
         } else {
             Add-Row 'popup_check 팝업' 'FAIL' "결과 줄 확인 실패 · 종료 코드 $($run.Code)" $run.Seconds
         }
