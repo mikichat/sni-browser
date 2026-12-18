@@ -7,6 +7,7 @@ use std::iter::Peekable;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::str::Chars;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, OnceLock};
 
@@ -61,14 +62,16 @@ pub enum Shortcut {
     Escape,
 }
 
-/// 새 창 요청(window.open, target=_blank)을 어떻게 처리할지
+/// 새 창 요청(window.open, target=_blank)을 어떻게 처리할지. 기본값은 Block이다.
+/// 원자 값으로 저장하려고 판별값을 0과 1로 고정한다.
 #[allow(dead_code)]
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PopupPolicy {
     /// 열지 않고 차단 목록에 남긴다.
-    Block,
+    Block = 0,
     /// 지금 화면을 그 주소로 바꾼다(기존 동작).
-    SameView,
+    SameView = 1,
 }
 
 /// eframe 창 안에 붙인 WebView2 자식 웹뷰 한 개
@@ -81,6 +84,10 @@ pub struct BrowserView {
     ui_events: Receiver<UiEvent>,
     // target=_blank 요청으로 받은 주소. 같은 웹뷰에서 열도록 poll_events가 실행한다.
     pending_urls: Receiver<String>,
+    // 차단한 새 창 요청의 주소. 주소가 없던 요청은 '(빈 주소)'로 들어온다. poll_blocked_popups로 받는다.
+    blocked_urls: Receiver<String>,
+    // 새 창 요청 처리 방식. 핸들러가 요청마다 읽고, set_popup_policy가 바꾼다.
+    popup_policy: Arc<AtomicU8>,
     // 이벤트가 오면 다시 그리도록 등록하는 egui Context. set_repaint_context로 넣는다.
     repaint: Arc<OnceLock<egui::Context>>,
 }
@@ -99,7 +106,9 @@ impl BrowserView {
         let mut web_context = WebContext::new(Some(user_data_dir()?));
         let (event_tx, events) = channel::<WebEvent>();
         let (url_tx, pending_urls) = channel::<String>();
+        let (blocked_tx, blocked_urls) = channel::<String>();
         let (ui_tx, ui_events) = channel::<UiEvent>();
+        let popup_policy = Arc::new(AtomicU8::new(PopupPolicy::Block as u8));
         let repaint: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
         // 마지막으로 보낸 주소와 제목. 모든 경로의 이벤트가 여기서 중복을 거른다.
         let sent = Rc::new(RefCell::new(Sent::default()));
@@ -171,9 +180,18 @@ impl BrowserView {
             })
             .with_new_window_req_handler({
                 let wake = wake.clone();
+                let popup_policy = popup_policy.clone();
                 move |new_url, _features| {
-                    // 새 창은 만들지 않고 같은 웹뷰에서 연다. 실제 탐색은 poll_events가 한다.
-                    let _ = url_tx.send(new_url);
+                    // 새 창은 만들지 않는다. SameView면 poll_events가 같은 웹뷰에서 열고, Block이면 차단 목록에 남긴다.
+                    let policy = PopupPolicy::from_u8(popup_policy.load(Ordering::Relaxed));
+                    match decide_popup(policy, &new_url) {
+                        PopupAction::Block(label) => {
+                            let _ = blocked_tx.send(label);
+                        }
+                        PopupAction::SameView(url) => {
+                            let _ = url_tx.send(url);
+                        }
+                    }
                     wake();
                     NewWindowResponse::Deny
                 }
@@ -187,6 +205,8 @@ impl BrowserView {
             events,
             ui_events,
             pending_urls,
+            blocked_urls,
+            popup_policy,
             repaint,
         })
     }
@@ -274,16 +294,22 @@ impl BrowserView {
         self.events.try_iter().collect()
     }
 
-    /// 새 창 요청 처리 방식을 바꾼다. 아직 구현 전이라 항상 SameView로 동작한다.
+    /// 새 창 요청 처리 방식을 바꾼다. 바꾼 뒤 들어오는 요청부터 적용된다.
     #[allow(dead_code)]
     pub fn set_popup_policy(&self, policy: PopupPolicy) {
-        let _ = policy;
+        self.popup_policy.store(policy as u8, Ordering::Relaxed);
     }
 
-    /// 차단된 새 창 요청 주소를 모두 가져온다. 아직 구현 전이라 항상 비어 있다.
+    /// 차단된 새 창 요청 주소를 모두 가져온다. 쌓인 것이 없으면 빈 목록이다.
     #[allow(dead_code)]
     pub fn poll_blocked_popups(&self) -> Vec<String> {
-        Vec::new()
+        self.blocked_urls.try_iter().collect()
+    }
+
+    /// 차단한 주소를 이 웹뷰에서 연다. 지금 페이지를 그 주소로 바꾼다.
+    #[allow(dead_code)]
+    pub fn open_in_view(&self, url: &str) -> Result<(), String> {
+        self.navigate(url)
     }
 
     /// 쌓인 단축키·포커스·전체 화면 이벤트를 모두 가져온다.
@@ -297,6 +323,45 @@ impl BrowserView {
 struct Sent {
     url: Option<String>,
     title: Option<String>,
+}
+
+impl PopupPolicy {
+    /// 원자 값에서 정책을 읽는다. 모르는 값은 안전한 쪽인 Block으로 본다.
+    fn from_u8(value: u8) -> Self {
+        if value == PopupPolicy::SameView as u8 {
+            PopupPolicy::SameView
+        } else {
+            PopupPolicy::Block
+        }
+    }
+}
+
+/// 새 창 요청 하나를 어떤 정책으로 처리할지 나타낸다.
+#[derive(Debug, PartialEq, Eq)]
+enum PopupAction {
+    /// 열지 않고 차단 목록에 이 이름으로 남긴다.
+    Block(String),
+    /// 같은 웹뷰에서 이 주소를 연다.
+    SameView(String),
+}
+
+/// 정책과 요청 주소로 처리 방식을 정한다. 웹뷰 없이 테스트할 수 있게 순수 함수로 둔다.
+fn decide_popup(policy: PopupPolicy, url: &str) -> PopupAction {
+    match policy {
+        PopupPolicy::Block => PopupAction::Block(blocked_label(url)),
+        PopupPolicy::SameView => PopupAction::SameView(url.to_string()),
+    }
+}
+
+/// 차단 목록에 남길 이름. 주소가 비었거나 about:blank이면 '(빈 주소)'다.
+/// about:blank 팝업은 열리지 않으므로, 나중에 location을 바꿔도 그 주소는 볼 수 없다.
+fn blocked_label(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        "(빈 주소)".to_string()
+    } else {
+        url.to_string()
+    }
 }
 
 /// 주소·제목 이벤트가 직전 값과 같으면 None을 돌려준다. 다른 이벤트는 그대로 통과한다.
@@ -823,6 +888,44 @@ mod tests {
             download_target(dir, Path::new("C:/x/readme"), exists),
             Some(dir.join("readme (1)"))
         );
+    }
+
+    #[test]
+    fn popup_policy_round_trips_and_defaults_to_block() {
+        assert_eq!(PopupPolicy::from_u8(PopupPolicy::Block as u8), PopupPolicy::Block);
+        assert_eq!(
+            PopupPolicy::from_u8(PopupPolicy::SameView as u8),
+            PopupPolicy::SameView
+        );
+        // 모르는 값은 안전한 쪽인 Block이다.
+        assert_eq!(PopupPolicy::from_u8(7), PopupPolicy::Block);
+    }
+
+    #[test]
+    fn block_policy_lists_the_address_without_opening_it() {
+        assert_eq!(
+            decide_popup(PopupPolicy::Block, "https://example.com/ad"),
+            PopupAction::Block("https://example.com/ad".to_string())
+        );
+    }
+
+    #[test]
+    fn same_view_policy_opens_the_address_in_the_view() {
+        assert_eq!(
+            decide_popup(PopupPolicy::SameView, "https://example.com/ad"),
+            PopupAction::SameView("https://example.com/ad".to_string())
+        );
+    }
+
+    #[test]
+    fn empty_or_about_blank_popups_are_listed_as_blank() {
+        for url in ["", "   ", "about:blank", "ABOUT:BLANK"] {
+            assert_eq!(
+                decide_popup(PopupPolicy::Block, url),
+                PopupAction::Block("(빈 주소)".to_string()),
+                "주소 {url:?}"
+            );
+        }
     }
 
     #[test]
