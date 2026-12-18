@@ -864,6 +864,12 @@ fn init_script_with(initial_policy: PopupPolicy, remove_overlays: bool) -> Strin
   var popupPolicy = __SNI_INITIAL_POLICY__;
   // 가림막·레이어 광고 제거 켬·끔. 앱 시작 설정이 박히고, window.__sniSetRemoveOverlays로 바뀐다.
   var removeOverlays = __SNI_INITIAL_REMOVE_OVERLAYS__;
+  // 앱이 켜고 끈 값을 같은 출처 페이지 이동에도 이어 간다. 저장소를 못 쓰면 초기값을 쓴다.
+  try {
+    var storedOverlays = window.sessionStorage ? window.sessionStorage.getItem('__sniRemoveOverlays') : null;
+    if (storedOverlays === '0') removeOverlays = false;
+    else if (storedOverlays === '1') removeOverlays = true;
+  } catch (e) {}
 
   function send(message) {
     // IPC 실패가 페이지 스크립트를 깨지 않게 한다.
@@ -893,6 +899,11 @@ fn init_script_with(initial_policy: PopupPolicy, remove_overlays: bool) -> Strin
       }
     } catch (e) {}
   }
+  function rememberOverlays(on) {
+    try {
+      if (window.sessionStorage) window.sessionStorage.setItem('__sniRemoveOverlays', on ? '1' : '0');
+    } catch (e) {}
+  }
 
   if (isTop) {
     // 앱이 문서 로드 때 evaluate_script로 부른다.
@@ -903,6 +914,7 @@ fn init_script_with(initial_policy: PopupPolicy, remove_overlays: bool) -> Strin
     };
     window.__sniSetRemoveOverlays = function (on) {
       removeOverlays = !!on;
+      rememberOverlays(removeOverlays);
       forwardOverlays(removeOverlays);
       if (removeOverlays) scanAllOverlays();
     };
@@ -939,6 +951,7 @@ fn init_script_with(initial_policy: PopupPolicy, remove_overlays: bool) -> Strin
     }
     if (m.t === 'overlays') {
       removeOverlays = !!m.on;
+      rememberOverlays(removeOverlays);
       forwardOverlays(removeOverlays);
       if (removeOverlays) scanAllOverlays();
       return;
@@ -1369,9 +1382,11 @@ fn init_script_with(initial_policy: PopupPolicy, remove_overlays: bool) -> Strin
       return true;
     } catch (e) { return false; }
   }
+  // 레이어 광고는 display:none!important로 숨긴 뒤 DOM에서도 지운다.
   function hideLayer(el) {
     try {
       el.style.setProperty('display', 'none', 'important');
+      if (el.parentNode) el.parentNode.removeChild(el);
       reportOverlay('layer');
       return true;
     } catch (e) { return false; }
@@ -2297,6 +2312,8 @@ mod tests {
             "frame_url: frameUrl()",
             "window.__sniSetRemoveOverlays",
             "t: 'overlays-query'",
+            "sessionStorage.getItem('__sniRemoveOverlays')",
+            "rememberOverlays(removeOverlays)",
             "var removeOverlays = true;",
         ] {
             assert!(script.contains(needle), "스크립트에 {needle}가 없다");
