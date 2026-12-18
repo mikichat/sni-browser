@@ -42,6 +42,9 @@ const LOG_LIMIT: usize = 400;
 /// 명령줄에 주소가 없을 때 여는 주소.
 const HOME_URL: &str = "https://www.youtube.com/";
 
+/// 설정 파일이 없거나 창 크기 값이 잘못되었을 때 쓰는 창 크기(논리 픽셀).
+const DEFAULT_WINDOW: [f32; 2] = [1120.0, 760.0];
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let mut screenshot: Option<String> = None;
@@ -88,8 +91,24 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    // 설정 파일을 읽는다. 실패하면 기본값을 쓰고, 그 사실을 기록 패널 첫 줄에 남긴다.
+    let (saved, load_note) = match load_settings() {
+        Ok(s) => {
+            let note = format!(
+                "설정 불러옴: SNI 쪼개기 {}, 암호화 DNS {}, TLS 레코드 분할 {}, 창 {}×{}",
+                onoff(s.split_sni),
+                onoff(s.use_doh),
+                onoff(s.tls_record_split),
+                s.window[0],
+                s.window[1]
+            );
+            (s, note)
+        }
+        Err(e) => (Settings::default(), format!("설정을 읽지 못해 기본값을 씁니다: {e}")),
+    };
+
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1120.0, 760.0])
+        .with_inner_size(saved.window)
         .with_min_inner_size([720.0, 480.0])
         .with_title(APP_NAME);
 
@@ -112,7 +131,12 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
-            Ok(Box::new(App::new(screenshot, start_url.unwrap_or_else(|| HOME_URL.to_owned()))))
+            Ok(Box::new(App::new(
+                screenshot,
+                start_url.unwrap_or_else(|| HOME_URL.to_owned()),
+                saved,
+                load_note,
+            )))
         }),
     )
 }
@@ -142,6 +166,93 @@ fn install_fonts(ctx: &egui::Context) {
             .insert(0, "malgun".to_owned());
     }
     ctx.set_fonts(fonts);
+}
+
+/// 설정 파일(`%APPDATA%\SNI Browser\settings.json`)에 저장하는 값이다.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Settings {
+    split_sni: bool,
+    use_doh: bool,
+    tls_record_split: bool,
+    /// 마지막으로 연 창의 안쪽 크기. 전체 화면일 때는 갱신하지 않는다.
+    window: [f32; 2],
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            split_sni: true,
+            use_doh: true,
+            tls_record_split: true,
+            window: DEFAULT_WINDOW,
+        }
+    }
+}
+
+/// 켬·끔 표시 문구.
+fn onoff(on: bool) -> &'static str {
+    if on {
+        "켬"
+    } else {
+        "끔"
+    }
+}
+
+/// 설정 파일 경로. `APPDATA` 환경 변수가 없으면 실패한다.
+fn settings_path() -> Result<std::path::PathBuf, String> {
+    let appdata = std::env::var_os("APPDATA").ok_or("APPDATA 환경 변수가 없습니다")?;
+    Ok(std::path::PathBuf::from(appdata).join("SNI Browser").join("settings.json"))
+}
+
+/// 설정 파일을 읽는다. 파일을 읽지 못하면 실패하며, 항목 값이 잘못되면 그 항목만 기본값을 쓴다.
+fn load_settings() -> Result<Settings, String> {
+    let path = settings_path()?;
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(parse_settings(&text))
+}
+
+/// 설정 파일을 쓴다. 상위 폴더가 없으면 만든다.
+fn save_settings(s: &Settings) -> Result<(), String> {
+    let path = settings_path()?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    std::fs::write(&path, format_settings(s)).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// 설정 값을 JSON 텍스트로 만든다. 값이 bool과 숫자뿐이라 직접 쓴다.
+fn format_settings(s: &Settings) -> String {
+    format!(
+        "{{\n  \"split_sni\": {},\n  \"use_doh\": {},\n  \"tls_record_split\": {},\n  \"window_width\": {},\n  \"window_height\": {}\n}}\n",
+        s.split_sni, s.use_doh, s.tls_record_split, s.window[0], s.window[1]
+    )
+}
+
+/// JSON 텍스트에서 `"key": 값`의 값 원문을 찾는다. 쉼표, 닫는 중괄호, 줄바꿈 전까지를 준다.
+fn json_raw<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let (_, after) = text.split_once(format!("\"{key}\"").as_str())?;
+    let after = after.trim_start().strip_prefix(':')?.trim_start();
+    let end = after.find([',', '}', '\n']).unwrap_or(after.len());
+    Some(after[..end].trim())
+}
+
+/// 설정 파일 본문을 읽는다. 없거나 잘못된 항목은 그 항목만 기본값을 쓴다.
+fn parse_settings(text: &str) -> Settings {
+    let d = Settings::default();
+    let flag = |key: &str, default: bool| json_raw(text, key).and_then(|v| v.parse().ok()).unwrap_or(default);
+    // 창 크기는 eframe이 다루기 어색한 값(0이나 아주 큰 값)을 거른다.
+    let size = |key: &str, default: f32| {
+        json_raw(text, key)
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| (200.0..=10000.0).contains(v))
+            .unwrap_or(default)
+    };
+    Settings {
+        split_sni: flag("split_sni", d.split_sni),
+        use_doh: flag("use_doh", d.use_doh),
+        tls_record_split: flag("tls_record_split", d.tls_record_split),
+        window: [size("window_width", d.window[0]), size("window_height", d.window[1])],
+    }
 }
 
 /// 주소창의 포커스와 전체 선택에 쓰는 egui 식별자.
@@ -192,6 +303,8 @@ struct App {
     log_open: bool,
     // 프록시와 공유하는 설정. 체크박스가 바로 바꾼다.
     settings: Arc<ProxyConfig>,
+    // 마지막으로 연 창의 안쪽 크기. 전체 화면이 아닐 때 갱신하고 종료할 때 저장한다.
+    window: [f32; 2],
     proxy_port: Option<u16>,
     view: Option<BrowserView>,
     // 프록시나 웹뷰 생성 실패 문구. 있으면 본문 자리에 보여 준다.
@@ -206,12 +319,12 @@ struct App {
 }
 
 impl App {
-    fn new(screenshot_path: Option<String>, start_url: String) -> Self {
+    fn new(screenshot_path: Option<String>, start_url: String, saved: Settings, load_note: String) -> Self {
         let (log_tx, log_rx) = channel::<String>();
         let settings = Arc::new(ProxyConfig {
-            split_sni: AtomicBool::new(true),
-            use_doh: AtomicBool::new(true),
-            tls_record_split: AtomicBool::new(true),
+            split_sni: AtomicBool::new(saved.split_sni),
+            use_doh: AtomicBool::new(saved.use_doh),
+            tls_record_split: AtomicBool::new(saved.tls_record_split),
         });
         // 포트 0은 빈 포트를 고른다. 실제 포트는 프록시 시작 로그에 남는다.
         let (proxy_port, view_error) =
@@ -232,10 +345,11 @@ impl App {
             fullscreen: false,
             log_open: true,
             settings,
+            window: saved.window,
             proxy_port,
             view: None,
             view_error,
-            logs: Vec::new(),
+            logs: vec![load_note],
             log_rx,
             screenshot_path,
             frames: 0,
@@ -370,6 +484,27 @@ impl App {
         self.addr = url.clone();
         self.web_cmd(|v| v.navigate(&url));
     }
+
+    /// 체크박스 값이 바뀌었을 때 기록 패널에 한 줄을 남기고 설정 파일에 저장한다.
+    fn on_setting_changed(&mut self, name: &str, on: bool) {
+        self.logs.push(format!(
+            "{name}: {}. 새 연결부터 적용되며, 이미 열린 연결은 그대로입니다.",
+            onoff(on)
+        ));
+        if let Err(e) = save_settings(&self.current_settings()) {
+            self.logs.push(format!("설정 저장 실패: {e}"));
+        }
+    }
+
+    /// 지금 값을 설정 항목으로 모은다.
+    fn current_settings(&self) -> Settings {
+        Settings {
+            split_sni: self.settings.split_sni.load(Ordering::Relaxed),
+            use_doh: self.settings.use_doh.load(Ordering::Relaxed),
+            tls_record_split: self.settings.tls_record_split.load(Ordering::Relaxed),
+            window: self.window,
+        }
+    }
 }
 
 impl eframe::App for App {
@@ -384,6 +519,13 @@ impl eframe::App for App {
         }
     }
 
+    /// 창이 닫힐 때 설정과 마지막 창 크기를 저장한다. 스크린샷 모드는 설정 파일을 건드리지 않는다.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.screenshot_path.is_none() {
+            let _ = save_settings(&self.current_settings());
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.drain_logs();
         // egui에 포커스가 있을 때의 단축키. 웹뷰에 포커스가 있을 때는 drain_ui_events가 처리한다.
@@ -392,6 +534,13 @@ impl eframe::App for App {
         }
         self.drain_web_events(ctx);
         self.drain_ui_events(ctx);
+
+        // 전체 화면이 아닐 때의 창 크기를 기억해 두었다가 종료할 때 저장한다.
+        if !self.fullscreen {
+            if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+                self.window = [rect.width(), rect.height()];
+            }
+        }
 
         if self.screenshot_path.is_some() {
             self.frames += 1;
@@ -491,12 +640,28 @@ impl eframe::App for App {
                 });
                 ui.horizontal(|ui| {
                     let mut split = self.settings.split_sni.load(Ordering::Relaxed);
-                    if ui.checkbox(&mut split, "SNI 쪼개기").changed() {
+                    let r = ui
+                        .checkbox(&mut split, "SNI 쪼개기")
+                        .on_hover_text("ClientHello를 TCP 조각으로 나눠, 서버 이름이 첫 조각에 온전히 실리지 않게 합니다.");
+                    if r.changed() {
                         self.settings.split_sni.store(split, Ordering::Relaxed);
+                        self.on_setting_changed("SNI 쪼개기", split);
                     }
                     let mut doh = self.settings.use_doh.load(Ordering::Relaxed);
-                    if ui.checkbox(&mut doh, "암호화 DNS (DoH)").changed() {
+                    let r = ui
+                        .checkbox(&mut doh, "암호화 DNS (DoH)")
+                        .on_hover_text("호스트 이름을 DoH(1.1.1.1 등)로 해석합니다. 끄면 시스템 DNS를 쓰고 질의가 평문으로 나갑니다.");
+                    if r.changed() {
                         self.settings.use_doh.store(doh, Ordering::Relaxed);
+                        self.on_setting_changed("암호화 DNS", doh);
+                    }
+                    let mut record = self.settings.tls_record_split.load(Ordering::Relaxed);
+                    let r = ui
+                        .checkbox(&mut record, "TLS 레코드 분할")
+                        .on_hover_text("ClientHello를 여러 TLS 레코드로 나눠, 호스트 이름 중간에 레코드 경계를 둡니다.");
+                    if r.changed() {
+                        self.settings.tls_record_split.store(record, Ordering::Relaxed);
+                        self.on_setting_changed("TLS 레코드 분할", record);
                     }
                 });
                 ui.add_space(4.0);
@@ -808,5 +973,33 @@ mod tests {
         assert_eq!(resolve_location("https://a.com/x/y?q=1", "z"), "https://a.com/x/z");
         assert_eq!(resolve_location("https://a.com:8443/x/y", "/k"), "https://a.com:8443/k");
         assert_eq!(resolve_location("http://a.com/x", "//cdn.b.com/p"), "http://cdn.b.com/p");
+    }
+
+    #[test]
+    fn settings_round_trip_through_text() {
+        let s = Settings {
+            split_sni: false,
+            use_doh: true,
+            tls_record_split: false,
+            window: [900.5, 640.0],
+        };
+        assert_eq!(parse_settings(&format_settings(&s)), s);
+    }
+
+    #[test]
+    fn settings_bad_values_fall_back_per_field() {
+        let text = "{\"split_sni\": false, \"use_doh\": \"yes\", \"window_width\": 50, \"window_height\": 600}";
+        let s = parse_settings(text);
+        assert!(!s.split_sni);
+        // 잘못된 값과 없는 키는 각각 기본값을 쓴다.
+        assert!(s.use_doh);
+        assert!(s.tls_record_split);
+        // 너무 작은 너비는 버리고 기본 너비를 쓴다.
+        assert_eq!(s.window, [DEFAULT_WINDOW[0], 600.0]);
+    }
+
+    #[test]
+    fn settings_empty_text_gives_defaults() {
+        assert_eq!(parse_settings(""), Settings::default());
     }
 }
