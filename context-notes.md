@@ -49,3 +49,12 @@
 - 차단 목록의 '(빈 주소)'는 about:blank처럼 실제 주소가 없어 표시용으로 남긴 라벨이다. 툴바 '차단된 팝업' 메뉴에서는 클릭할 수 없게 보여 주고, 실제 주소만 `open_in_view`로 연다.
 - 최상위 페이지 탐색 자체를 막는 클릭재킹 방지는 wry/WebView2 핸들러 한계로 구현하지 않았다. 팝업 차단은 새 창 요청만 다룬다.
 - M1 리뷰에서 `tls.rs` `fragment_hello_records_with_cuts`가 호출자 제공 SNI `at + len`을 검사 없이 더해 오버플로 패닉이 나는 것을 발견해 `checked_add`로 고치고 테스트를 추가했다(`b557ec1`). `proxy.rs` `connect_with_timeout`은 타임아웃 시 소켓은 닫히지만 보조 스레드가 OS connect 종료까지 남으며, 2^14를 넘는 레코드 입력은 실경로가 없어 손대지 않았다.
+
+## 2026-12-18 라운드 7 — 가짜 팝업과 광고 도메인 차단
+
+- 가짜 열기(FakeOpen)를 기본 팝업 정책으로 정한다. 실제 창 없이 `closed`·`opener`·`location`·`document` 등을 흉내 내는 Proxy 창 객체를 `window.open` 결과로 돌려주어 광고 스크립트가 다음 동작으로 넘어가게 한다. 차단 목록에는 `가짜 열기: <주소>`로 남기고, 툴바 메뉴에서는 접두사를 떼어 같은 웹뷰에서 연다.
+- 설정 키 `popup_policy` 값은 `fake`(기본)/`block`/`same`이다. 예전 `popup_block`(bool)은 `true`→`fake`, `false`→`same`으로 읽기만 호환한다. 툴바에는 체크박스 대신 "팝업:" 콤보박스("가짜 열기(권장)"·"차단"·"같은 화면")를 둔다.
+- 정책 전파 설계: 생성 시 정책을 모든 프레임 초기화 스크립트에 박아 첫 페이지부터 적용하고, 최상위 프레임의 `window.__sniSetPopupPolicy`가 `postMessage`로 `window.frames`에 재귀 전파하며, 하위 프레임은 초기화 때 `window.top`에 정책을 질의한다. `poll_events`가 `LoadStarted`/`LoadFinished`를 보면 현재 정책을 다시 심으므로 런타임 변경은 새 창 핸들러에 바로, 각 프레임 `window.open` 래퍼에는 다음 최상위 페이지 로드부터 적용된다. 예제 호환을 위해 `BrowserView::new` 기본값은 Block으로 둔다.
+- 영상 상태는 모든 프레임의 `video` 이벤트(재생/일시정지 즉시, `timeupdate` 2초 제한)를 IPC로 받아 호스트 기준으로 `영상 재생 시작: <호스트>`, 10초 간격 `영상 재생 중: <호스트> t=N.N초`, `영상 일시정지`를 남긴다.
+- 광고 도메인 차단은 기본 끔(`block_ads: false`)이다. 내장 목록 33개(`DEFAULT_AD_DOMAINS`)와 `%APPDATA%\SNI Browser\blocklist.txt`를 합치며, `#` 주석·앞뒤 점 제거·소문자·공백 줄 무시·하위 도메인 일치 규칙을 쓴다. 60초마다 수정 시각이 바뀐 경우에만 다시 읽고, CONNECT와 평문 HTTP 모두 업스트림 연결·이름 해석 없이 403을 보낸다. `--proxy-only`에는 켜는 옵션이 없어 꺼진 상태로 시작하며, UI 체크박스가 `ProxyConfig.block_ads`를 직접 바꾸는 것은 코드와 단위 테스트로 확인한다.
+- wry 0.58.2는 `file:///C:/...` 출처 IPC를 `http::Uri` 파싱 실패로 버린다. 그래서 로컬 파일 페이지에서는 팝업 차단 목록 기록과 영상 상태 보고가 동작하지 않으며, `popup_check`는 검증 페이지를 127.0.0.1 로컬 HTTP 서버로 제공해 엄격 모드에서 `POPUP_CHECK_OK`를 확인한다.

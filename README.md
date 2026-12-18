@@ -37,13 +37,13 @@ UI는 eframe/egui 0.29, 웹뷰는 wry 0.58, TLS는 rustls 0.23을 쓴다.
 - **WebView2 본문**: 페이지 렌더링, JavaScript, 미디어 재생을 WebView2가 맡는다. 자동재생 정책을 풀어 사용자 클릭 없이도 영상이 재생된다.
 - **팝업 정책**: 새 창과 광고 팝업(`window.open`, `target="_blank"`)을 기본으로 가짜로 열어 광고 스크립트가 다음 클릭으로 넘어가게 하고, 주소는 기록에 남긴다. 정책은 가짜 열기, 차단, 같은 화면 중 고른다. 아래 "팝업" 절을 본다.
 - **광고 도메인 차단**: 설정으로 켜면 광고 도메인으로 가는 요청을 403으로 막는다. 기본은 꺼짐이다. 아래 "광고 도메인 차단" 절을 본다.
-- **영상 상태 로그**: 모든 프레임의 `video` 재생 시작, 재생 중, 일시정지를 하단 기록에 남긴다. 아래 "영상 상태 로그" 절을 본다.
+- **영상 상태 로그**: http(s) 페이지의 모든 프레임에서 `video` 재생 시작, 10초 간격 재생 중, 일시정지를 하단 기록에 남긴다. 아래 "영상 상태 로그" 절을 본다.
 - **단축키**: 주소창 포커스, 뒤로·앞으로, 새로고침, 입력 취소를 키보드로 한다. 아래 표를 본다.
 - **전체 화면**: 페이지가 전체 화면을 켜면 창도 전체 화면이 되고, 툴바와 기록 패널을 숨긴다.
 - **시작 주소**: 명령줄 인자로 처음 여는 주소를 정한다.
 - **패킷 처리 기록**: 프록시의 연결마다 해석 방식, 첫 전송 크기, 분할 사유, 조각 수를 하단 패널에 남긴다. 최근 400줄만 유지하며, 패널은 접었다 펼 수 있다.
 
-네 체크박스 옵션(SNI 쪼개기, 암호화 DNS, TLS 레코드 분할, 팝업 차단)은 화면에서 켜고 끈다. 기본값은 모두 켜짐이다. SNI 쪼개기, 암호화 DNS, TLS 레코드 분할 값은 이후 새로 여는 연결부터 적용된다. 팝업 정책은 설정 키 `popup_policy`로 정하며 새로고침 후 적용된다(아래 "팝업" 절). 광고 도메인 차단은 설정 키 `block_ads`로 켠다.
+화면 옵션은 체크박스 셋("SNI 쪼개기", "암호화 DNS (DoH)", "TLS 레코드 분할"), "팝업:" 콤보박스, "광고 도메인 차단" 체크박스다. 체크박스 셋은 기본값이 켜짐이고, 바꾼 값은 이후 새로 여는 연결부터 적용된다. "팝업:"은 기본값이 "가짜 열기(권장)"이며 설정 키 `popup_policy`에 저장되고, 바꾸면 다음 페이지 로드부터 적용된다(아래 "팝업" 절). "광고 도메인 차단"은 기본값이 꺼짐이며 설정 키 `block_ads`에 저장되고, 바꾼 값은 이후 새로 여는 연결부터 적용된다.
 
 ## TLS 레코드 분할
 
@@ -81,9 +81,9 @@ SNI 쪼개기는 ClientHello 바이트를 TCP 조각으로 나눈다. TLS 레코
 
 | 정책 | 설정 값 | 동작 |
 |---|---|---|
-| 가짜 열기 (기본) | `fake_open` | 실제 창을 만들지 않고, 열린 것처럼 보이는 창 객체를 `window.open`의 결과로 돌려준다. 주소는 차단 목록에 남긴다. 최상위 페이지와 모든 iframe에 적용된다. |
+| 가짜 열기 (기본) | `fake` | 실제 창을 만들지 않고, 열린 것처럼 보이는 창 객체를 `window.open`의 결과로 돌려준다. 주소는 차단 목록에 남긴다. 최상위 페이지와 모든 iframe에 적용된다. |
 | 차단 | `block` | 새 창을 만들지 않고 `window.open`은 `null`을 돌려준다. 주소는 차단 목록에 남긴다. |
-| 같은 화면 | `same_view` | 예전 동작이다. 같은 웹뷰에서 그 주소를 연다. 영상 페이지가 광고 페이지로 바뀔 수 있다. |
+| 같은 화면 | `same` | 예전 동작이다. 같은 웹뷰에서 그 주소를 연다. 영상 페이지가 광고 페이지로 바뀔 수 있다. |
 
 차단은 광고 스크립트가 `null`을 받은 뒤에도 팝업을 계속 시도하므로 재생이 막힐 수 있다. 그럴 때는 가짜 열기를 쓴다.
 
@@ -93,31 +93,34 @@ SNI 쪼개기는 ClientHello 바이트를 TCP 조각으로 나눈다. TLS 레코
 
 ### 설정과 적용 시점
 
-- 설정 키는 `%APPDATA%\SNI Browser\settings.json`의 `popup_policy`다. 값은 `fake_open`, `block`, `same_view` 중 하나다.
-- 예전 설정 파일의 `popup_block` 키는 호환을 위해 읽는다. `popup_block`이 `true`면 `block`, `false`면 `same_view`로 본다. `popup_policy` 키가 있으면 그 값을 쓴다. 두 키가 모두 없으면 `fake_open`이다.
-- 정책을 바꾸면 새로고침 후 적용된다. 바꾼 뒤 페이지를 새로고침(F5)해야 새 정책이 쓰인다.
-- 툴바의 "차단된 팝업 N" 버튼은 차단 목록에 남은 주소 수를 보여 주며, 누르면 그 주소를 같은 웹뷰에서 연다.
+- 설정 키는 `%APPDATA%\SNI Browser\settings.json`의 `popup_policy`다. 값은 `fake`(가짜 열기), `block`(차단), `same`(같은 화면) 중 하나다.
+- 예전 설정 파일의 `popup_block` 키는 호환을 위해 읽는다. `popup_block`이 `true`면 `fake`, `false`면 `same`으로 본다. `popup_policy` 키가 있으면 그 값을 쓴다. 두 키가 모두 없거나 모르는 값이면 `fake`다.
+- 툴바의 "팝업:" 콤보박스에는 "가짜 열기(권장)", "차단", "같은 화면"이 있다. 고르면 설정 파일에 저장되고 기록에 `팝업 설정: <이름>. 다음 페이지 로드부터 적용됩니다.` 줄이 남는다. 새 창 핸들러(`target="_blank"`, `window.open`의 네이티브 경로)는 바꾼 값을 즉시 쓰고, 각 프레임의 `window.open` 래퍼는 다음 최상위 페이지 로드(새로고침) 때 새 정책을 받는다. 앱을 시작할 때는 저장된 정책이 첫 페이지와 모든 프레임에 바로 적용된다.
+- 툴바의 "차단된 팝업 N" 버튼은 차단 목록에 남은 주소 수를 보여 주며, 누르면 최근 항목을 메뉴로 보여 준다. 항목을 고르면 그 주소를 같은 웹뷰에서 연다. 가짜 열기 항목은 `가짜 열기: ` 접두사를 떼고 보여 주며, `(빈 주소)`처럼 실제 주소가 없는 항목은 클릭할 수 없다.
 - 팝업 정책은 새 창 요청만 다룬다. 같은 화면의 페이지 이동(스크립트의 주소 변경, 리다이렉트)은 막지 않는다.
+- 가짜 창은 `closed`, `opener`, `name`, `location`, `document`와 `focus`·`close`·`postMessage` 같은 흔한 속성·메서드만 흉내 내는 JS 객체(Proxy)다. 특수 API는 동작하지 않을 수 있다.
 
 ## 광고 도메인 차단
 
 광고 도메인으로 가는 요청을 앱의 로컬 프록시가 막는다. 기본은 꺼짐이다.
 
-- 차단 목록은 두 곳을 합친다. 앱에 들어 있는 내장 목록과 `%APPDATA%\SNI Browser\blocklist.txt`다.
-- `blocklist.txt`는 한 줄에 도메인 하나를 적는다. 빈 줄과 `#`으로 시작하는 줄은 무시한다. 도메인을 적으면 그 하위 도메인도 막는다.
-- 차단 대상 요청에는 `403 Forbidden` 응답을 보내고 연결을 만들지 않는다.
-- 차단할 때마다 하단 "패킷 처리 기록"에 호스트 이름과 함께 한 줄을 남긴다.
-- 설정 키는 `settings.json`의 `block_ads`(`true` 또는 `false`, 기본 `false`)다. 바꾼 값은 이후 새로 여는 연결부터 적용된다.
+- 차단 목록은 두 곳을 합친다. 앱에 들어 있는 내장 목록(33개)과 `%APPDATA%\SNI Browser\blocklist.txt`다.
+- 내장 목록은 `doubleclick.net`, `googlesyndication.com`, `adnxs.com`, `popads.net` 등 공개 필터 목록에 흔한 광고·팝업 도메인 33개다(`app/src/dns.rs`의 `DEFAULT_AD_DOMAINS`).
+- `blocklist.txt`는 한 줄에 도메인 하나를 적는다. `#` 뒤는 주석이고, 빈 줄과 공백이 남는 줄은 무시한다. 앞뒤의 `.`은 떼고 소문자로 비교하며, 적은 도메인과 그 하위 도메인을 모두 막는다(`a.example.com`은 `example.com`에 걸리고 `badexample.com`은 걸리지 않는다).
+- 사용자 목록 파일은 60초마다 수정 시각을 확인해 바뀐 경우에만 다시 읽는다.
+- 차단 대상 CONNECT와 평문 `http://` 요청에는 `403 Forbidden` 응답(본문 `광고 도메인 차단`)을 보내고 업스트림 연결과 이름 해석을 하지 않는다.
+- 차단할 때마다 하단 "패킷 처리 기록"에 `광고 도메인 차단: <호스트>` 줄을 남긴다. 시작할 때는 `광고 차단 목록 기본 33개, 사용자 N개` 줄을 남긴다.
+- 설정 키는 `settings.json`의 `block_ads`(`true` 또는 `false`, 기본 `false`)다. 툴바의 "광고 도메인 차단" 체크박스로 바꾸며, 이후 새로 여는 연결부터 적용된다.
 
 ## 영상 상태 로그
 
-앱은 모든 프레임(최상위 페이지와 iframe)의 `video` 요소 재생 상태를 주기적으로 받아 하단 "패킷 처리 기록"에 남긴다. 줄마다 프레임 주소와 재생 위치(초)가 들어간다.
+앱은 http(s) 페이지의 모든 프레임(최상위 페이지와 iframe)이 보고한 `video` 요소 재생 상태를 하단 "패킷 처리 기록"에 남긴다. 프레임 주소에서 포트와 경로를 뺀 호스트만 표시한다(`file:` 주소는 "로컬 파일", 읽지 못하면 "알 수 없음"). 줄은 다음 세 가지다.
 
-- **영상 재생 시작**: 재생 위치가 처음 늘어난 순간 남긴다.
-- **재생 중**: 재생이 이어지는 동안 재생 위치를 남긴다.
-- **일시정지**: 재생이 멈춘 순간 남긴다.
+- **영상 재생 시작**: `영상 재생 시작: <호스트>` — 재생 중이 아니던 프레임이 재생을 시작한 순간 한 번 남긴다.
+- **재생 중**: `영상 재생 중: <호스트> t=<위치>초` — 재생 시작 뒤 재생 위치가 마지막 기록보다 10초 이상 늘 때마다 남긴다. 위치가 뒤로 가면(반복 재생·탐색) 기준 위치만 다시 잡고 바로 기록하지 않는다.
+- **일시정지**: `영상 일시정지` — 재생 중이던 프레임이 멈춘 순간 한 번 남긴다.
 
-영상 상태 로그도 "지우기"로 함께 비운다. 영상 재생 여부를 보려면 이 줄을 보면 된다.
+같은 상태의 반복 보고는 무시하고, 최상위 페이지 주소가 바뀌면 프레임별 상태를 잊는다. 영상 상태 줄도 "지우기"로 함께 비운다. 영상 재생 여부를 보려면 이 줄을 보면 된다.
 
 ## 사용법
 
@@ -153,13 +156,13 @@ unicorn-https-browser.exe https://example.com/   # 주어진 주소를 연다
 
 - **상단 첫 줄**: ◀(뒤로), ▶(앞으로), ⟳(새로고침), ■(중지) 버튼과 페이지 제목이 있다. ■는 페이지에서 `window.stop()`을 실행하고 "불러오는 중" 표시를 끈다.
 - **상단 둘째 줄**: 주소 입력창과 "이동" 버튼이 있다. 입력창에서 Enter를 눌러도 이동한다.
-- **상단 셋째 줄**: "SNI 쪼개기", "암호화 DNS (DoH)", "TLS 레코드 분할", "팝업 차단" 체크박스와 "차단된 팝업 N" 버튼이 있다.
+- **상단 셋째 줄**: "SNI 쪼개기", "암호화 DNS (DoH)", "TLS 레코드 분할" 체크박스, "팝업:" 콤보박스("가짜 열기(권장)"·"차단"·"같은 화면"), "광고 도메인 차단" 체크박스, 차단 목록이 있을 때만 "차단된 팝업 N" 메뉴 버튼이 있다.
 - **본문 영역**: WebView2 웹뷰가 이 영역을 채운다. 주소창은 웹뷰의 주소 변경을 따라간다. 입력 중에는 덮어쓰지 않는다.
 - **하단 패널**: "패킷 처리 기록"을 보여 준다. "지우기"로 비우고, "접기"와 "펼치기"로 패널을 접고 편다. 기본은 펼친 상태다.
 
 창은 1120×760으로 열리고 최소 크기는 720×480이다. 다음 동작도 있다.
 
-- `target="_blank"`나 `window.open`으로 여는 새 창 요청은 팝업 정책(`fake_open`, `block`, `same_view`)에 따라 처리한다. 자세한 내용은 "팝업" 절을 본다.
+- `target="_blank"`나 `window.open`으로 여는 새 창 요청은 팝업 정책(`fake`, `block`, `same`)에 따라 처리한다. 자세한 내용은 "팝업" 절을 본다.
 - 다운로드는 `%USERPROFILE%\Downloads`에 저장한다. 같은 이름이 있으면 `이름 (n).확장자`로 저장한다.
 - SPA의 주소 변경(`pushState`, `replaceState`, `popstate`, `hashchange`, `yt-navigate-finish`)을 감지해 주소창과 제목을 갱신한다.
 - 웹뷰 사용자 데이터는 `%LOCALAPPDATA%\UnicornHttpsBrowser\WebView2`에 둔다.
@@ -168,7 +171,7 @@ unicorn-https-browser.exe https://example.com/   # 주어진 주소를 연다
 
 ### 설치 프로그램 사용법
 
-1. `dist/sni-browser-<버전>-setup.exe`를 실행한다.
+1. `installer/dist/sni-browser-<버전>-setup.exe`를 실행한다.
 2. 설치 언어로 한국어 또는 영어를 고른다.
 3. 시작 메뉴와 바탕화면에 바로가기가 만들어진다.
 
@@ -186,7 +189,7 @@ Windows 설정 > 앱 > 설치된 앱(또는 제어판 > 프로그램 및 기능)
 # 1. 릴리스 exe와 배포 zip: dist/sni-browser-<버전>-win-x64.zip
 powershell -ExecutionPolicy Bypass -File scripts/package.ps1
 
-# 2. 설치 프로그램: dist/sni-browser-<버전>-setup.exe (Inno Setup 6 필요)
+# 2. 설치 프로그램: installer/dist/sni-browser-<버전>-setup.exe (Inno Setup 6 필요)
 powershell -ExecutionPolicy Bypass -File scripts/build-installer.ps1
 ```
 
@@ -201,7 +204,7 @@ powershell -ExecutionPolicy Bypass -File scripts/build-installer.ps1
 |---|---|
 | `--selftest <호스트 또는 URL>` | 창과 웹뷰 없이 진단 경로(`fetch`)로 한 번 불러오고 종료한다. SNI 쪼개기와 DoH를 켠 상태다. 콘솔에 `OK <제목>` 또는 `FAIL <오류>`와 로그를 출력하고, 현재 폴더에 `selftest.log`를 쓴다. |
 | `--screenshot <경로.png>` | 창을 열고 120프레임 뒤 PNG로 저장한 뒤 종료한다. 로그는 `<경로.png>.log`에 쓴다. 이 모드에서만 창이 포커스를 가져가지 않고 `AlwaysOnBottom`으로 열린다. |
-| `--proxy-only <포트>` | 창 없이 프록시만 `127.0.0.1:<포트>`에 띄우고 로그를 표준 출력에 쓴다. 분할과 DoH는 켜져 있다. 프로세스는 끝나지 않으므로 Ctrl+C로 끈다. |
+| `--proxy-only <포트>` | 창 없이 프록시만 `127.0.0.1:<포트>`에 띄우고 로그를 표준 출력에 쓴다. 분할과 DoH는 켜져 있고 광고 도메인 차단은 꺼져 있다. 프로세스는 끝나지 않으므로 Ctrl+C로 끈다. |
 | `<http(s) 주소>` | 시작 주소를 바꾼다(사용법 절 참고). |
 
 ```bash
@@ -235,16 +238,19 @@ TLS 핸드셰이크 완료
 
 ### 팝업 판정: `examples/popup_check.rs`
 
-팝업 정책 동작을 로컬 HTML 페이지로 확인한다. 외부 사이트를 쓰지 않는다.
+팝업 정책과 재생 시나리오를 로컬 페이지로 확인한다. 외부 사이트를 쓰지 않는다. 검증 페이지는 임시 폴더에 쓰고 127.0.0.1의 빈 포트로 띄운 로컬 HTTP 서버로 제공한다(wry가 `file://` 페이지가 보낸 IPC를 버리므로 HTTP 출처에서 확인한다).
 
 ```bash
 cd app
 cargo run --example popup_check
+cargo run --example popup_check -- --allow-pending
 ```
 
-- 검증 페이지에는 버튼 셋(`window.open`, `target="_blank"`, `about:blank`)과 iframe 안의 `window.open` 버튼이 있다.
-- 정책마다 시나리오를 돌린다. `block`과 `same_view`는 최상위 주소 유지와 같은 화면 이동을 본다. `fake_open` 시나리오는 `window.open`이 창 객체를 돌려주는지, 최상위 주소가 그대로인지, 주소가 차단 목록에 남는지 본다.
-- 모든 검사가 통과하면 `POPUP_CHECK_OK`를 낸다. 실패하면 `POPUP_CHECK_FAIL: <실패 항목>`을 낸다.
+- 검증 페이지에는 버튼 셋(`window.open`, `target="_blank"`, `about:blank`), iframe 안의 `window.open` 버튼, 재생 시나리오용 최상위·iframe 버튼이 있다.
+- 정책 시나리오를 돌린다. `block`은 최상위 주소가 그대로이고 차단 목록에 네 항목(주소·blank 링크·iframe·빈 주소)이 쌓이는지, `same`은 최상위 주소가 `https://example.com/`로 바뀌는지 본다.
+- 재생 시나리오는 정책 세 가지(`fake`, `block`, `same`)와 버튼 위치 두 가지(최상위, iframe)를 조합한 6건이다. 페이지의 재생 함수는 `window.open` 결과가 살아 있으면 제목에 `PLAY_STARTED`(iframe은 `FRAME_PLAY_STARTED`)를 세운다. 기대는 `fake`만 재생 표시가 서고 최상위 주소가 `play.html`로 유지되며 차단 목록이 1건(`example.com/ad`)인 것이고, `block`은 재생 표시 없이 같은 주소·차단 목록 1건, `same`은 `https://example.com/ad`로 이동하는 것이다.
+- 기본(플래그 없음)은 엄격 모드다. 모든 검사가 통과하면 `POPUP_CHECK_OK`, 하나라도 어긋나면 `POPUP_CHECK_FAIL: <실패 항목>`을 내고 종료 코드 1로 끝난다.
+- `--allow-pending`을 주면 `fake` 시나리오의 기대 미달을 실패 대신 `FAKEOPEN_PENDING: ...` 보류로 남기고 종료 코드 0으로 끝낸다. 이때 `POPUP_CHECK_OK`는 나오지 않는다.
 
 ### 재생 판정: `examples/play_check.rs`
 
@@ -260,17 +266,19 @@ cargo run --example play_check -- "https://www.youtube.com/watch?v=jNQXAC9IVRw" 
 |---|---|
 | `<url>...` | 검사할 주소. 여러 개를 나열할 수 있다. `--urls-file <파일>`로 한 줄에 하나씩 적은 파일을 읽을 수도 있다(빈 줄과 `#` 줄은 건너뛴다). |
 | `--proxy` | 앱의 로컬 프록시를 거쳐 연다. 없으면 직접 연다. |
-| `--no-split`, `--no-doh` | 프록시의 SNI 분할 또는 DoH를 끈다. `--proxy`와 함께 쓴다. |
+| `--no-split`, `--no-doh`, `--no-tlsrec` | 프록시의 SNI 분할, DoH, TLS 레코드 분할을 각각 끈다. `--proxy`와 함께 쓴다. |
 | `--play-secs N` | `currentTime`이 N초 이상 늘면 재생 성공이다. 기본은 5초다. |
 | `--seek` | 재생이 확인되면 길이의 절반으로 옮기고 3초 더 재생되는지 본다. `SEEK_OK` 또는 `SEEK_FAIL`을 낸다. |
-| `--compare` | 프록시 분할 켬, 분할 끔, 프록시 없음 순서로 돌려 표를 낸다. `--proxy`는 무시한다. |
+| `--compare` | 프록시 분할 켬+레코드 켬, 분할 켬+레코드 끔, 분할 끔, 프록시 없음 순서로 돌려 표를 낸다. `--proxy`와 `--no-*`는 무시한다. |
 | `--timeout-secs N` | 재생 확인 제한 시간이다. 기본은 60초다. 탐색 확인은 같은 시간을 따로 쓴다. |
-| `--click` | 재생 버튼을 눌러 재생을 시작한 뒤 판정한다. 재생 버튼이 iframe 안에 있어도 누른다. |
-| `--popup-policy <정책>` | 웹뷰의 팝업 정책을 `fake_open`, `block`, `same_view` 중 하나로 정한다. 생략하면 `fake_open`이다. |
-| iframe 판정 | `video`가 iframe 안에 있으면 그 프레임의 `currentTime`과 `paused`로 판정한다. 최상위 프레임만 보지 않는다. |
+| `--handshake-only <호스트>` | 웹뷰 없이 프로세스 안의 프록시에 CONNECT해 TLS 핸드셰이크만 해 본다. 설정 조합마다 OK/FAIL을 내고 페이지 본문은 읽지 않는다. URL과 함께 쓸 수 없다. |
+| `--popup-policy <정책>` | 웹뷰의 팝업 정책을 `fake`, `block`, `same` 중 하나로 정한다. 생략하면 `fake`다. 차단 목록 수를 결과에 싣는다. |
+| `--click <선택자>` | 페이지 로드가 끝나면 최상위 문서에서 그 CSS 선택자 요소를 `element.click()`으로 누른다. 클릭 전후 최상위 주소가 바뀌면 `NAV_CHANGED`를 낸다. |
+| `--click-count N`, `--click-interval-ms M` | 클릭 횟수(기본 1)와 클릭 간격(기본 1000ms)이다. 클릭 뒤에도 영상 상태를 계속 본다. |
+| iframe 판정 | `video`가 iframe 안에 있으면 그 프레임이 보고한 `currentTime`과 `paused`로 판정한다. 최상위 프레임만 보지 않는다. |
 
 ```bash
-cargo run --example play_check -- "<url>" --proxy --click --popup-policy fake_open
+cargo run --example play_check -- "<url>" --proxy --click "#play-button" --popup-policy fake
 ```
 
 - 2초마다 `video.currentTime`을 읽는다. 일시정지 상태면 음소거한 뒤 재생을 시도한다.
@@ -300,7 +308,7 @@ cargo run --example play_check -- "<url>" --proxy --click --popup-policy fake_op
 ## 테스트
 
 ```bash
-cargo test                # 102개 통과, 4개 무시
+cargo test                # 118개 통과, 4개 무시
 cargo test -- --ignored   # 실제 네트워크가 필요한 4개 실행, 4개 통과
 ```
 
@@ -385,8 +393,8 @@ DoH 처리 세부는 다음과 같다.
 │   │   ├── webview.rs   WebView2 자식 웹뷰 래퍼: 탐색, 이벤트, 단축키·전체 화면 스크립트, 프록시 인자, 다운로드, 새 창 정책(PopupPolicy), 영상 상태 보고(VideoStatus)
 │   │   └── html.rs      진단용 제목·본문 추출과 charset 판별
 │   ├── examples/
-│   │   ├── play_check.rs     유튜브 재생 판정, 탐색, 비교(PLAY_OK / SEEK_OK / --compare)
-│   │   ├── popup_check.rs    팝업 정책 판정(POPUP_CHECK_OK)
+│   │   ├── play_check.rs     유튜브 재생 판정, 프레임 판정, 클릭, 탐색, 비교(PLAY_OK / SEEK_OK / --compare)
+│   │   ├── popup_check.rs    팝업·재생 시나리오 판정, 로컬 HTTP 서버(POPUP_CHECK_OK)
 │   │   └── webview_demo.rs   웹뷰 래퍼 단독 데모
 │   ├── assets/
 │   │   ├── app.ico      exe 아이콘
@@ -398,7 +406,8 @@ DoH 처리 세부는 다음과 같다.
 │   └── mechanics.json   위 기록의 값 목록 (코드가 읽지 않음)
 ├── scripts/
 │   ├── package.ps1          릴리스 exe와 배포 zip 생성
-│   └── build-installer.ps1  설치 프로그램 생성 (Inno Setup 6)
+│   ├── build-installer.ps1  설치 프로그램 생성 (Inno Setup 6)
+│   └── verify.ps1           빌드·테스트·재생·팝업 회귀 검증
 ├── installer/
 │   └── sni-browser.iss  Inno Setup 스크립트
 ├── capture/README.md    원본 분석 메모
@@ -417,8 +426,9 @@ DoH 처리 세부는 다음과 같다.
 - **오류 줄**: 클라이언트가 첫 TLS 레코드를 보내기 전에 연결을 끊으면 `오류 · 첫 TLS 레코드 읽기 실패`가 기록된다. 재생 판정 중에도 이런 줄이 나온다.
 - **프록시 인증 없음**: 127.0.0.1에만 바인드하지만 같은 PC의 다른 프로그램이 쓸 수 있다.
 - **팝업 정책 범위**: 새 창 요청만 다룬다. 같은 화면의 페이지 이동은 막지 않는다.
-- **가짜 열기의 한계**: 가짜 창은 `window.open` 결과에 기대는 스크립트에만 효과가 있다. 모든 광고 팝업을 없앤다고 보장하지 않는다.
-- **광고 도메인 차단**: 기본은 꺼짐이다. 내장 목록과 `blocklist.txt`에 없는 광고 도메인은 막지 않는다.
+- **가짜 열기의 한계**: 가짜 창은 `window.open` 결과에 기대는 스크립트에만 효과가 있다. 모든 광고 팝업을 없앤다고 보장하지 않는다. 가짜 창은 흔한 속성·메서드만 흉내 내는 JS 객체라 특수 API는 동작하지 않을 수 있고, 툴바에서 정책을 바꾼 뒤 각 프레임의 `window.open` 래퍼에는 다음 최상위 페이지 로드부터 적용된다.
+- **광고 도메인 차단**: 기본은 꺼짐이다. 내장 목록(33개)과 `blocklist.txt`에 없는 광고 도메인은 막지 않는다. 사용자 목록 변경은 60초 안에 다시 읽는다.
+- **`file://` 페이지 IPC**: wry가 `file:///C:/...` 출처의 IPC를 URI 파싱 단계에서 버리므로, 로컬 파일 페이지에서는 팝업 차단 목록 기록과 영상 상태 보고가 동작하지 않는다. http(s) 페이지는 정상이다. `popup_check`가 로컬 HTTP 서버를 쓰는 이유이기도 하다.
 - **Windows 전용**: 글꼴 경로와 WebView2 런타임에 의존한다.
 
 진단 경로(`--selftest`, `fetch`, `html.rs`)의 한계는 다음과 같다. 이 경로는 웹뷰를 쓰지 않는다.

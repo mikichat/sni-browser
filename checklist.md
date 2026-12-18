@@ -103,6 +103,26 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 - M2 verify.ps1 전 단계 PASS: 경고 0, 테스트 102/0/4, selftest YouTube, 프록시 HTTP 200, PLAY_OK 재생 시작 1.18초, POPUP_CHECK_OK.
 - M2 설치 프로그램 빌드: `installer/dist/sni-browser-0.3.0-setup.exe` (4.4MB, 4,613,487바이트). 설치 실행과 설치본 테스트는 지휘자 몫으로 남음.
 
+## 라운드 7 — 가짜 팝업 (Haiku 워커 4개 + MCode)
+
+배경: 동영상 사이트의 플레이어 iframe이 재생 버튼을 누를 때마다 광고 팝업(window.open)을 열고, 광고가 열렸다고 기대하는 스크립트가 다음 클릭을 막는 문제가 있었다.
+완료 기준: 가짜 열기 기본 정책, 모든 프레임 영상 상태 로그, 광고 도메인 차단(기본 끔), 문서·예제·검증·설치 프로그램 0.4.0.
+
+- [x] H1 r7-adblock: `proxy.rs`/`dns.rs` 광고 도메인 차단(403, 내장 33개 + `blocklist.txt`, 하위 도메인 일치, 60초 mtime 재로드)
+- [x] H2 r7-docs: README·app/CLAUDE.md 라운드 7 초안과 버전 0.4.0(`Cargo.toml`, `Cargo.lock`, iss)
+- [x] H3 r7-playcheck: `play_check` iframe 영상 판정, `--click <선택자>`·`--click-count`·`--click-interval-ms`, `--popup-policy fake|block|same`
+- [x] H4 r7-popupcheck: `popup_check` 재생 시나리오 6건(정책 3 × 최상위/iframe)과 `--allow-pending`, `verify.ps1` 실패 줄 탐색 수정
+- [x] MCode M3: `webview.rs` FakeOpen 창·정책 전파·모든 프레임 `VideoStatus`, `main.rs` 팝업 콤보·광고 도메인 차단 체크박스·영상 상태 로그 (`f7b5a83`, `4b99c86`)
+- [x] MCode M4: r7 브랜치 네 개 `--no-ff` 병합(`6473d56`, `062b664`, `5bd4fcc`, `10f2961`), 문서 정합성 수정, `popup_check` 로컬 HTTP 서버 수정, verify 전 단계 PASS, 설치 프로그램 0.4.0 빌드
+
+### 라운드 7 통합 결과 (MCode M4)
+
+- H1~H4 병합 뒤 문서가 구현 전 추정으로 쓰인 부분(설정 값 `fake_open`/`same_view`, 예전 `popup_block` 호환, 팝업 UI 체크박스, 영상 로그 문구, 광고 목록·`blocklist.txt` 규칙, `play_check`/`popup_check` 옵션, 설치 경로)을 실제 구현에 맞게 고쳤다.
+- 엄격 `popup_check`가 FakeOpen 차단 목록 0건으로 실패한 원인은 wry가 `file:///C:/...` 출처 IPC를 URI 파싱 단계에서 버리는 것이었다. `popup_check`가 검증 페이지를 127.0.0.1 로컬 HTTP 서버로 제공하도록 고쳐 `POPUP_CHECK_OK`를 확인했다.
+- M4 verify.ps1 전 단계 PASS: 경고 0, 테스트 118/0/4, selftest YouTube, 프록시 HTTP 200, PLAY_OK 재생 시작 0.98초, POPUP_CHECK_OK.
+- 광고 도메인 차단 연결 확인: 툴바 체크박스가 `self.settings.block_ads`(=`ProxyConfig.block_ads`)를 바꾸고 `on_setting_changed`로 저장되며, `--proxy-only`는 `block_ads=false`로 고정 시작한다. 프록시 단위 테스트가 켬/끔 403 동작을 검증한다.
+- M4 설치 프로그램 빌드: `installer/dist/sni-browser-0.4.0-setup.exe` (4.42MB, 4,638,947바이트). 설치 실행과 설치본 테스트는 지휘자 몫으로 남음.
+
 ## 라운드 7 이후
 
 - [ ] 실사용 테스트에서 나온 문제 수정 (라운드마다 추가)
