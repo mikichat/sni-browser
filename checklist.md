@@ -40,16 +40,18 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 ## 라운드 3 결과
 
 - [x] 앱 본체 GUI에서 유튜브 재생 확인(deskcrew 실측: Ctrl+L로 Big Buck Bunny 이동, 영상 장면 진행, googlevideo 연결 SNI 1바이트 분할) — **완료 기준 통과**
-- [ ] deskcrew 백그라운드 클릭으로는 egui 주소창이 키 포커스를 못 가져옴(실제 마우스는 동작)
+- [x] deskcrew 백그라운드 클릭으로는 egui 주소창이 키 포커스를 못 가져옴 — 원인은 창이 전경이 아니면 egui가 텍스트 포커스를 주지 않는 것. 실제 입력(--real)에서는 동작 확인
 
 ## 라운드 4 — 설치 프로그램과 마무리 (워커 5개)
 
-- [ ] W1 installer/sni-browser.iss + scripts/build-installer.ps1 (한국어/영어 선택, 바로가기, WebView2 확인)
-- [ ] W2 릴리스 콘솔 창 숨김, 이름 'SNI Browser', 포커스 견고화, iframe 단축키, ■ 검증
+- [x] W1 installer/sni-browser.iss + scripts/build-installer.ps1 (한국어/영어 선택, 바로가기, WebView2 확인)
+- [x] W2 릴리스 콘솔 창 숨김, 이름 'SNI Browser', 포커스 견고화, iframe 단축키, ■ 검증
 - [ ] W3 proxy 간헐 실패 테스트 근본 수정
-- [ ] W4 README/app/CLAUDE.md 확정
-- [ ] W5 scripts/verify.ps1 회귀 검증
-- [ ] 지휘자: setup.exe 대화형 설치를 deskcrew로 실행(언어 선택 포함), 설치된 앱의 메뉴·버튼 클릭 테스트
+- [x] W4 README/app/CLAUDE.md 확정
+- [x] W5 scripts/verify.ps1 회귀 검증
+- [x] 지휘자: setup.exe 대화형 설치를 deskcrew로 실행(언어 선택 포함), 설치된 앱의 메뉴·버튼 클릭 테스트
+  - 설치: 설치 모드(현재 사용자), 언어 선택(한국어 기본, English 있음), 대상 위치, 바탕화면 바로가기, 설치, 지금 실행 — 모두 정상. 바로가기 'SNI 브라우저', 시작 메뉴 제거 바로가기 생성
+  - 앱: 썸네일 클릭 이동, ◀ ▶ ⟳ ■, SNI/DoH 체크박스(끄면 '분할 설정이 꺼져 있음 · 1조각'), 지우기, 접기/펼치기, 유튜브 전체 화면(f) 진입·해제, 영상 재생, 주소창 입력(--real) — 모두 정상
 
 ## 라운드 5 이후
 
