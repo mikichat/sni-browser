@@ -51,7 +51,8 @@ pub struct ProxyConfig {
     pub use_doh: AtomicBool,
     /// 첫 TLS 레코드(ClientHello)를 호스트 이름 안에서 여러 TLS 레코드로 나눈다.
     pub tls_record_split: AtomicBool,
-    /// 켜져 있으면 광고 차단 목록에 일치하는 호스트로 가는 연결을 업스트림에 잇지 않고 403으로 거부한다.
+    /// 켜져 있으면 내장 광고 차단 목록에 일치하는 호스트로 가는 연결을 업스트림에 잇지 않고 403으로 거부한다.
+    /// 사용자가 직접 추가한 도메인(`blocklist.txt`)은 이 값과 상관없이 항상 거부한다.
     pub block_ads: AtomicBool,
 }
 
@@ -175,9 +176,13 @@ impl Ctx<'_> {
         self.say(format!("오류 · {msg}"));
     }
 
-    /// 광고 차단이 켜져 있고 호스트가 목록에 일치하면 true다.
+    /// 사용자가 추가한 도메인은 '광고 도메인 차단' 설정과 상관없이 항상 막고, 내장 광고 목록은 설정이 켜져 있을 때만 막는다.
     fn ad_blocked(&self, host: &str) -> bool {
-        self.settings.block_ads.load(Ordering::Relaxed) && self.blocks.is_blocked(host, Instant::now())
+        self.blocks.is_blocked_with(
+            host,
+            Instant::now(),
+            self.settings.block_ads.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -1159,6 +1164,37 @@ mod tests {
         assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 502"), "{}", String::from_utf8_lossy(&resp));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(wait_idle(), "연결 처리 스레드가 남아 있다");
+    }
+
+    /// 사용자 목록에 있는 도메인은 '광고 도메인 차단'을 꺼도 CONNECT가 403으로 막히고 해석하지 않는다.
+    #[test]
+    fn user_blocked_connect_gets_403_even_when_block_ads_off() {
+        let _g = serial();
+        let calls = Arc::new(AtomicU64::new(0));
+        let (tx, _rx) = channel();
+        let (dir, file) = temp_user_file("always");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "myblock.example.org\n").unwrap();
+        let blocks = Arc::new(AdBlocklist::new(Some(file), Instant::now()));
+        let (proxy_port, _h) = start_with_resolver(
+            low_port(),
+            counting_resolver(calls.clone(), true),
+            blocking_settings(false),
+            blocks,
+            tx,
+        )
+        .unwrap();
+
+        let mut c = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        write!(c, "CONNECT sub.myblock.example.org:443 HTTP/1.1\r\nHost: sub.myblock.example.org:443\r\n\r\n").unwrap();
+        let mut resp = Vec::new();
+        c.read_to_end(&mut resp).unwrap();
+        let text = String::from_utf8(resp).unwrap();
+        assert!(text.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{text}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "차단한 호스트는 해석하지 않아야 한다");
+        assert!(wait_idle(), "연결 처리 스레드가 남아 있다");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// 임시 폴더 아래 `SNI Browser\blocklist.txt` 경로를 만든다. 실제 APPDATA는 건드리지 않는다.

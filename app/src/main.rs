@@ -623,10 +623,11 @@ impl App {
         }
     }
 
-    /// '이 도메인 차단' 버튼 처리. 도메인 차단 목록에 넣고 결과를 기록 패널에 남긴다.
+    /// '이 도메인 차단' 버튼 처리. 호스트에서 등록 도메인을 만들어 도메인 차단 목록에 넣고 결과를 기록 패널에 남긴다.
     fn block_domain(&mut self, host: &str) {
-        let result = proxy::add_user_block_domain(host);
-        self.logs.push(block_domain_log(host, &result));
+        let domain = dns::registrable_domain(host);
+        let result = proxy::add_user_block_domain(&domain);
+        self.logs.push(block_domain_log(&domain, &result));
     }
 
     /// 모든 프레임이 보고한 video 재생 상태를 받아 기록 패널에 남긴다.
@@ -1531,6 +1532,17 @@ mod tests {
         assert_eq!(blocked_entry_host("file:///C:/tmp/a.html"), None);
         assert_eq!(blocked_entry_host("https:///path"), None);
         assert_eq!(blocked_entry_host(""), None);
+    }
+
+    #[test]
+    fn domain_block_uses_the_registrable_domain() {
+        // 메뉴 항목의 호스트에서 등록 도메인을 만들어 차단 목록에 넣는다.
+        let host = blocked_entry_host("뒤에서 열기: https://ads.images.example.co.kr/x").unwrap();
+        assert_eq!(host, "ads.images.example.co.kr");
+        assert_eq!(dns::registrable_domain(&host), "example.co.kr");
+        let host = blocked_entry_host("가짜 열기: http://a.tracker.example.com:8080/ad").unwrap();
+        assert_eq!(dns::registrable_domain(&host), "example.com");
+        assert_eq!(dns::registrable_domain("localhost"), "localhost");
     }
 
     #[test]

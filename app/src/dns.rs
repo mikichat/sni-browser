@@ -347,7 +347,7 @@ pub const DEFAULT_AD_DOMAINS: &[&str] = &[
 /// 사용자 차단 목록을 다시 확인하는 간격.
 const BLOCKLIST_RELOAD: Duration = Duration::from_secs(60);
 
-/// 광고 차단 목록. 기본 목록과 사용자 파일을 합쳐 호스트 이름을 거른다.
+/// 광고 차단 목록. 기본 목록과 사용자 파일을 따로 두고 호스트 이름을 거른다.
 /// 판정할 때마다 마지막 확인 뒤 60초가 지났는지 보고, 지났으면 파일 수정 시각이 바뀌었을 때만 다시 읽는다.
 pub struct AdBlocklist {
     path: Option<PathBuf>,
@@ -355,8 +355,10 @@ pub struct AdBlocklist {
 }
 
 struct BlockState {
-    /// 기본 목록과 사용자 목록을 합친 규칙. 호스트 전체 또는 그 상위 도메인과 비교한다.
-    rules: HashSet<String>,
+    /// 앱에 들어 있는 내장 광고 목록 규칙. 호스트 전체 또는 그 상위 도메인과 비교한다.
+    default_rules: HashSet<String>,
+    /// 사용자 파일(`blocklist.txt`)에서 읽은 규칙. 내장 목록과 따로 두어 항상 적용한다.
+    user_rules: HashSet<String>,
     /// 사용자 파일에서 읽은 규칙 수(로그용).
     user_count: usize,
     /// 마지막으로 읽었을 때의 파일 수정 시각. 파일이 없었으면 None이다.
@@ -381,8 +383,15 @@ impl AdBlocklist {
         format!("기본 {}개, 사용자 {}개", DEFAULT_AD_DOMAINS.len(), state.user_count)
     }
 
-    /// 호스트가 목록에 일치하면 true다. `now`로 마지막 확인 뒤 60초가 지났는지 본다.
+    /// 호스트가 내장 목록이나 사용자 목록에 일치하면 true다. `now`로 마지막 확인 뒤 60초가 지났는지 본다.
+    #[allow(dead_code)]
     pub fn is_blocked(&self, host: &str, now: Instant) -> bool {
+        self.is_blocked_with(host, now, true)
+    }
+
+    /// 호스트가 차단 목록에 일치하는지 본다. 사용자 규칙은 항상 보고, 내장 목록 규칙은 `builtin`이 true일 때만 본다.
+    /// `now`로 마지막 확인 뒤 60초가 지났는지 보고, 지났으면 파일 수정 시각이 바뀌었을 때만 다시 읽는다.
+    pub fn is_blocked_with(&self, host: &str, now: Instant, builtin: bool) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if now.saturating_duration_since(state.checked) >= BLOCKLIST_RELOAD {
             state.checked = now;
@@ -392,7 +401,7 @@ impl AdBlocklist {
                 }
             }
         }
-        matches_rules(&state.rules, host)
+        matches_rules(&state.user_rules, host) || (builtin && matches_rules(&state.default_rules, host))
     }
 
     /// 사용자 파일을 지금 다시 읽는다. 수정 시각과 60초 간격을 기다리지 않고 바로 적용할 때 쓴다.
@@ -412,10 +421,11 @@ fn load(path: Option<&Path>, now: Instant) -> BlockState {
         None => (Vec::new(), None),
     };
     let user_count = user.len();
-    let mut rules: HashSet<String> = DEFAULT_AD_DOMAINS.iter().map(|d| d.to_string()).collect();
-    rules.extend(user);
+    let default_rules: HashSet<String> = DEFAULT_AD_DOMAINS.iter().map(|d| d.to_string()).collect();
+    let user_rules: HashSet<String> = user.into_iter().collect();
     BlockState {
-        rules,
+        default_rules,
+        user_rules,
         user_count,
         mtime,
         checked: now,
@@ -700,6 +710,28 @@ mod tests {
         fs::remove_file(&path).unwrap();
         assert!(!list.is_blocked("second.example.org", t0 + Duration::from_secs(122)));
         assert!(list.is_blocked("ad.doubleclick.net", t0 + Duration::from_secs(122)));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 사용자 규칙은 내장 목록을 끄고 판정해도 항상 막고, 내장 규칙은 켰을 때만 막는다.
+    #[test]
+    fn user_rules_apply_even_when_builtin_list_is_off() {
+        let dir = std::env::temp_dir().join(format!("sni-blocklist-builtin-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("blocklist.txt");
+        fs::write(&path, "myblock.example.org\n").unwrap();
+        let now = Instant::now();
+        let list = AdBlocklist::new(Some(path.clone()), now);
+        // 내장 목록을 끄면 내장 규칙은 통과하고 사용자 규칙만 막는다.
+        assert!(!list.is_blocked_with("ad.doubleclick.net", now, false));
+        assert!(!list.is_blocked_with("www.youtube.com", now, false));
+        assert!(list.is_blocked_with("myblock.example.org", now, false));
+        assert!(list.is_blocked_with("sub.myblock.example.org", now, false));
+        // 내장 목록을 켜면 둘 다 막는다.
+        assert!(list.is_blocked_with("ad.doubleclick.net", now, true));
+        assert!(list.is_blocked_with("myblock.example.org", now, true));
+        // 기존 is_blocked는 내장 목록을 켠 것과 같다.
+        assert!(list.is_blocked("ad.doubleclick.net", now));
         fs::remove_dir_all(&dir).unwrap();
     }
 
