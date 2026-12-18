@@ -25,6 +25,7 @@ Windows용 Rust 데스크톱 브라우저다. 본문은 WebView2 자식 웹뷰(w
 - 재생 판정: `cargo run --example play_check -- <url>... [--proxy] [--no-split] [--no-doh] [--compare] [--seek] [--play-secs N] [--timeout-secs N] [--urls-file 파일] [--handshake-only]`.
   - 옵션: `--proxy`는 앱 프록시를 거친다. `--no-split`과 `--no-doh`는 `--proxy`와 함께 쓴다. `--compare`는 분할 켬, 분할 끔, 프록시 없음을 차례로 돌리고 표를 낸다(`--proxy` 무시). `--seek`는 재생 확인 뒤 길이의 절반으로 옮겨 `SEEK_OK`/`SEEK_FAIL`을 본다. `--play-secs`는 재생 판정 기준 초(기본 5)다.
   - `--handshake-only`: 웹뷰를 띄우지 않고 TLS 핸드셰이크 성공 여부와 HTTP 상태 코드만 본다. 페이지 내용은 열지 않는다. 차단 확인처럼 재생이 필요 없는 점검에 쓴다.
+- 팝업 차단 판정: `cargo run --example popup_check`. 로컬 HTML 페이지로 확인하며, 통과하면 `POPUP_CHECK_OK`를 낸다. 외부 사이트를 쓰지 않는다.
 - 전략 실험: `cargo run --example dpi_probe -- <인자>`. 인자 형식은 `examples/dpi_probe.rs` 머리 주석을 본다.
 - 회귀 검증: 루트에서 `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1 [-Quick] [-BlockedHost <호스트>]`. `-BlockedHost`를 주면 그 호스트의 TLS 핸드셰이크와 HTTP 상태 코드를 추가로 확인한다.
   - 출력: 주소와 모드마다 `[요약] ... | PLAY_OK 또는 PLAY_FAIL | ...` 줄을 낸다. 마지막 줄은 `RESULT_JSON`이다. 모든 실행이 통과하면 종료 코드 0이다.
@@ -32,8 +33,8 @@ Windows용 Rust 데스크톱 브라우저다. 본문은 WebView2 자식 웹뷰(w
 
 ## 코드 구조
 
-- `src/main.rs`: CLI 인자와 egui `App`. 상단 툴바(◀ ▶ ⟳ ■, 주소창, "이동", "SNI 쪼개기", "암호화 DNS (DoH)", "TLS 레코드 분할" 체크박스), 본문 영역의 `BrowserView`, 하단 "패킷 처리 기록"(최근 400줄, "지우기"·"접기"·"펼치기")이 있다. 단축키는 `egui_shortcut`(egui에 포커스가 있을 때)과 웹뷰의 `UiEvent::Shortcut`(웹뷰에 포커스가 있을 때)이 같은 `apply_shortcut`으로 처리한다. 전체 화면이면 툴바와 기록 패널을 숨긴다. 시작할 때 `proxy::start(0, ...)`로 프록시를 띄우고 그 포트를 웹뷰 인자로 넘긴다. 텍스트 경로 `fetch()`는 `--selftest`에서만 쓴다.
-- `src/webview.rs`: `BrowserView`. wry 자식 웹뷰를 eframe 창 안에 붙이고 탐색, 이벤트, 다운로드를 감싼다. `stop`, `focus`, `focus_parent`, `url`을 쓴다. 초기화 스크립트(`init_script`)는 Ctrl+L, F6, Alt+←/→, F5, Ctrl+R, Esc를 잡아 IPC로 보내고(Esc 외에는 페이지 동작을 막는다), 포커스·마우스 누름·`fullscreenchange`를 알린다. SPA 주소 변경과 제목 변화도 IPC로 보낸다. 웹뷰 인자는 `browser_args`가 만든다(`--disable-quic`, `--autoplay-policy=no-user-gesture-required`, `--proxy-server`). 사용자 데이터 폴더는 `%LOCALAPPDATA%\UnicornHttpsBrowser\WebView2`다. `examples/webview_demo.rs`와 `play_check.rs`가 `#[path]`로 직접 불러 쓴다.
+- `src/main.rs`: CLI 인자와 egui `App`. 상단 툴바(◀ ▶ ⟳ ■, 주소창, "이동", "SNI 쪼개기", "암호화 DNS (DoH)", "TLS 레코드 분할", "팝업 차단" 체크박스와 "차단된 팝업 N" 버튼), 본문 영역의 `BrowserView`, 하단 "패킷 처리 기록"(최근 400줄, "지우기"·"접기"·"펼치기")이 있다. 단축키는 `egui_shortcut`(egui에 포커스가 있을 때)과 웹뷰의 `UiEvent::Shortcut`(웹뷰에 포커스가 있을 때)이 같은 `apply_shortcut`으로 처리한다. 전체 화면이면 툴바와 기록 패널을 숨긴다. 시작할 때 `proxy::start(0, ...)`로 프록시를 띄우고 그 포트를 웹뷰 인자로 넘긴다. 텍스트 경로 `fetch()`는 `--selftest`에서만 쓴다.
+- `src/webview.rs`: `BrowserView`. wry 자식 웹뷰를 eframe 창 안에 붙이고 탐색, 이벤트, 다운로드를 감싼다. `stop`, `focus`, `focus_parent`, `url`을 쓴다. 초기화 스크립트(`init_script`)는 Ctrl+L, F6, Alt+←/→, F5, Ctrl+R, Esc를 잡아 IPC로 보내고(Esc 외에는 페이지 동작을 막는다), 포커스·마우스 누름·`fullscreenchange`를 알린다. SPA 주소 변경과 제목 변화도 IPC로 보낸다. 새 창 요청(window.open, target=_blank)은 `PopupPolicy`가 정한다. `Block`은 새 창을 만들지 않고 차단 목록에 남기며, `SameView`는 같은 웹뷰에서 연다. `set_popup_policy`로 바꾸고, `poll_blocked_popups`가 차단 목록을 가져온다. 팝업 차단 체크박스(`popup_block`)가 켜져 있으면 `Block`, 꺼져 있으면 `SameView`를 쓴다. 웹뷰 인자는 `browser_args`가 만든다(`--disable-quic`, `--autoplay-policy=no-user-gesture-required`, `--proxy-server`). 사용자 데이터 폴더는 `%LOCALAPPDATA%\UnicornHttpsBrowser\WebView2`다. `examples/webview_demo.rs`와 `play_check.rs`가 `#[path]`로 직접 불러 쓴다.
 - `src/proxy.rs`: 127.0.0.1의 HTTP 프록시다. CONNECT는 업스트림에 먼저 연결하고 200을 보낸 뒤, 클라이언트의 첫 TLS 레코드를 `split_plan` 구간대로 나눠 쓰고 양방향으로 중계한다. 평문 `http://` 요청은 origin-form으로 바꿔 전달하며 나누지 않는다. 다중 IP는 주소마다 5초 제한으로 순서대로 시도한다. 첫 레코드는 200 뒤 30초 안에 받아야 한다.
 - `src/dns.rs`: `resolve_all`은 IPv4 리터럴 → DoH(`tls::doh_query`) → 시스템 DNS 순서다. `resolve_all_cached`는 (소문자 호스트, DoH 여부)를 키로 캐시한다. 성공은 DoH 응답의 최소 A 레코드 TTL을 30초~5분으로 잘라 저장하고(TTL을 모르면 5분), 실패는 30초 부정 캐시한다. 같은 키의 동시 질의는 한 번만 보내고 결과를 나눈다. 캐시는 프록시만 쓰고, `--selftest`의 `fetch`는 캐시 없는 `resolve`를 쓴다.
 - `src/tls.rs`: `split_plan`(조각 구간을 계산하는 순수 함수), `send_first_flight`(ClientHello를 조각으로 쓰고 조각 사이 2ms를 쉰다), `connect_tls`, `http_over_tls`, `doh_query`(`DOH_SERVERS` 순서로 시도한다). DoH 연결은 쉬는 연결을 풀 전체에 최대 4개(`DOH_POOL_MAX`)까지 두고, keep-alive 응답이면 같은 서버 IP로 가는 다음 질의에 재사용한다. 재사용 연결이 실패하면 새 연결로 한 번 다시 한다. `dechunk`는 진단 경로(`fetch`)와 테스트에서 쓴다.
@@ -43,6 +44,7 @@ Windows용 Rust 데스크톱 브라우저다. 본문은 WebView2 자식 웹뷰(w
 - `build.rs`: Windows 타깃일 때만 exe에 `assets/app.ico`와 버전 정보(ProductName, FileDescription "SNI Browser")를 넣는다.
 - `assets/`: `app.ico`(exe 아이콘)와 아이콘 생성 스크립트 `make_icon.py`.
 - `examples/play_check.rs`: 유튜브 재생 판정 하네스다(`PLAY_OK`, `SEEK_OK`, `--compare` 표). 창 이벤트 루프는 프로세스당 한 번만 만들 수 있어서 URL과 모드마다 자식 프로세스를 띄운다.
+- `examples/popup_check.rs`: 팝업 차단 판정 하네스다(`POPUP_CHECK_OK`). 로컬 HTML로 확인한다.
 - `examples/webview_demo.rs`: 웹뷰 래퍼를 단독으로 띄우는 데모다.
 - `examples/dpi_probe.rs`: 분할 전략을 바꿔 가며 차단 여부를 보는 실험 도구다. 제품 코드가 아니다.
 
@@ -71,6 +73,8 @@ Windows용 Rust 데스크톱 브라우저다. 본문은 WebView2 자식 웹뷰(w
 - 분할 크기(첫 조각 1바이트, 나머지 64바이트 조각, 2ms 간격)는 원본에서 확인한 값이 아니라 이 프로젝트가 정한 값이다(`tls.rs`와 `proxy.rs`의 주석, `MECHANICS.md`의 estimated 항목).
 - 분할은 연결마다 한 번만 시도한다. 재시도 카운터나 순환 규칙은 구현하지 않았다.
 - 체크박스 값은 `ProxyConfig`의 원자값으로 프록시와 공유한다. 바꾸면 이후 새로 여는 연결부터 적용된다.
+- 팝업 차단 값은 프록시와 무관하며 `ProxyConfig`를 거치지 않는다. `set_popup_policy`로 웹뷰에 전달하고, 바꾸면 다음 새 창 요청부터 적용된다.
+- 팝업 차단은 새 창 요청만 다룬다. 같은 화면의 페이지 이동(스크립트 주소 변경, 리다이렉트)은 막지 않는다.
 - IPv6 이름 해석은 없다. AAAA 질의를 하지 않는다. IPv6 리터럴 CONNECT 대상은 연결할 수 있다.
 - QUIC은 `--disable-quic`으로 끈다.
 - Esc는 로드를 멈추지 않는다. 주소창 입력을 취소하고 페이지로 포커스를 준다. 로드를 멈추는 것은 ■ 버튼(`window.stop()`)이다.
