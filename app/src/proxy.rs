@@ -281,7 +281,7 @@ fn open_upstream(host: &str, port: u16, ctx: &Ctx) -> Result<(TcpStream, SocketA
     let (addrs, src) = candidates(host, port, ctx)?;
     let mut failures = Vec::new();
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+        match connect_with_timeout(addr, CONNECT_TIMEOUT) {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
                 return Ok((stream, addr, src));
@@ -290,6 +290,18 @@ fn open_upstream(host: &str, port: u16, ctx: &Ctx) -> Result<(TcpStream, SocketA
         }
     }
     Err(format!("연결 실패 {host}:{port} — {}", failures.join(" / ")))
+}
+
+/// `connect_timeout` 대신 일반 `connect`를 보조 스레드에서 실행하고 제한 시간만 기다린다.
+/// Windows의 `connect_timeout`은 성공을 돌려준 소켓이 나중에 종료 신호를 보내지 못하는 경우가 있어 중계가 멈췄다.
+/// 제한 시간이 지나면 보조 스레드가 만든 연결은 버려지고, 그때 소켓이 닫힌다.
+fn connect_with_timeout(addr: SocketAddr, limit: Duration) -> io::Result<TcpStream> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(TcpStream::connect(addr));
+    });
+    rx.recv_timeout(limit)
+        .unwrap_or_else(|_| Err(io::Error::new(ErrorKind::TimedOut, "연결 제한 시간 초과")))
 }
 
 /// 클라이언트에 오류 응답을 보내고 연결을 닫는다. 같은 내용을 로그에도 남긴다.
@@ -554,6 +566,27 @@ mod tests {
         SERIAL.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// 동적 포트 범위(49152~65535) 아래의 빈 포트에 127.0.0.1 리스너를 연다.
+    /// bind(0)은 같은 범위에서 포트를 고르므로 발신 연결의 출발 포트와 겹칠 수 있다.
+    /// 겹치면 연결이 10048로 실패하거나 자기 자신에게 이어져 응답이 끝나지 않는다.
+    /// 시작 포트를 실행마다 바꿔, 연속 실행 때 같은 포트 쌍이 이전 실행의 TIME_WAIT 연결과 겹치는 일을 줄인다.
+    fn low_listener() -> TcpListener {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let start = 20_000 + nanos % 29_000;
+        (start..49_152)
+            .chain(20_000..start)
+            .find_map(|p| TcpListener::bind(("127.0.0.1", p as u16)).ok())
+            .expect("동적 포트 범위 아래에 빈 포트가 없다")
+    }
+
+    /// `low_listener`가 고른 빈 포트 번호. 리스너는 바로 닫는다.
+    fn low_port() -> u16 {
+        low_listener().local_addr().unwrap().port()
+    }
+
     /// 연결 처리 스레드가 모두 끝날 때까지 최대 10초 기다린다. 끝나면 true다.
     fn wait_idle() -> bool {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -594,7 +627,7 @@ mod tests {
 
     /// 연결 하나를 받아 (읽기마다의 크기, 받은 전체 바이트)를 돌려주는 가짜 업스트림.
     fn fake_upstream(expect: usize) -> (u16, JoinHandle<(Vec<usize>, Vec<u8>)>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = low_listener();
         let port = listener.local_addr().unwrap().port();
         let h = thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
@@ -655,7 +688,7 @@ mod tests {
         let (up_port, upstream) = fake_upstream(hello.len());
         let (tx, rx) = channel();
         let (proxy_port, _h) =
-            start_with_resolver(0, loopback_resolver(), settings(true), tx).unwrap();
+            start_with_resolver(low_port(), loopback_resolver(), settings(true), tx).unwrap();
 
         let mut c = connect_via(proxy_port, &format!("www.example.test:{up_port}"));
         c.write_all(&hello).unwrap();
@@ -736,7 +769,7 @@ mod tests {
     #[test]
     fn plain_http_request_is_relayed_in_origin_form() {
         let _g = serial();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = low_listener();
         let up_port = listener.local_addr().unwrap().port();
         let upstream = thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
@@ -753,7 +786,7 @@ mod tests {
         });
         let (tx, _rx) = channel();
         let (proxy_port, _h) =
-            start_with_resolver(0, loopback_resolver(), settings(true), tx).unwrap();
+            start_with_resolver(low_port(), loopback_resolver(), settings(true), tx).unwrap();
 
         let mut c = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
@@ -779,7 +812,7 @@ mod tests {
         assert!(wait_idle(), "이전 테스트의 연결 처리 스레드가 남아 있다");
         let before = stats();
 
-        let echo = TcpListener::bind("127.0.0.1:0").unwrap();
+        let echo = low_listener();
         let up_port = echo.local_addr().unwrap().port();
         let echo_thread = thread::spawn(move || {
             let mut handlers = Vec::new();
@@ -801,7 +834,7 @@ mod tests {
 
         let (tx, _rx) = channel();
         let (proxy_port, _h) =
-            start_with_resolver(0, loopback_resolver(), settings(true), tx).unwrap();
+            start_with_resolver(low_port(), loopback_resolver(), settings(true), tx).unwrap();
 
         let clients: Vec<_> = (0..N)
             .map(|i| {
@@ -846,7 +879,7 @@ mod tests {
             use_doh: AtomicBool::new(true),
         });
         let (tx, rx) = channel();
-        let (port, _h) = start(0, cfg.clone(), settings, tx).unwrap();
+        let (port, _h) = start(low_port(), cfg.clone(), settings, tx).unwrap();
 
         let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
