@@ -1,6 +1,6 @@
-﻿# 빌드 경고, 테스트, 프록시 HTTP 200, 유튜브 재생 판정을 한 번에 돌려 결과 표와 종료 코드를 내는 회귀 검증 스크립트
+﻿# 빌드 경고, 테스트, 프록시 HTTP 200, 유튜브 재생 판정, 팝업 차단 검사를 한 번에 돌려 결과 표와 종료 코드를 내는 회귀 검증 스크립트
 # 사용법: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify.ps1 [-Quick] [-TimeoutSec 180] [-BlockedHost <호스트>]
-#   -Quick         유튜브 재생 판정(play_check) 단계를 건너뛴다
+#   -Quick         유튜브 재생 판정(play_check)과 팝업 검사(popup_check) 단계를 건너뛴다
 #   -TimeoutSec    단계마다 허용하는 시간(초). 넘기면 프로세스 트리를 끈다
 #   -BlockedHost   차단 확인용 호스트. 주면 --selftest https://<호스트>/ 와 프록시 curl 상태 코드를 추가로 본다.
 #                  결과 출력에는 호스트 이름 대신 'blocked-host'로 쓰고, 페이지 내용과 출력 로그는 남기지 않는다. 기본은 생략한다.
@@ -30,6 +30,7 @@ if ($env:CARGO_TARGET_DIR) {
 }
 $exe = Join-Path $target "debug\$exeName"
 $example = Join-Path $target 'debug\examples\play_check.exe'
+$popupExample = Join-Path $target 'debug\examples\popup_check.exe'
 $cargo = (Get-Command cargo -ErrorAction Stop).Source
 $curl = (Get-Command curl.exe -ErrorAction Stop).Source
 
@@ -212,7 +213,7 @@ $examplesOk = $false
 
 try {
     # 1. 앱 빌드와 경고 집계
-    Write-Host '[1/6] cargo build (app/)'
+    Write-Host '[1/7] cargo build (app/)'
     $run = Invoke-Limited $cargo @('build') $app $TimeoutSec
     $buildOk = ($run.Code -eq 0 -and -not $run.TimedOut)
     if ($buildOk) {
@@ -224,7 +225,7 @@ try {
     Add-Row 'cargo build' (Get-Status $buildOk) $detail $run.Seconds
 
     # 2. 예제 빌드(play_check 포함)
-    Write-Host '[2/6] cargo build --examples'
+    Write-Host '[2/7] cargo build --examples'
     $run = Invoke-Limited $cargo @('build', '--examples') $app $TimeoutSec
     $examplesOk = ($run.Code -eq 0 -and -not $run.TimedOut)
     if ($examplesOk) {
@@ -236,7 +237,7 @@ try {
     Add-Row 'cargo build --examples' (Get-Status $examplesOk) $detail $run.Seconds
 
     # 3. 테스트 통과, 실패, 무시 수 파싱
-    Write-Host '[3/6] cargo test'
+    Write-Host '[3/7] cargo test'
     $run = Invoke-Limited $cargo @('test') $app $TimeoutSec
     $tests = Sum-Tests ($run.Out + "`n" + $run.Err)
     $testOk = ($run.Code -eq 0 -and -not $run.TimedOut -and $tests.Blocks -gt 0 -and $tests.Failed -eq 0)
@@ -251,7 +252,7 @@ try {
     Add-Row 'cargo test' (Get-Status $testOk) $detail $run.Seconds
 
     # 4. 자체 진단: 임시 폴더에서 --selftest www.youtube.com 이 OK로 끝나는지 본다
-    Write-Host '[4/6] exe --selftest www.youtube.com'
+    Write-Host '[4/7] exe --selftest www.youtube.com'
     if (-not $buildOk) {
         Add-Row '--selftest www.youtube.com' 'SKIP' '빌드 실패로 건너뜀' 0
     } else {
@@ -268,7 +269,7 @@ try {
     }
 
     # 5. 프록시 스모크: 빈 포트에 --proxy-only를 띄우고 curl.exe로 HTTP 200을 확인한 뒤 프로세스를 끈다
-    Write-Host '[5/6] exe --proxy-only (빈 포트) + curl.exe -x'
+    Write-Host '[5/7] exe --proxy-only (빈 포트) + curl.exe -x'
     if (-not $buildOk) {
         Add-Row 'curl -x 프록시 HTTP 200' 'SKIP' '빌드 실패로 건너뜀' 0
     } else {
@@ -277,7 +278,7 @@ try {
     }
 
     # 6. 유튜브 재생 판정(play_check). -Quick이면 생략한다
-    Write-Host '[6/6] examples play_check (유튜브 재생 판정)'
+    Write-Host '[6/7] examples play_check (유튜브 재생 판정)'
     if ($Quick) {
         Add-Row 'play_check 재생' 'SKIP' '-Quick 으로 생략' 0
     } elseif (-not $examplesOk) {
@@ -307,7 +308,42 @@ try {
         }
     }
 
-    # 7. 차단 호스트 추가 검사(-BlockedHost). 페이지 제목과 본문은 출력하지 않고, 출력 로그는 읽은 뒤 지운다
+    # 7. 팝업 검사(popup_check). 새 창 요청이 차단되는지 본다. 없으면 SKIP, -Quick이면 생략한다
+    Write-Host '[7/7] examples popup_check (팝업 차단 검사)'
+    if ($Quick) {
+        Add-Row 'popup_check 팝업' 'SKIP' '-Quick 으로 생략' 0
+    } elseif (-not $examplesOk) {
+        Add-Row 'popup_check 팝업' 'SKIP' '예제 빌드 실패로 건너뜀' 0
+    } elseif (-not (Test-Path -LiteralPath $popupExample)) {
+        Add-Row 'popup_check 팝업' 'SKIP' 'popup_check 예제 없음' 0
+    } else {
+        # 웹뷰 데이터와 APPDATA를 임시 폴더로 돌려 실제 사용자 설정을 건드리지 않는다
+        $popupAppData = Join-Path $work 'appdata-popup'
+        New-Item -ItemType Directory -Path $popupAppData -Force | Out-Null
+        $prevWv2 = $env:WEBVIEW2_USER_DATA_FOLDER
+        $prevAppData = $env:APPDATA
+        $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $work 'webview2-popup'
+        $env:APPDATA = $popupAppData
+        try {
+            $run = Invoke-Limited $popupExample ([string[]]@()) $work $TimeoutSec
+        } finally {
+            $env:WEBVIEW2_USER_DATA_FOLDER = $prevWv2
+            $env:APPDATA = $prevAppData
+        }
+        $okLine = Find-Line $run.Out 'POPUP_CHECK_OK'
+        $failLine = Find-Line $run.Out '^FAIL'
+        if ($run.TimedOut) {
+            Add-Row 'popup_check 팝업' 'FAIL' (Get-Note $run) $run.Seconds
+        } elseif ($okLine -and -not $failLine -and $run.Code -eq 0) {
+            Add-Row 'popup_check 팝업' 'PASS' $okLine.Trim() $run.Seconds
+        } elseif ($failLine) {
+            Add-Row 'popup_check 팝업' 'FAIL' $failLine.Trim() $run.Seconds
+        } else {
+            Add-Row 'popup_check 팝업' 'FAIL' "결과 줄 확인 실패 · 종료 코드 $($run.Code)" $run.Seconds
+        }
+    }
+
+    # 추가. 차단 호스트 추가 검사(-BlockedHost). 페이지 제목과 본문은 출력하지 않고, 출력 로그는 읽은 뒤 지운다
     if ($BlockedHost) {
         Write-Host '[추가] 차단 호스트 검사 (blocked-host)'
         if (-not $buildOk) {
