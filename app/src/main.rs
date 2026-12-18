@@ -223,6 +223,16 @@ fn keep_recent(list: &mut Vec<String>, url: String) {
     }
 }
 
+/// 차단 목록 항목을 메뉴에서 다시 열 수 있는지 본다. 웹뷰가 주소 대신 넣은 표시용 라벨
+/// ("(빈 주소)")과 빈 값은 실제 주소가 아니므로 열지 않는다.
+fn can_open_blocked(label: &str) -> bool {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    !(trimmed.starts_with('(') && trimmed.ends_with(')'))
+}
+
 /// 설정 파일 경로. `APPDATA` 환경 변수가 없으면 실패한다.
 fn settings_path() -> Result<std::path::PathBuf, String> {
     let appdata = std::env::var_os("APPDATA").ok_or("APPDATA 환경 변수가 없습니다")?;
@@ -738,15 +748,21 @@ impl eframe::App for App {
                         ui.menu_button(format!("차단된 팝업 {}", self.blocked_count), |ui| {
                             for url in &self.blocked_recent {
                                 let label: String = url.chars().take(80).collect();
-                                if ui.button(label).on_hover_text(url).clicked() {
-                                    open = Some(url.clone());
-                                    ui.close_menu();
+                                if can_open_blocked(url) {
+                                    if ui.button(label).on_hover_text(url).clicked() {
+                                        open = Some(url.clone());
+                                        ui.close_menu();
+                                    }
+                                } else {
+                                    // '(빈 주소)' 같은 표시용 라벨은 실제 주소가 아니므로 클릭할 수 없게 보여 준다.
+                                    ui.add_enabled(false, egui::Button::new(label))
+                                        .on_hover_text("주소가 없어 다시 열 수 없습니다.");
                                 }
                             }
                         });
-                        // 차단 주소는 같은 웹뷰에서 연다. 이동하면 목록이 비워진다.
+                        // 차단 주소는 같은 웹뷰에서 연다(open_in_view). 이동하면 목록이 비워진다.
                         if let Some(url) = open {
-                            self.web_cmd(|v| v.navigate(&url));
+                            self.web_cmd(|v| v.open_in_view(&url));
                         }
                     }
                 });
@@ -1084,6 +1100,19 @@ mod tests {
         assert!(parse_settings(old).popup_block);
         let off = "{\"popup_block\": false}";
         assert!(!parse_settings(off).popup_block);
+    }
+
+    #[test]
+    fn blocked_popup_menu_does_not_open_display_labels() {
+        // 실제 주소는 다시 열 수 있다.
+        assert!(can_open_blocked("https://example.com/ad"));
+        assert!(can_open_blocked("http://example.com/blank"));
+        assert!(can_open_blocked("https://example.com/a(b)"));
+        // '(빈 주소)' 같은 표시용 라벨과 빈 값은 다시 열지 않는다.
+        assert!(!can_open_blocked("(빈 주소)"));
+        assert!(!can_open_blocked("  (빈 주소)  "));
+        assert!(!can_open_blocked(""));
+        assert!(!can_open_blocked("   "));
     }
 
     #[test]
