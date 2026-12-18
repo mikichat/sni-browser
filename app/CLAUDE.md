@@ -22,14 +22,16 @@ Windows용 Rust 데스크톱 브라우저다. 본문은 WebView2 자식 웹뷰(w
 - 스크린샷 모드: `cargo run -- --screenshot <저장경로.png>`. 120프레임 뒤 캡처하고 종료한다. `<저장경로.png>.log`에 로그를 쓴다.
 - 자가 테스트(창 없음, 실제 네트워크): `cargo run -- --selftest <호스트 또는 URL>`. 진단용 `fetch` 경로로 한 번 불러오고 결과를 출력한다. 현재 폴더에 `selftest.log`를 쓴다.
 - 프록시만 실행: `cargo run -- --proxy-only <포트>`. 창 없이 프록시를 띄우고 로그를 표준 출력에 쓴다. 끝나지 않으므로 확인 뒤 종료한다. 확인은 `curl -x http://127.0.0.1:<포트> https://www.youtube.com/`로 하며 200을 받아야 한다.
-- 재생 판정: `cargo run --example play_check -- <url>... [--urls-file 파일] [--proxy] [--no-split] [--no-doh] [--no-tlsrec] [--compare] [--seek] [--play-secs N] [--timeout-secs N] [--popup-policy background|fake|block|same] [--click 선택자 [--click-count N] [--click-interval-ms M] [--click-until-play]]`, 또는 `cargo run --example play_check -- --handshake-only <호스트>`.
+- 재생 판정: `cargo run --example play_check -- <url>... [--urls-file 파일] [--proxy] [--no-split] [--no-doh] [--no-tlsrec] [--compare] [--seek] [--play-secs N] [--timeout-secs N] [--popup-policy background|fake|block|same] [--click 선택자 [--click-count N] [--click-interval-ms M] [--click-until-play | --first-click]]`, 또는 `cargo run --example play_check -- --handshake-only <호스트>`.
   - 옵션: `--proxy`는 앱 프록시를 거친다. `--no-split`, `--no-doh`, `--no-tlsrec`은 `--proxy`와 함께 쓴다. `--compare`는 분할 켬+레코드 켬, 분할 켬+레코드 끔, 분할 끔, 프록시 없음 순서로 돌리고 표를 낸다(`--proxy`와 `--no-*` 무시). `--seek`는 재생 확인 뒤 길이의 절반으로 옮겨 `SEEK_OK`/`SEEK_FAIL`을 본다. `--play-secs`는 재생 판정 기준 초(기본 5)다. `--timeout-secs`는 재생 확인 제한 시간(기본 60초)이다.
   - `--handshake-only <호스트>`: 웹뷰를 띄우지 않고 프로세스 안의 프록시에 CONNECT해 TLS 핸드셰이크 성공 여부와 설정 조합별 OK/FAIL만 본다. 페이지 내용은 열지 않는다. URL과 함께 쓸 수 없다.
   - `--popup-policy <정책>`: 웹뷰 팝업 정책을 `background`, `fake`, `block`, `same` 중 하나로 정한다. 생략하면 `background`다. 결과에 차단 목록 수를 싣는다.
   - `--click <선택자>`: 로드가 끝나면 최상위 문서에서 그 선택자 요소를 `element.click()`으로 누른다. `--click-count`(기본 1)와 `--click-interval-ms`(기본 1000ms)를 함께 준다. 클릭 전후 최상위 주소가 바뀌면 `NAV_CHANGED`를 낸다.
   - `--click-until-play`: `--click`을 재생이 시작될 때까지 되풀이한다. 클릭 간격은 `--click-interval-ms`, 클릭 상한은 `--click-count`다. 최상위와 모든 프레임의 영상 상태로 재생 시작을 보고, 시작까지 보낸 클릭 수를 `PLAY_AFTER_CLICKS=<N>`으로 낸다(시작하지 못하면 `PLAY_AFTER_CLICKS=none`). 이 모드에서는 판정기가 멈춘 최상위 영상을 직접 재생하지 않는다.
+  - `--first-click`: `--click`을 한 번만 누르고, 그 한 번의 클릭으로 재생이 시작되는지 본다. 재생이 시작되면 `PLAY_AFTER_CLICKS=1`, 아니면 `PLAY_AFTER_CLICKS=none`을 낸다. 가림막이 첫 클릭을 가로채면 재생이 시작되지 않아 `PLAY_FAIL`이 된다. `--click-until-play`와 함께 쓰지 않는다.
   - iframe 판정: `video`가 iframe 안에 있으면 그 프레임이 보고한 `currentTime`과 `paused`로 판정한다. 최상위 프레임만 보지 않는다.
 - 팝업 판정: `cargo run --example popup_check [-- --allow-pending]`. 검증 페이지를 임시 폴더에 쓰고 127.0.0.1 임시 포트의 로컬 HTTP 서버로 제공한다(wry가 `file://` 페이지의 IPC를 버리기 때문). 정책 시나리오(`block`은 주소 유지와 차단 목록 4항목, `same`은 `https://example.com/` 이동)와 재생 시나리오 8건(정책 4 × 최상위/iframe)을 돌린다: `background`와 `fake`는 재생 표시(`PLAY_STARTED`/`FRAME_PLAY_STARTED`)가 서고 최상위 주소 `play.html` 유지다(`fake`는 차단 목록 1건), `block`은 재생 표시 없이 같은 주소·차단 목록 1건, `same`은 `example.com/ad`로 이동한다. 쿠키 시나리오 6건(정책 `background`·`fake`·`block` × 최상위/iframe)은 `/ad` 응답이 `Set-Cookie`로 심은 `cap=1`을 다음 클릭이 `/cap`으로 확인하는지 본다: `background`만 재생 표시가 서고 세 정책 모두 최상위 주소는 `cap.html` 유지다. 외부 사이트를 쓰지 않는다. 기본은 엄격 모드로 통과하면 `POPUP_CHECK_OK`, 어긋나면 `POPUP_CHECK_FAIL: <실패 항목>`과 `FAILED_SCENARIOS: <이름 목록>`, 종료 코드 1이다. `--allow-pending`은 `fake` 재생 시나리오와 `background` 쿠키 시나리오의 기대 미달을 `FAKEOPEN_PENDING`·`BACKGROUND_PENDING` 보류로 남기고 종료 코드 0을 낸다(`POPUP_CHECK_OK`는 나오지 않는다).
+- 가림막 판정: `cargo run --example overlay_check`. 검증 페이지를 임시 폴더에 쓰고 127.0.0.1 임시 포트의 로컬 HTTP 서버로 제공한다. 페이지에는 투명 전체 화면 가림막(`<a target="_blank" href="#">`, `position: fixed`, 내용 없음)과 고정 위치 레이어 광고(`srcdoc` iframe을 품은 `position: fixed` 요소)를 만든다. `set_remove_overlays(true)`이면 둘 다 지워지고, 재생 버튼 위치의 `elementFromPoint`가 가림막이 아닌 요소를 돌려줘야 한다. `false`이면 둘 다 남는다. 통과하면 `OVERLAY_CHECK_OK`, 어긋나면 `OVERLAY_CHECK_FAIL: <실패 항목>`과 종료 코드 1이다. 외부 사이트를 쓰지 않는다.
 - 전략 실험: `cargo run --example dpi_probe -- <인자>`. 인자 형식은 `examples/dpi_probe.rs` 머리 주석을 본다.
 - 회귀 검증: 루트에서 `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1 [-Quick] [-BlockedHost <호스트>]`. `-BlockedHost`를 주면 그 호스트의 TLS 핸드셰이크와 HTTP 상태 코드를 추가로 확인한다.
   - 출력: 주소와 모드마다 `[요약] ... | PLAY_OK 또는 PLAY_FAIL | ...` 줄을 낸다. 마지막 줄은 `RESULT_JSON`이다. 모든 실행이 통과하면 종료 코드 0이다.
@@ -49,6 +51,7 @@ Windows용 Rust 데스크톱 브라우저다. 본문은 WebView2 자식 웹뷰(w
 - `assets/`: `app.ico`(exe 아이콘)와 아이콘 생성 스크립트 `make_icon.py`.
 - `examples/play_check.rs`: 유튜브 재생 판정 하네스다(`PLAY_OK`, `SEEK_OK`, `--compare` 표, `--popup-policy`, `--click`, `--click-until-play`/`PLAY_AFTER_CLICKS=<N>`, `--handshake-only`, iframe `VideoStatus` 판정). 창 이벤트 루프는 프로세스당 한 번만 만들 수 있어서 URL과 모드마다 자식 프로세스를 띄운다.
 - `examples/popup_check.rs`: 팝업 정책·재생 시나리오 판정 하네스다(`POPUP_CHECK_OK`/`POPUP_CHECK_FAIL`/`FAKEOPEN_PENDING`). 페이지를 127.0.0.1 로컬 HTTP 서버로 제공해 확인한다.
+- `examples/overlay_check.rs`: 가림막·레이어 광고 제거 판정 하네스다(`OVERLAY_CHECK_OK`/`OVERLAY_CHECK_FAIL`). 로컬 HTTP 페이지만 쓴다.
 - `examples/webview_demo.rs`: 웹뷰 래퍼를 단독으로 띄우는 데모다.
 - `examples/dpi_probe.rs`: 분할 전략을 바꿔 가며 차단 여부를 보는 실험 도구다. 제품 코드가 아니다.
 
