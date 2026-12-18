@@ -2,7 +2,8 @@
 //
 // 사용법: cargo run --example popup_check [-- --allow-pending]
 //   --allow-pending: FakeOpen 기대(재생 표시가 서야 함)가 안 맞으면 실패 대신 FAKEOPEN_PENDING으로 남기고 종료 코드 0을 낸다. 기본은 엄격하다.
-// 결과 줄은 POPUP_CHECK_OK, POPUP_CHECK_FAIL, FAKEOPEN_PENDING 중 하나다. 검증 페이지는 임시 폴더에 쓴다.
+// 결과 줄은 POPUP_CHECK_OK, POPUP_CHECK_FAIL, FAKEOPEN_PENDING 중 하나다. 검증 페이지는 임시 폴더에 쓰고
+// 127.0.0.1 로컬 HTTP 서버로 제공한다(wry가 file:// 페이지의 IPC를 버리므로 HTTP 출처에서 검증한다).
 
 #[allow(dead_code)]
 #[path = "../src/webview.rs"]
@@ -524,12 +525,50 @@ fn write_pages(dir: &Path) -> std::io::Result<()> {
     std::fs::write(dir.join("play-frame.html"), PLAY_FRAME_HTML)
 }
 
-/// 로컬 경로를 file:// 주소로 바꾼다. 공백만 %20으로 바꾸고 나머지는 그대로 둔다.
-fn file_url(path: &Path) -> String {
-    format!(
-        "file:///{}",
-        path.display().to_string().replace('\\', "/").replace(' ', "%20")
-    )
+/// 검증 페이지를 127.0.0.1의 빈 포트로 제공하고 기본 주소를 돌려준다.
+/// wry는 file:// 페이지가 보낸 IPC를 URI 파싱 단계에서 버리므로, 페이지를 HTTP로 열어야 차단 목록과 제목이 전달된다.
+fn serve_pages(dir: &Path) -> std::io::Result<String> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let dir = dir.to_path_buf();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let _ = handle_page(&mut stream, &dir);
+        }
+    });
+    Ok(format!("http://127.0.0.1:{port}"))
+}
+
+/// 요청 첫 줄의 경로에 해당하는 검증 페이지 한 개를 돌려준다. 목록에 없는 경로는 404다.
+fn handle_page(stream: &mut std::net::TcpStream, dir: &Path) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    let mut buf = [0u8; 1024];
+    let n = stream.read(&mut buf)?;
+    let request = String::from_utf8_lossy(&buf[..n]);
+    let path = request
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("/");
+    let name = path.trim_start_matches('/');
+    if !matches!(name, "index.html" | "frame.html" | "play.html" | "play-frame.html") {
+        let body = "not found";
+        write!(
+            stream,
+            "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )?;
+        return Ok(());
+    }
+    let body = std::fs::read(dir.join(name))?;
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(&body)?;
+    stream.flush()
 }
 
 fn main() {
@@ -539,8 +578,15 @@ fn main() {
         println!("POPUP_CHECK_FAIL: 검증 페이지 쓰기 실패 {e}");
         std::process::exit(1);
     }
-    let page_url = file_url(&dir.join("index.html"));
-    let play_url = file_url(&dir.join("play.html"));
+    let base = match serve_pages(&dir) {
+        Ok(base) => base,
+        Err(e) => {
+            println!("POPUP_CHECK_FAIL: 검증 페이지 서버 실패 {e}");
+            std::process::exit(1);
+        }
+    };
+    let page_url = format!("{base}/index.html");
+    let play_url = format!("{base}/play.html");
     println!("[검증] 페이지 {page_url}");
     if allow_pending {
         println!("[검증] --allow-pending: FakeOpen 기대 미달은 보류로 남긴다");
