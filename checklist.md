@@ -144,6 +144,29 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 - M6 verify.ps1 전 단계 PASS: 경고 0, 테스트 141/0/4, selftest YouTube, 프록시 HTTP 200, play_check PLAY_OK 재생 시작 1.25초·현재 5.41초, popup_check POPUP_CHECK_OK(86.4초).
 - M6 설치 프로그램 빌드: `installer/dist/sni-browser-0.5.0-setup.exe` (4.44MB, 4,656,787바이트). 설치 실행 금지 지침에 따라 설치 실행은 하지 않았다.
 
+## 라운드 9 — 가림막·레이어 광고 제거 (Haiku 워커 4개 + MCode)
+
+배경: 동영상 페이지가 최상위 문서에 투명한 전체 화면 클릭 가림막을 깔고 고정 위치 레이어 광고를 띄워, 첫 클릭이 플레이어에 닿지 않고 재생 버튼을 여러 번 눌러야 했다.
+완료 기준: 첫 클릭에 바로 재생, 레이어 광고가 화면에 안 보임, 제거 기본 켬, 검증 예제·문서·설치 프로그램 0.6.0.
+
+- [x] H1 r9-docs: README·app/CLAUDE.md 라운드 9 문서와 버전 0.6.0(`f8f4f74`, `af285c6`, `bab5d8b`)
+- [x] H2 r9-overlaycheck: `overlay_check` 예제 — 실제 마우스 메시지로 제거 켬/끔 대조 검증(`2ad64c0`)
+- [x] H3 r9-verify: `play_check --first-click`, `verify.ps1` overlay_check 단계(`6aac0a0`, `a8319cb`)
+- [x] H4 r9-fpcheck: `overlay_fp_check` 예제 — 정상 고정 요소 오탐 검사(`fe9028e`)
+- [x] MCode M7: `webview.rs` 모든 프레임 제거기·IPC 보고·`set_remove_overlays`·`poll_overlay_removals`, `main.rs` `remove_overlays` 설정·체크박스·페이지별 묶음 로그(`23b4344`, `1617c18`)
+- [x] MCode M7: r9 브랜치 네 개 `--no-ff` 병합(`228fd33`, `10150f5`, `4ad4e86`, `0fc565c`), 문서 정합성, verify 전 단계 PASS, 설치 프로그램 0.6.0 빌드
+
+### 라운드 9 통합 결과 (MCode M7)
+
+- **가림막(catcher) 판정**: `position: fixed|absolute`, 뷰포트와 겹치는 면적이 뷰포트의 90% 이상, 계산된 `z-index`가 숫자로 1000 이상, 텍스트가 없고 `img·video·iframe·svg·canvas`가 없음, 배경색 알파가 0이거나 `opacity < 0.1`, `pointer-events`가 `none`이 아님, `display·visibility`로 보이는 요소. DOM에서 제거하고 `kind: "catcher"`로 보고한다.
+- **레이어 광고(layer) 판정**: `position: fixed`, 뷰포트와 겹치는 면적이 60% 미만, (`srcdoc` 또는 `about:blank`/빈 `src` iframe을 품음) 또는 `id`/`class`가 광고형 토큰(`ad`, `ads`, `advert`, `banner`, `popup`, `promo`, `msg-im`)과 비영숫자 경계로 일치. `video`를 품었거나 텍스트 입력(`input` 텍스트 계열·`textarea`·`contenteditable`)이나 `dialog`/`role=dialog`를 품은 요소는 제외. `display: none !important`로 숨긴 뒤 DOM에서도 지워 `kind: "layer"`로 보고한다.
+- **검사 시점**: 모든 프레임 초기화 스크립트에서 `DOMContentLoaded`, `MutationObserver`(자식·속성 변화), 캡처 단계 `pointerdown`으로 검사한다. iframe의 첫 `about:blank` 문서 문제를 피하려고 0.5초 주기 감시에서 문서가 바뀌면 관찰자를 다시 붙인다. `pointerdown` 대상이 가림막이면 그 자리에서 무력화하고 `preventDefault`·`stopImmediatePropagation`으로 버린 뒤 `elementFromPoint`로 겹친 가림막을 걷어내고 실제 요소에 `click` 한 번을 보낸다. 1차 기준은 관찰자 선제 제거라 첫 클릭이 실제 플레이어에 닿는다.
+- **설정·토글**: `settings.json` 키 `remove_overlays`(기본 `true`), 툴바 체크박스 "가림막·레이어 광고 제거". `BrowserView::new_with_options`가 생성 시 값을 초기화 스크립트에 박고, `set_remove_overlays(bool)`는 `AtomicBool`과 최상위 `window.__sniSetRemoveOverlays`(하위 프레임 postMessage 전파·즉시 재검사)를 갱신하며 로드 이벤트마다 다시 심는다. 같은 출처 이동은 `sessionStorage`의 `__sniRemoveOverlays`로 유지한다.
+- **로그**: "가림막 제거: <프레임 호스트>", "레이어 광고 제거: <프레임 호스트>". `OverlayLog`가 페이지마다 (종류, 호스트)별로 첫 줄만 남겨 반복 보고를 묶고, 최상위 주소가 바뀌면 초기화한다.
+- **검증**: `cargo build`·`cargo build --examples` 경고 0, `cargo test` 146 통과·0 실패·4 무시. `overlay_check` 엄격 `OVERLAY_CHECK_OK`(A 제거 켬: 첫 클릭 재생·팝업 0·가림막 2개 제거·레이어 1개 제거·헤더/모달 유지, B 제거 끔: 재생 없음·팝업 2건·가림막 2개·레이어 1개 유지·제거 보고 0). `overlay_fp_check` `FP_CHECK_OK`(header 5/5, player 3/3, chat 3/3, 제거 보고 0). 엄격 `popup_check` `POPUP_CHECK_OK`. 로컬 페이지 `play_check --click '#play' --first-click` `PLAY_OK`·`PLAY_AFTER_CLICKS=1`. 앱 스크린샷 모드에서 기본 켬일 때 "가림막 제거: 127.0.0.1"·"레이어 광고 제거: 127.0.0.1" 각 1줄(같은 페이지 반복 묶음), `remove_overlays: false` 설정이면 두 줄 모두 없음, 종료 시 `settings.json`에 `remove_overlays` 저장 확인.
+- **M7 verify.ps1 전 단계 PASS**: cargo build(경고 0), examples(경고 0), test(146/0/4), selftest YouTube, 프록시 HTTP 200, play_check PLAY_OK 재생 시작 1.02초·현재 5.23초, popup_check POPUP_CHECK_OK(84초), overlay_check OVERLAY_CHECK_OK(14.6초).
+- **M7 설치 프로그램**: `installer/dist/sni-browser-0.6.0-setup.exe` (4.45MB, 4,666,425바이트). 설치 실행 금지 지침에 따라 설치 실행은 하지 않았다.
+
 ## 라운드 7 이후
 
 - [ ] 실사용 테스트에서 나온 문제 수정 (라운드마다 추가)
