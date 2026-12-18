@@ -211,6 +211,7 @@ impl App {
         let settings = Arc::new(ProxyConfig {
             split_sni: AtomicBool::new(true),
             use_doh: AtomicBool::new(true),
+            tls_record_split: AtomicBool::new(true),
         });
         // 포트 0은 빈 포트를 고른다. 실제 포트는 프록시 시작 로그에 남는다.
         let (proxy_port, view_error) =
@@ -698,6 +699,7 @@ fn run_proxy_only(port: u16) {
     let settings = Arc::new(ProxyConfig {
         split_sni: AtomicBool::new(true),
         use_doh: AtomicBool::new(true),
+        tls_record_split: AtomicBool::new(true),
     });
     match proxy::start(port, tls::build_config(), settings, log_tx) {
         Ok((_, handle)) => {

@@ -60,6 +60,14 @@ fn flush_tls(conn: &mut ClientConnection, stream: &mut TcpStream) -> Result<usiz
 /// 첫 레코드를 보낼 조각 구간 목록을 만든다. 네트워크를 쓰지 않는 순수 함수다.
 /// `sni`가 있고 `split`이면 서버 이름 시작에서 `SNI_HEAD_BYTES`(이름보다 길면 이름 길이)만큼 첫 조각에 두고,
 /// 나머지는 `CHUNK` 단위로 나눈다. 그 밖의 경우는 한 조각이다. 빈 버퍼는 빈 목록이다.
+/// 한 TLS 레코드(ClientHello)를 호스트 이름 안에서 끊어 여러 TLS 레코드로 다시 쓴다.
+/// `sni`는 `hello` 기준 호스트 이름의 (오프셋, 길이)다. 아직 구현 전이라 입력을 그대로 돌려준다.
+#[allow(dead_code)]
+pub fn fragment_hello_records(hello: &[u8], sni: Option<(usize, usize)>) -> Vec<u8> {
+    let _ = sni;
+    hello.to_vec()
+}
+
 pub fn split_plan(hello: &[u8], sni: Option<(usize, usize)>, split: bool) -> Vec<std::ops::Range<usize>> {
     if hello.is_empty() {
         return Vec::new();

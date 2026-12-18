@@ -607,6 +607,7 @@ fn child_session(cli: &Cli) -> (bool, Fields) {
         let settings = Arc::new(ProxyConfig {
             split_sni: AtomicBool::new(cli.split),
             use_doh: AtomicBool::new(cli.doh),
+            tls_record_split: AtomicBool::new(true),
         });
         let (log_tx, log_rx) = channel::<String>();
         match proxy::start(0, tls::build_config(), settings, log_tx) {
