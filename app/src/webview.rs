@@ -8,12 +8,15 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::str::Chars;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
-use wry::raw_window_handle::HasWindowHandle;
+use wry::raw_window_handle::{
+    HandleError, HasWindowHandle, RawWindowHandle, WindowHandle,
+};
 use wry::Rect as WryRect;
 use wry::{
     NewWindowResponse, PageLoadEvent, WebContext, WebView, WebViewBuilder,
@@ -75,8 +78,8 @@ pub enum PopupPolicy {
     /// 모든 프레임의 window.open이 실제 창 없이 '열린 것처럼 보이는 가짜 창'을 돌려준다. 주소는 차단 목록에 남긴다.
     /// 아직 구현 전이라 Block과 같게 동작한다.
     FakeOpen = 2,
-    /// 페이지에는 열린 창을 주되, 그 주소를 화면에 보이지 않는 웹뷰에서 실제로 잠시 로드한 뒤 닫는다.
-    /// 아직 구현 전이라 FakeOpen과 같게 동작한다.
+    /// 페이지에는 열린 창을 주되, 그 주소를 화면에 보이지 않는 별도 웹뷰에서 실제로 로드한 뒤
+    /// 일정 시간(15초) 뒤 닫는다. 모든 프레임의 window.open을 덮어쓰지 않고 네이티브 새 창 경로를 쓴다.
     Background = 3,
 }
 
@@ -91,6 +94,22 @@ pub struct VideoStatus {
     /// 일시정지 여부
     pub paused: bool,
 }
+
+/// 화면 뒤에서 연 팝업 웹뷰의 열기·닫힘 사건. main이 로그와 차단 목록 메뉴에 쓴다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackgroundPopupEvent {
+    /// 숨긴 웹뷰에서 팝업 주소를 열었다. url은 요청 주소이며 빈 주소는 "(빈 주소)"다.
+    Opened { url: String },
+    /// 숨긴 웹뷰를 닫았다. host는 그 팝업 주소의 호스트다.
+    Closed { host: String },
+}
+
+/// 숨긴 팝업 웹뷰를 동시에 유지하는 최대 개수.
+const HIDDEN_POPUP_MAX: usize = 2;
+/// 숨긴 팝업 웹뷰를 자동으로 닫는 시간(초). 로그 문구에도 쓴다.
+pub const HIDDEN_POPUP_TTL_SECS: u64 = 15;
+/// 숨긴 팝업 웹뷰를 자동으로 닫는 시간.
+const HIDDEN_POPUP_TTL: Duration = Duration::from_secs(HIDDEN_POPUP_TTL_SECS);
 
 /// eframe 창 안에 붙인 WebView2 자식 웹뷰 한 개
 pub struct BrowserView {
@@ -108,6 +127,11 @@ pub struct BrowserView {
     video_status: Receiver<VideoStatus>,
     // 새 창 요청 처리 방식. 핸들러가 요청마다 읽고, set_popup_policy가 바꾼다.
     popup_policy: Arc<AtomicU8>,
+    // 뒤에서 연 팝업 웹뷰. 새 창 요청 핸들러와 공유한다.
+    hidden_popups: Rc<RefCell<HiddenPopups>>,
+    // 숨긴 팝업의 열기·닫힘 사건. poll_background_popups로 받는다.
+    background_tx: Sender<BackgroundPopupEvent>,
+    background_events: Receiver<BackgroundPopupEvent>,
     // 이벤트가 오면 다시 그리도록 등록하는 egui Context. set_repaint_context로 넣는다.
     repaint: Arc<OnceLock<egui::Context>>,
 }
@@ -144,8 +168,17 @@ impl BrowserView {
         let (blocked_tx, blocked_urls) = channel::<String>();
         let (ui_tx, ui_events) = channel::<UiEvent>();
         let (video_tx, video_status) = channel::<VideoStatus>();
+        let (background_tx, background_events) = channel::<BackgroundPopupEvent>();
+        let hidden_popups = Rc::new(RefCell::new(HiddenPopups::default()));
         let popup_policy = Arc::new(AtomicU8::new(initial_policy as u8));
         let repaint: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
+        // 새 창 요청 핸들러 안에서도 자식 웹뷰를 만들 수 있게 부모 창 핸들을 복사해 둔다.
+        let hidden_parent = ParentHandle(
+            parent
+                .window_handle()
+                .map_err(|e| format!("부모 창 핸들을 읽지 못했습니다: {e}"))?
+                .as_raw(),
+        );
         // 마지막으로 보낸 주소와 제목. 모든 경로의 이벤트가 여기서 중복을 거른다.
         let sent = Rc::new(RefCell::new(Sent::default()));
 
@@ -225,19 +258,69 @@ impl BrowserView {
             .with_new_window_req_handler({
                 let wake = wake.clone();
                 let popup_policy = popup_policy.clone();
-                move |new_url, _features| {
+                let hidden_popups = hidden_popups.clone();
+                let background_tx = background_tx.clone();
+                let repaint = repaint.clone();
+                move |new_url, features| {
                     // 새 창은 만들지 않는다. SameView면 poll_events가 같은 웹뷰에서 열고, Block이면 차단 목록에 남긴다.
                     let policy = PopupPolicy::from_u8(popup_policy.load(Ordering::Relaxed));
                     match decide_popup(policy, &new_url) {
                         PopupAction::Block(label) => {
                             let _ = blocked_tx.send(label);
+                            wake();
+                            NewWindowResponse::Deny
                         }
                         PopupAction::SameView(url) => {
                             let _ = url_tx.send(url);
+                            wake();
+                            NewWindowResponse::Deny
+                        }
+                        PopupAction::Background(url) => {
+                            // 부모와 같은 WebView2 환경(쿠키·프록시 인자)을 쓰는 보이지 않는 자식 웹뷰를 만든다.
+                            let target = if url.trim().is_empty() {
+                                "about:blank".to_string()
+                            } else {
+                                url.clone()
+                            };
+                            let tiny = to_wry_rect(
+                                egui::Rect::from_min_size(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::vec2(1.0, 1.0),
+                                ),
+                                1.0,
+                            );
+                            let built = WebViewBuilder::new()
+                                .with_environment(features.opener.environment.clone())
+                                .with_url(target)
+                                .with_visible(false)
+                                .with_bounds(tiny)
+                                .with_initialization_script(HIDDEN_POPUP_SCRIPT)
+                                .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+                                .build_as_child(&hidden_parent);
+                            match built {
+                                Ok(view) => {
+                                    let created = view.webview();
+                                    let events = hidden_popups
+                                        .borrow_mut()
+                                        .add(url, view, Instant::now());
+                                    for event in events {
+                                        let _ = background_tx.send(event);
+                                    }
+                                    if let Some(ctx) = repaint.get() {
+                                        ctx.request_repaint_after(HIDDEN_POPUP_TTL);
+                                    }
+                                    wake();
+                                    NewWindowResponse::Create { webview: created }
+                                }
+                                Err(e) => {
+                                    eprintln!("뒤에서 열 팝업 웹뷰 생성 실패: {e}");
+                                    let _ = blocked_tx.send(blocked_label(&url));
+                                    wake();
+                                    NewWindowResponse::Deny
+                                }
+                            }
                         }
                     }
-                    wake();
-                    NewWindowResponse::Deny
                 }
             })
             .build_as_child(parent)
@@ -252,6 +335,9 @@ impl BrowserView {
             blocked_urls,
             video_status,
             popup_policy,
+            hidden_popups,
+            background_tx,
+            background_events,
             repaint,
         })
     }
@@ -332,6 +418,7 @@ impl BrowserView {
     /// 쌓인 이벤트를 모두 가져온다. 새 창 요청은 여기서 같은 웹뷰의 탐색으로 처리한다.
     /// 페이지 로드 이벤트가 있으면 지금 정책을 최상위 문서와 모든 프레임에 다시 심는다.
     pub fn poll_events(&self) -> Vec<WebEvent> {
+        self.expire_hidden_popups();
         while let Ok(url) = self.pending_urls.try_recv() {
             if let Err(e) = self.webview.load_url(&url) {
                 eprintln!("새 창 요청을 같은 웹뷰에서 여는 데 실패했다: {e}");
@@ -373,10 +460,32 @@ impl BrowserView {
         self.navigate(url)
     }
 
-    /// 지금 화면 뒤에서 로드 중인 팝업 웹뷰 수. 아직 구현 전이라 항상 0이다.
+    /// 지금 화면 뒤에서 로드 중인 팝업 웹뷰 수.
     #[allow(dead_code)]
     pub fn hidden_popup_count(&self) -> usize {
-        0
+        self.hidden_popups.borrow().count()
+    }
+
+    /// 수명이 다한 숨긴 팝업 웹뷰를 닫고 닫힘 사건을 보낸다. 남은 팝업이 있으면 다음 만료 시각에 다시 그리게 한다.
+    fn expire_hidden_popups(&self) {
+        let now = Instant::now();
+        let events = self.hidden_popups.borrow_mut().expire(now);
+        for event in events {
+            let _ = self.background_tx.send(event);
+        }
+        if let Some(ctx) = self.repaint.get() {
+            if let Some(wait) = self.hidden_popups.borrow().next_expiry_after(now) {
+                ctx.request_repaint_after(wait);
+            }
+        }
+    }
+
+    /// 숨긴 팝업 웹뷰의 열기·닫힘 사건을 모두 가져온다. 사건이 없으면 빈 목록이다.
+    /// 수명이 다한 팝업이 있으면 여기서 먼저 닫아 닫힘 사건도 같은 목록에 담는다.
+    #[allow(dead_code)]
+    pub fn poll_background_popups(&self) -> Vec<BackgroundPopupEvent> {
+        self.expire_hidden_popups();
+        self.background_events.try_iter().collect()
     }
 
     /// 모든 프레임의 video 재생 상태 보고를 모두 가져온다. 보고가 없으면 빈 목록이다.
@@ -388,6 +497,168 @@ impl BrowserView {
     /// 쌓인 단축키·포커스·전체 화면 이벤트를 모두 가져온다.
     pub fn poll_ui_events(&self) -> Vec<UiEvent> {
         self.ui_events.try_iter().collect()
+    }
+}
+
+/// 부모 창의 원시 핸들을 복사해 둔 것. 새 창 요청 핸들러 안에서 자식 웹뷰를 만들 때 쓴다.
+#[derive(Clone, Copy)]
+struct ParentHandle(RawWindowHandle);
+
+impl HasWindowHandle for ParentHandle {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        // SAFETY: 이 핸들은 BrowserView가 살아 있는 동안 유효한 부모 창에서 복사했고, 자식 웹뷰도 그보다 먼저 닫힌다.
+        Ok(unsafe { WindowHandle::borrow_raw(self.0) })
+    }
+}
+
+/// 숨긴 팝업 한 자리의 기록. 웹뷰 없이 시간 기반 수명만 시험할 수 있게 주소와 시각만 둔다.
+#[derive(Debug, Clone, PartialEq)]
+struct HiddenPopupSlot {
+    id: u64,
+    url: String,
+    opened_at: Instant,
+}
+
+/// 숨긴 팝업의 자리와 수명을 관리하는 순수 구조체. 실제 웹뷰는 HiddenPopups가 따로 들고 있다.
+#[derive(Default)]
+struct HiddenPopupPlan {
+    slots: Vec<HiddenPopupSlot>,
+    next_id: u64,
+}
+
+impl HiddenPopupPlan {
+    /// `now` 기준으로 수명(HIDDEN_POPUP_TTL)이 다한 슬롯을 빼고 돌려준다.
+    fn take_expired(&mut self, now: Instant) -> Vec<HiddenPopupSlot> {
+        let mut expired = Vec::new();
+        let mut keep = Vec::new();
+        for slot in self.slots.drain(..) {
+            if now.saturating_duration_since(slot.opened_at) >= HIDDEN_POPUP_TTL {
+                expired.push(slot);
+            } else {
+                keep.push(slot);
+            }
+        }
+        self.slots = keep;
+        expired
+    }
+
+    /// 새 팝업 자리를 잡는다. 만료된 것과 최대 수(HIDDEN_POPUP_MAX)를 넘는 가장 오래된 것을
+    /// 먼저 닫을 목록으로 돌려준다. 반환값은 (새 id, 먼저 닫을 슬롯 목록)이고 새 슬롯은 이미 들어 있다.
+    fn register(&mut self, url: String, now: Instant) -> (u64, Vec<HiddenPopupSlot>) {
+        let mut removed = self.take_expired(now);
+        while self.slots.len() >= HIDDEN_POPUP_MAX {
+            let Some(oldest) = self
+                .slots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, slot)| (slot.opened_at, slot.id))
+                .map(|(i, _)| i)
+            else {
+                break;
+            };
+            removed.push(self.slots.remove(oldest));
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        self.slots.push(HiddenPopupSlot {
+            id,
+            url: url.clone(),
+            opened_at: now,
+        });
+        (id, removed)
+    }
+
+    /// 지금 살아 있는 슬롯 수.
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// 가장 먼저 만료되는 슬롯까지 남은 시간. 살아 있는 슬롯이 없으면 None이다.
+    fn next_expiry_after(&self, now: Instant) -> Option<Duration> {
+        self.slots
+            .iter()
+            .map(|slot| {
+                HIDDEN_POPUP_TTL.saturating_sub(now.saturating_duration_since(slot.opened_at))
+            })
+            .min()
+    }
+}
+
+/// 화면에 보이지 않는 팝업 웹뷰와 그 수명 기록.
+#[derive(Default)]
+struct HiddenPopups {
+    plan: HiddenPopupPlan,
+    views: Vec<(u64, WebView)>,
+}
+
+impl HiddenPopups {
+    /// 새 숨긴 웹뷰를 넣는다. 만료되거나 자리를 비워야 하는 오래된 웹뷰는 버리며(WebView가 버려지면 닫힌다),
+    /// 일어난 일을 닫힘 먼저, 새 열림 마지막 순서로 돌려준다.
+    fn add(&mut self, url: String, view: WebView, now: Instant) -> Vec<BackgroundPopupEvent> {
+        let (id, removed) = self.plan.register(url.clone(), now);
+        let mut events = Vec::with_capacity(removed.len() + 1);
+        for slot in removed {
+            self.drop_view(slot.id);
+            events.push(BackgroundPopupEvent::Closed {
+                host: popup_host(&slot.url),
+            });
+        }
+        self.views.push((id, view));
+        events.push(BackgroundPopupEvent::Opened {
+            url: blocked_label(&url),
+        });
+        events
+    }
+
+    /// 수명이 다한 숨긴 웹뷰를 닫고 닫힘 사건을 돌려준다.
+    fn expire(&mut self, now: Instant) -> Vec<BackgroundPopupEvent> {
+        let mut events = Vec::new();
+        for slot in self.plan.take_expired(now) {
+            self.drop_view(slot.id);
+            events.push(BackgroundPopupEvent::Closed {
+                host: popup_host(&slot.url),
+            });
+        }
+        events
+    }
+
+    /// id에 해당하는 웹뷰를 버린다. 버리면 WebView2 컨트롤러가 닫힌다.
+    fn drop_view(&mut self, id: u64) {
+        if let Some(pos) = self.views.iter().position(|(view_id, _)| *view_id == id) {
+            let (_, view) = self.views.remove(pos);
+            drop(view);
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.plan.len()
+    }
+
+    fn next_expiry_after(&self, now: Instant) -> Option<Duration> {
+        self.plan.next_expiry_after(now)
+    }
+}
+
+/// 팝업 주소에서 로그에 쓸 호스트만 뽑는다. 빈 주소와 about:blank는 "(빈 주소)", 읽지 못하면 "알 수 없음"이다.
+fn popup_host(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        return "(빈 주소)".to_string();
+    }
+    let Some((_, rest)) = trimmed.split_once("://") else {
+        return "알 수 없음".to_string();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(inner) = authority.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        "알 수 없음".to_string()
+    } else {
+        host.to_string()
     }
 }
 
@@ -418,6 +689,8 @@ impl PopupPolicy {
 enum PopupAction {
     /// 열지 않고 차단 목록에 이 이름으로 남긴다.
     Block(String),
+    /// 화면에 보이지 않는 실제 웹뷰에서 이 주소를 연다.
+    Background(String),
     /// 같은 웹뷰에서 이 주소를 연다.
     SameView(String),
 }
@@ -425,9 +698,8 @@ enum PopupAction {
 /// 정책과 요청 주소로 처리 방식을 정한다. 웹뷰 없이 테스트할 수 있게 순수 함수로 둔다.
 fn decide_popup(policy: PopupPolicy, url: &str) -> PopupAction {
     match policy {
-        PopupPolicy::Block | PopupPolicy::FakeOpen | PopupPolicy::Background => {
-            PopupAction::Block(blocked_label(url))
-        }
+        PopupPolicy::Block | PopupPolicy::FakeOpen => PopupAction::Block(blocked_label(url)),
+        PopupPolicy::Background => PopupAction::Background(url.to_string()),
         PopupPolicy::SameView => PopupAction::SameView(url.to_string()),
     }
 }
@@ -457,9 +729,49 @@ fn dedupe(sent: &mut Sent, event: WebEvent) -> Option<WebEvent> {
     Some(event)
 }
 
+/// 숨긴 팝업 웹뷰에서 모든 미디어 소리를 끄는 초기화 스크립트.
+/// 문서 시작부터 play·volumechange를 캡처하고, 새로 추가되는 video/audio에도 muted와 volume=0을 적용한다.
+const HIDDEN_POPUP_SCRIPT: &str = r#"
+(function () {
+  function mute(el) {
+    try {
+      if (!el) return;
+      if (el.muted !== true) el.muted = true;
+      if (el.volume !== 0) el.volume = 0;
+    } catch (e) {}
+  }
+  document.addEventListener('play', function (e) { mute(e.target); }, true);
+  document.addEventListener('volumechange', function (e) { mute(e.target); }, true);
+  function scan(root) {
+    try {
+      if (!root || !root.querySelectorAll) return;
+      if (root.tagName === 'VIDEO' || root.tagName === 'AUDIO') mute(root);
+      var list = root.querySelectorAll('video, audio');
+      for (var i = 0; i < list.length; i++) mute(list[i]);
+    } catch (e) {}
+  }
+  scan(document);
+  try {
+    new MutationObserver(function (muts) {
+      for (var i = 0; i < muts.length; i++) {
+        var added = muts[i].addedNodes;
+        for (var j = 0; j < added.length; j++) {
+          var n = added[j];
+          if (n && n.nodeType === 1) scan(n);
+        }
+      }
+    }).observe(document, { childList: true, subtree: true });
+  } catch (e) {}
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', function () { scan(document); });
+  }
+})();
+"#;
+
 /// 페이지 문서에 주입하는 스크립트. Windows의 wry 초기화 스크립트는 최상위 프레임과 모든 하위 프레임에 들어간다.
 /// SPA의 주소 변경과 제목 변경, 단축키, 포커스, 전체 화면 전환을 `window.ipc`로 보내고,
-/// 모든 프레임에서 window.open을 감싸 FakeOpen 정책이면 가짜 창을 돌려주며,
+/// 모든 프레임에서 window.open을 감싸 FakeOpen 정책이면 가짜 창을 돌려주며(Background 정책은 감싸지 않고
+/// 네이티브 새 창 핸들러가 숨긴 웹뷰를 만들어 넘긴다),
 /// video 요소의 재생 상태(play/pause/timeupdate 2초 간격)를 `t:'video'` 메시지로 보낸다.
 /// `initial_policy`는 스크립트를 만들 때 박히는 기본 정책이다. 앱은 문서가 로드될 때 최상위 프레임의
 /// `window.__sniSetPopupPolicy`를 불러 정책을 다시 심고, 그 함수가 모든 프레임에 알린다.
@@ -1263,8 +1575,135 @@ mod tests {
             PopupPolicy::from_u8(PopupPolicy::FakeOpen as u8),
             PopupPolicy::FakeOpen
         );
+        assert_eq!(
+            PopupPolicy::from_u8(PopupPolicy::Background as u8),
+            PopupPolicy::Background
+        );
         // 모르는 값은 안전한 쪽인 Block이다.
         assert_eq!(PopupPolicy::from_u8(7), PopupPolicy::Block);
+    }
+
+    #[test]
+    fn background_policy_opens_the_address_in_a_hidden_webview() {
+        assert_eq!(
+            decide_popup(PopupPolicy::Background, "https://example.com/ad"),
+            PopupAction::Background("https://example.com/ad".to_string())
+        );
+    }
+
+    #[test]
+    fn hidden_popup_plan_expires_after_the_ttl() {
+        let t0 = Instant::now();
+        let mut plan = HiddenPopupPlan::default();
+        let (id, removed) = plan.register("https://a/".to_string(), t0);
+        assert_eq!(id, 1);
+        assert!(removed.is_empty());
+        assert_eq!(plan.len(), 1);
+        // 아직 수명이 남았으면 그대로 둔다.
+        assert!(plan
+            .take_expired(t0 + Duration::from_secs(HIDDEN_POPUP_TTL_SECS - 1))
+            .is_empty());
+        assert_eq!(plan.len(), 1);
+        // 정확히 수명이 다하면 닫을 목록으로 나온다.
+        let expired = plan.take_expired(t0 + HIDDEN_POPUP_TTL);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].id, 1);
+        assert_eq!(expired[0].url, "https://a/");
+        assert_eq!(plan.len(), 0);
+        assert!(plan.next_expiry_after(t0 + HIDDEN_POPUP_TTL).is_none());
+    }
+
+    #[test]
+    fn hidden_popup_plan_keeps_at_most_two_and_evicts_the_oldest() {
+        let t0 = Instant::now();
+        let mut plan = HiddenPopupPlan::default();
+        let (_, removed) = plan.register("https://one/".to_string(), t0);
+        assert!(removed.is_empty());
+        let (_, removed) = plan.register("https://two/".to_string(), t0 + Duration::from_secs(1));
+        assert!(removed.is_empty());
+        let (id3, removed) = plan.register("https://three/".to_string(), t0 + Duration::from_secs(2));
+        assert_eq!(id3, 3);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].url, "https://one/");
+        assert_eq!(plan.len(), 2);
+        // 남은 것은 two와 three다.
+        let expired = plan.take_expired(t0 + Duration::from_secs(17));
+        let urls: Vec<&str> = expired.iter().map(|slot| slot.url.as_str()).collect();
+        assert_eq!(urls, vec!["https://two/", "https://three/"]);
+        assert_eq!(plan.len(), 0);
+    }
+
+    #[test]
+    fn hidden_popup_plan_register_drops_expired_slots_first() {
+        let t0 = Instant::now();
+        let mut plan = HiddenPopupPlan::default();
+        plan.register("https://one/".to_string(), t0);
+        plan.register("https://two/".to_string(), t0 + Duration::from_secs(1));
+        // 둘 다 수명이 다한 시각에 새 팝업을 넣으면 둘 다 먼저 닫을 목록으로 나온다.
+        let (id3, removed) = plan.register("https://three/".to_string(), t0 + Duration::from_secs(16));
+        assert_eq!(id3, 3);
+        let urls: Vec<&str> = removed.iter().map(|slot| slot.url.as_str()).collect();
+        assert_eq!(urls, vec!["https://one/", "https://two/"]);
+        assert_eq!(plan.len(), 1);
+    }
+
+    #[test]
+    fn hidden_popup_plan_reports_time_until_next_expiry() {
+        let t0 = Instant::now();
+        let mut plan = HiddenPopupPlan::default();
+        assert!(plan.next_expiry_after(t0).is_none());
+        plan.register("https://a/".to_string(), t0);
+        assert_eq!(
+            plan.next_expiry_after(t0 + Duration::from_secs(5)),
+            Some(HIDDEN_POPUP_TTL - Duration::from_secs(5))
+        );
+        // 수명이 지난 시각에는 남은 시간이 0이다.
+        assert_eq!(
+            plan.next_expiry_after(t0 + Duration::from_secs(20)),
+            Some(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn popup_host_extracts_host_only() {
+        assert_eq!(popup_host("https://example.com/ad"), "example.com");
+        assert_eq!(
+            popup_host("http://user:pw@example.com:8080/x?y=1#z"),
+            "example.com"
+        );
+        assert_eq!(popup_host("http://[::1]:8000/"), "::1");
+        assert_eq!(popup_host(""), "(빈 주소)");
+        assert_eq!(popup_host("about:blank"), "(빈 주소)");
+        assert_eq!(popup_host("javascript:void(0)"), "알 수 없음");
+        assert_eq!(popup_host("https:///path"), "알 수 없음");
+    }
+
+    #[test]
+    fn hidden_popup_script_mutes_media() {
+        for needle in [
+            "el.muted = true",
+            "el.volume = 0",
+            "addEventListener('play'",
+            "addEventListener('volumechange'",
+            "MutationObserver",
+            "DOMContentLoaded",
+            "querySelectorAll('video, audio')",
+        ] {
+            assert!(
+                HIDDEN_POPUP_SCRIPT.contains(needle),
+                "숨긴 팝업 스크립트에 {needle}가 없다"
+            );
+        }
+    }
+
+    #[test]
+    fn init_script_embeds_background_policy_without_blocking_native_open() {
+        let script = init_script(PopupPolicy::Background);
+        assert!(script.contains("var popupPolicy = 3;"));
+        assert!(!script.contains("__SNI_INITIAL_POLICY__"));
+        // 정책과 무관하게 래퍼는 남아 있고, 가짜 창은 POLICY_FAKE(2)일 때만 돌려준다.
+        assert!(script.contains("window.open = function"));
+        assert!(script.contains("var POLICY_FAKE = 2;"));
     }
 
     #[test]
