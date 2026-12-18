@@ -42,3 +42,10 @@
 - ClientHello를 여러 TLS 레코드로 나누어 호스트 이름 중간에 레코드 헤더가 끼게 하면 통과한다. 기본값은 'TLS 레코드 분할' 켬 + TCP 분할 켬이다.
 - 차단 호스트 이름은 저장소 파일에 적지 않는다. 검증은 `verify.ps1 -BlockedHost <host>`로 실행 시에만 넘기고, 출력에는 `blocked-host`로 표기한다.
 - verify.ps1의 프록시 curl 검사는 2xx와 3xx를 통과로 본다(차단 호스트가 302로 응답).
+
+## 2026-12-18 라운드 6 — 팝업 차단
+
+- 새 창 요청(window.open, target=_blank)은 기본적으로 차단(Block)한다. 설정 파일 `popup_block` 키가 없으면 켬으로 읽는다. 끄면 기존처럼 같은 화면에서 연다(SameView).
+- 차단 목록의 '(빈 주소)'는 about:blank처럼 실제 주소가 없어 표시용으로 남긴 라벨이다. 툴바 '차단된 팝업' 메뉴에서는 클릭할 수 없게 보여 주고, 실제 주소만 `open_in_view`로 연다.
+- 최상위 페이지 탐색 자체를 막는 클릭재킹 방지는 wry/WebView2 핸들러 한계로 구현하지 않았다. 팝업 차단은 새 창 요청만 다룬다.
+- M1 리뷰에서 `tls.rs` `fragment_hello_records_with_cuts`가 호출자 제공 SNI `at + len`을 검사 없이 더해 오버플로 패닉이 나는 것을 발견해 `checked_add`로 고치고 테스트를 추가했다(`b557ec1`). `proxy.rs` `connect_with_timeout`은 타임아웃 시 소켓은 닫히지만 보조 스레드가 OS connect 종료까지 남으며, 2^14를 넘는 레코드 입력은 실경로가 없어 손대지 않았다.

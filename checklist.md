@@ -87,14 +87,21 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 배경: 동영상 플레이어 iframe의 재생 버튼이 광고 팝업(window.open)을 열고, 앱이 새 창 요청을 같은 화면에서 열어 영상 페이지가 광고로 바뀐다.
 완료 기준: 새 창 요청 기본 차단, 영상 페이지 유지, 차단 팝업 다시 열기 가능, 설치본 테스트.
 
-- [ ] W1 webview.rs: PopupPolicy 구현, 클릭재킹 탐색 검토, popup_check 예제
-- [ ] W2 main.rs: '팝업 차단' 체크박스, 차단된 팝업 메뉴, settings.json popup_block
-- [ ] W3 installer: 덮어쓰기 설치 때 바탕화면 바로가기 체크 유지
-- [ ] W4 verify.ps1: popup_check 단계
+- [x] W1 webview.rs: PopupPolicy 구현, 클릭재킹 탐색 검토, popup_check 예제
+- [x] W2 main.rs: '팝업 차단' 체크박스, 차단된 팝업 메뉴, settings.json popup_block
+- [x] W3 installer: 덮어쓰기 설치 때 바탕화면 바로가기 체크 유지
+- [x] W4 verify.ps1: popup_check 단계
 - [x] W5 README/app/CLAUDE.md, 버전 0.3.0
-- [ ] MCode M1: 라운드 5·6 코드 리뷰(읽기 전용)
-- [ ] MCode M2: 라운드 6 브랜치 병합·빌드·verify·설치 프로그램 빌드
+- [x] MCode M1: 라운드 5·6 코드 리뷰(읽기 전용)
+- [x] MCode M2: 라운드 6 브랜치 병합·빌드·verify·설치 프로그램 빌드
 - [ ] 지휘자: deskcrew 설치 테스트, 동영상 페이지 재생 버튼 동작 확인
+
+### 라운드 6 통합 결과 (MCode M1·M2)
+
+- M1: r6-popup(`fb50248`)·r6-installer(`8baa0f6`)을 main에 --no-ff 병합, 경고 0·테스트 99/0/4, popup_check `POPUP_CHECK_OK`. 리뷰에서 tls.rs `fragment_hello_records_with_cuts`의 SNI 위치·길이 덧셈 넘침 패닉을 찾아 재현 테스트와 함께 수정(`b557ec1`).
+- M2: r6-ui(`0a553cb`)·r6-tests(`9209071`)을 main에 --no-ff 병합, 차단된 팝업 메뉴가 '(빈 주소)' 표시용 라벨을 열지 않고 클릭 불가로 보여 주며 차단 주소는 `open_in_view`로 열도록 수정(`f8c7112`).
+- M2 verify.ps1 전 단계 PASS: 경고 0, 테스트 102/0/4, selftest YouTube, 프록시 HTTP 200, PLAY_OK 재생 시작 1.18초, POPUP_CHECK_OK.
+- M2 설치 프로그램 빌드: `installer/dist/sni-browser-0.3.0-setup.exe` (4.4MB, 4,613,487바이트). 설치 실행과 설치본 테스트는 지휘자 몫으로 남음.
 
 ## 라운드 7 이후
 
