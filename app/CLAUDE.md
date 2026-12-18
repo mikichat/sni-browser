@@ -22,14 +22,17 @@ Windows용 Rust 데스크톱 브라우저다. 본문은 WebView2 자식 웹뷰(w
 - 스크린샷 모드: `cargo run -- --screenshot <저장경로.png>`. 120프레임 뒤 캡처하고 종료한다. `<저장경로.png>.log`에 로그를 쓴다.
 - 자가 테스트(창 없음, 실제 네트워크): `cargo run -- --selftest <호스트 또는 URL>`. 진단용 `fetch` 경로로 한 번 불러오고 결과를 출력한다. 현재 폴더에 `selftest.log`를 쓴다.
 - 프록시만 실행: `cargo run -- --proxy-only <포트>`. 창 없이 프록시를 띄우고 로그를 표준 출력에 쓴다. 끝나지 않으므로 확인 뒤 종료한다. 확인은 `curl -x http://127.0.0.1:<포트> https://www.youtube.com/`로 하며 200을 받아야 한다.
-- 재생 판정: `cargo run --example play_check -- <url>... [--proxy] [--no-split] [--no-doh] [--compare] [--seek] [--play-secs N] [--timeout-secs N] [--urls-file 파일]`.
+- 재생 판정: `cargo run --example play_check -- <url>... [--proxy] [--no-split] [--no-doh] [--compare] [--seek] [--play-secs N] [--timeout-secs N] [--urls-file 파일] [--handshake-only]`.
   - 옵션: `--proxy`는 앱 프록시를 거친다. `--no-split`과 `--no-doh`는 `--proxy`와 함께 쓴다. `--compare`는 분할 켬, 분할 끔, 프록시 없음을 차례로 돌리고 표를 낸다(`--proxy` 무시). `--seek`는 재생 확인 뒤 길이의 절반으로 옮겨 `SEEK_OK`/`SEEK_FAIL`을 본다. `--play-secs`는 재생 판정 기준 초(기본 5)다.
+  - `--handshake-only`: 웹뷰를 띄우지 않고 TLS 핸드셰이크 성공 여부와 HTTP 상태 코드만 본다. 페이지 내용은 열지 않는다. 차단 확인처럼 재생이 필요 없는 점검에 쓴다.
+- 전략 실험: `cargo run --example dpi_probe -- <인자>`. 인자 형식은 `examples/dpi_probe.rs` 머리 주석을 본다.
+- 회귀 검증: 루트에서 `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1 [-Quick] [-BlockedHost <호스트>]`. `-BlockedHost`를 주면 그 호스트의 TLS 핸드셰이크와 HTTP 상태 코드를 추가로 확인한다.
   - 출력: 주소와 모드마다 `[요약] ... | PLAY_OK 또는 PLAY_FAIL | ...` 줄을 낸다. 마지막 줄은 `RESULT_JSON`이다. 모든 실행이 통과하면 종료 코드 0이다.
 - 테스트: `cargo test`는 79개를 통과하고 4개를 무시한다. 무시되는 4개는 실제 네트워크가 필요하며 `cargo test -- --ignored`로 실행한다(2026-12-18에 4개 모두 통과).
 
 ## 코드 구조
 
-- `src/main.rs`: CLI 인자와 egui `App`. 상단 툴바(◀ ▶ ⟳ ■, 주소창, "이동", "SNI 쪼개기"와 "암호화 DNS (DoH)" 체크박스), 본문 영역의 `BrowserView`, 하단 "패킷 처리 기록"(최근 400줄, "지우기"·"접기"·"펼치기")이 있다. 단축키는 `egui_shortcut`(egui에 포커스가 있을 때)과 웹뷰의 `UiEvent::Shortcut`(웹뷰에 포커스가 있을 때)이 같은 `apply_shortcut`으로 처리한다. 전체 화면이면 툴바와 기록 패널을 숨긴다. 시작할 때 `proxy::start(0, ...)`로 프록시를 띄우고 그 포트를 웹뷰 인자로 넘긴다. 텍스트 경로 `fetch()`는 `--selftest`에서만 쓴다.
+- `src/main.rs`: CLI 인자와 egui `App`. 상단 툴바(◀ ▶ ⟳ ■, 주소창, "이동", "SNI 쪼개기", "암호화 DNS (DoH)", "TLS 레코드 분할" 체크박스), 본문 영역의 `BrowserView`, 하단 "패킷 처리 기록"(최근 400줄, "지우기"·"접기"·"펼치기")이 있다. 단축키는 `egui_shortcut`(egui에 포커스가 있을 때)과 웹뷰의 `UiEvent::Shortcut`(웹뷰에 포커스가 있을 때)이 같은 `apply_shortcut`으로 처리한다. 전체 화면이면 툴바와 기록 패널을 숨긴다. 시작할 때 `proxy::start(0, ...)`로 프록시를 띄우고 그 포트를 웹뷰 인자로 넘긴다. 텍스트 경로 `fetch()`는 `--selftest`에서만 쓴다.
 - `src/webview.rs`: `BrowserView`. wry 자식 웹뷰를 eframe 창 안에 붙이고 탐색, 이벤트, 다운로드를 감싼다. `stop`, `focus`, `focus_parent`, `url`을 쓴다. 초기화 스크립트(`init_script`)는 Ctrl+L, F6, Alt+←/→, F5, Ctrl+R, Esc를 잡아 IPC로 보내고(Esc 외에는 페이지 동작을 막는다), 포커스·마우스 누름·`fullscreenchange`를 알린다. SPA 주소 변경과 제목 변화도 IPC로 보낸다. 웹뷰 인자는 `browser_args`가 만든다(`--disable-quic`, `--autoplay-policy=no-user-gesture-required`, `--proxy-server`). 사용자 데이터 폴더는 `%LOCALAPPDATA%\UnicornHttpsBrowser\WebView2`다. `examples/webview_demo.rs`와 `play_check.rs`가 `#[path]`로 직접 불러 쓴다.
 - `src/proxy.rs`: 127.0.0.1의 HTTP 프록시다. CONNECT는 업스트림에 먼저 연결하고 200을 보낸 뒤, 클라이언트의 첫 TLS 레코드를 `split_plan` 구간대로 나눠 쓰고 양방향으로 중계한다. 평문 `http://` 요청은 origin-form으로 바꿔 전달하며 나누지 않는다. 다중 IP는 주소마다 5초 제한으로 순서대로 시도한다. 첫 레코드는 200 뒤 30초 안에 받아야 한다.
 - `src/dns.rs`: `resolve_all`은 IPv4 리터럴 → DoH(`tls::doh_query`) → 시스템 DNS 순서다. `resolve_all_cached`는 (소문자 호스트, DoH 여부)를 키로 캐시한다. 성공은 DoH 응답의 최소 A 레코드 TTL을 30초~5분으로 잘라 저장하고(TTL을 모르면 5분), 실패는 30초 부정 캐시한다. 같은 키의 동시 질의는 한 번만 보내고 결과를 나눈다. 캐시는 프록시만 쓰고, `--selftest`의 `fetch`는 캐시 없는 `resolve`를 쓴다.
@@ -41,6 +44,7 @@ Windows용 Rust 데스크톱 브라우저다. 본문은 WebView2 자식 웹뷰(w
 - `assets/`: `app.ico`(exe 아이콘)와 아이콘 생성 스크립트 `make_icon.py`.
 - `examples/play_check.rs`: 유튜브 재생 판정 하네스다(`PLAY_OK`, `SEEK_OK`, `--compare` 표). 창 이벤트 루프는 프로세스당 한 번만 만들 수 있어서 URL과 모드마다 자식 프로세스를 띄운다.
 - `examples/webview_demo.rs`: 웹뷰 래퍼를 단독으로 띄우는 데모다.
+- `examples/dpi_probe.rs`: 분할 전략을 바꿔 가며 차단 여부를 보는 실험 도구다. 제품 코드가 아니다.
 
 ## 워커 격리 규칙
 
