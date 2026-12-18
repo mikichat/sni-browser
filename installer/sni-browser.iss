@@ -36,6 +36,11 @@ UsePreviousTasks=yes
 Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[Messages]
+; 설치 준비 완료 화면에 버전(AppVerName)이 보이게 한다
+korean.ReadyLabel1=[name/ver]을(를) 컴퓨터에 설치할 준비가 되었습니다.
+english.ReadyLabel1=Setup is now ready to begin installing [name/ver] on your computer.
+
 [CustomMessages]
 korean.SniAppShortcut=SNI 브라우저
 english.SniAppShortcut=SNI Browser
