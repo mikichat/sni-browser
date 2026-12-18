@@ -2,7 +2,7 @@
 //
 // 사용법: play_check <url>... [--urls-file 파일] [--proxy] [--no-split] [--no-doh] [--no-tlsrec]
 //                    [--compare] [--seek] [--play-secs N] [--timeout-secs N]
-//                    [--popup-policy fake|block|same] [--click <선택자> [--click-count N] [--click-interval-ms M]]
+//                    [--popup-policy fake|block|same|background] [--click <선택자> [--click-count N] [--click-interval-ms M] [--click-until-play]]
 //         play_check --handshake-only <호스트>
 //   <url>             검사할 주소. 여러 개를 나열할 수 있다.
 //   --urls-file       주소를 한 줄에 하나씩 적은 파일. 빈 줄과 #으로 시작하는 줄은 건너뛴다.
@@ -15,9 +15,10 @@
 //   --play-secs N     currentTime이 N초 이상 늘면 PLAY_OK다(기본 5).
 //   --timeout-secs N  재생 확인 제한 시간(기본 60초). 탐색 확인도 같은 시간을 따로 쓴다.
 //   --handshake-only  웹뷰 없이 프로세스 안의 프록시에 CONNECT해 rustls로 TLS 핸드셰이크만 해 본다. 설정 조합마다 OK/FAIL을 낸다. 페이지 본문은 읽지 않는다.
-//   --popup-policy    새 창 요청 처리 방식(기본 fake). fake는 실제 창 없이 가짜 창 객체를 돌려주고, block은 열지 않고, same은 같은 화면에서 연다. 차단 목록 수를 결과에 싣는다.
+//   --popup-policy    새 창 요청 처리 방식(기본 background). background는 주소를 화면에 보이지 않는 웹뷰에서 잠시 로드한 뒤 닫고, fake는 실제 창 없이 가짜 창 객체를 돌려주고, block은 열지 않고, same은 같은 화면에서 연다. 차단 목록 수와 숨긴 팝업 최댓값을 결과에 싣는다.
 //   --click           로드가 끝나면 최상위 문서의 선택자 요소를 element.click()으로 누른다. 클릭 전후 최상위 주소가 바뀌면 NAV_CHANGED를 낸다.
 //   --click-count     클릭 횟수(기본 1). --click-interval-ms는 클릭 간격(기본 1000ms)이다. 클릭 뒤에도 영상 상태를 계속 본다.
+//   --click-until-play  재생이 시작될 때까지만 클릭한다(--click과 함께 쓴다). 최상위와 모든 프레임의 영상 상태로 재생 시작을 보고, 시작 때까지 보낸 클릭 수를 PLAY_AFTER_CLICKS=n으로 낸다. 이 모드에서는 판정기가 멈춘 최상위 영상을 직접 재생하지 않는다. 0이면 클릭 없이 이미 재생 중이었다.
 //   영상은 최상위 문서의 video뿐 아니라 모든 프레임의 보고(BrowserView::poll_video_status)로도 판정한다. 프레임 판정은 호스트만 보여 준다.
 //
 // 창 이벤트 루프는 프로세스당 한 번만 만들 수 있어서 URL마다 자식 프로세스(--child --result-file <파일>)를 띄운다.
@@ -82,7 +83,7 @@ const DEFAULT_CLICK_INTERVAL_MS: u64 = 1000;
 /// 로드 완료 이벤트가 없어도 클릭을 시작하는 시각. 광고 때문에 로드가 끝나지 않는 페이지를 위한 대비다.
 const CLICK_START_FALLBACK: Duration = Duration::from_secs(10);
 
-/// 영상 상태를 읽는 JS. 재생 시작 시각은 페이지 안에서 50ms마다 살펴 한 번 기록한다. 일시정지면 음소거 후 재생을 시도한다.
+/// 영상 상태를 읽는 JS. 재생 시작 시각은 페이지 안에서 50ms마다 살펴 한 번 기록한다. __FORCE_PLAY__가 true이고 일시정지면 음소거 후 재생을 시도한다.
 const PROBE_JS: &str = r#"(() => {
   const w = window.__pc || (window.__pc = { firstMs: null, timer: null });
   if (!w.timer) {
@@ -93,7 +94,7 @@ const PROBE_JS: &str = r#"(() => {
   }
   const v = document.querySelector('video');
   if (!v) return { ps: w.firstMs };
-  if (v.paused) { v.muted = true; v.play().catch(() => {}); }
+  if (v.paused && __FORCE_PLAY__) { v.muted = true; v.play().catch(() => {}); }
   const q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : null;
   let buf = 0;
   for (let i = 0; i < v.buffered.length; i++) {
@@ -122,12 +123,14 @@ struct Cli {
     result_file: Option<PathBuf>,
     /// --handshake-only 대상 호스트. 있으면 재생 판정 대신 핸드셰이크만 본다.
     handshake_only: Option<String>,
-    /// 새 창 요청 처리 방식. --popup-policy로 고르고 기본은 가짜 창(FakeOpen)이다.
+    /// 새 창 요청 처리 방식. --popup-policy로 고르고 기본은 뒤에서 열기(Background)다.
     popup: PopupPolicy,
     /// --click 선택자. 있으면 로드 뒤 이 요소를 클릭한다.
     click: Option<String>,
     click_count: u32,
     click_interval_ms: u64,
+    /// --click-until-play. 재생이 시작될 때까지만 클릭한다.
+    click_until_play: bool,
 }
 
 impl Cli {
@@ -169,10 +172,11 @@ fn parse_args() -> Result<Cli, String> {
         child: false,
         result_file: None,
         handshake_only: None,
-        popup: PopupPolicy::FakeOpen,
+        popup: PopupPolicy::Background,
         click: None,
         click_count: DEFAULT_CLICK_COUNT,
         click_interval_ms: DEFAULT_CLICK_INTERVAL_MS,
+        click_until_play: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -182,6 +186,7 @@ fn parse_args() -> Result<Cli, String> {
                 cli.popup = parse_popup_policy(&next_value(&mut it, "--popup-policy")?)?;
             }
             "--click" => cli.click = Some(next_value(&mut it, "--click")?),
+            "--click-until-play" => cli.click_until_play = true,
             "--click-count" => {
                 let v = next_value(&mut it, "--click-count")?;
                 cli.click_count = v
@@ -234,6 +239,9 @@ fn parse_args() -> Result<Cli, String> {
     }
     if cli.child && (cli.urls.len() != 1 || cli.result_file.is_none()) {
         return Err("자식 모드는 URL 하나와 --result-file이 필요하다".into());
+    }
+    if cli.click_until_play && cli.click.is_none() {
+        return Err("--click-until-play는 --click과 함께 써야 한다".into());
     }
     Ok(cli)
 }
@@ -320,7 +328,8 @@ fn parse_popup_policy(v: &str) -> Result<PopupPolicy, String> {
         "fake" => Ok(PopupPolicy::FakeOpen),
         "block" => Ok(PopupPolicy::Block),
         "same" => Ok(PopupPolicy::SameView),
-        _ => Err(format!("잘못된 팝업 정책: {v} (fake, block, same 중 하나)")),
+        "background" => Ok(PopupPolicy::Background),
+        _ => Err(format!("잘못된 팝업 정책: {v} (fake, block, same, background 중 하나)")),
     }
 }
 
@@ -340,6 +349,16 @@ fn click_js(selector: &str) -> String {
         "(() => {{ try {{ const el = document.querySelector({}); if (!el) return 'missing'; el.click(); return 'ok'; }} catch (e) {{ return 'bad-selector'; }} }})()",
         jstr(selector)
     )
+}
+
+/// 영상 상태 JS를 만든다. force_play가 true면 멈춘 최상위 영상을 재생한다. --click-until-play에서는 false로 둔다.
+fn probe_js(force_play: bool) -> String {
+    PROBE_JS.replace("__FORCE_PLAY__", if force_play { "true" } else { "false" })
+}
+
+/// 클릭을 한 번 더 보낼지 정한다. 횟수를 다 썼거나, --click-until-play이고 재생이 이미 시작됐으면 보내지 않는다.
+fn more_clicks_allowed(sent: u32, total: u32, started: Option<u32>, until_play: bool) -> bool {
+    sent < total && !(until_play && started.is_some())
 }
 
 /// 영상 한 번 측정한 값. 빠진 값은 None이다.
@@ -403,11 +422,12 @@ struct Outcome {
     fields: Fields,
 }
 
-/// --click 설정. 선택자 요소를 total번 interval 간격으로 클릭한다.
+/// --click 설정. 선택자 요소를 total번 interval 간격으로 클릭한다. until_play면 재생이 시작되는 순간 멈춘다.
 struct ClickPlan {
     selector: String,
     total: u32,
     interval: Duration,
+    until_play: bool,
 }
 
 /// 판정 한 번을 담당하는 앱. 웹뷰, 측정 결과 채널, 판정 상태를 든다.
@@ -453,13 +473,19 @@ struct Check {
     popup_name: &'static str,
     /// 차단된 새 창 요청 수.
     blocked_count: u32,
+    /// 숨긴 팝업(뒤에서 로드 중인 웹뷰)의 최댓값.
+    hidden_max: usize,
+    /// 영상 상태 JS. 재생 확인 방식(최상위 재생 시도 여부)에 따라 만든다.
+    probe_js: String,
+    /// --click-until-play에서 재생 시작을 본 시점까지 보낸 클릭 수. None이면 아직 시작 전이다.
+    started_clicks: Option<u32>,
 }
 
 impl Check {
     /// 측정 스크립트를 실행한다. 결과는 채널로 돌아온다.
     fn probe(&self) {
         let tx = self.probe_tx.clone();
-        if let Err(e) = self.view.eval_with_callback(PROBE_JS, move |json| {
+        if let Err(e) = self.view.eval_with_callback(&self.probe_js, move |json| {
             let _ = tx.send(json);
         }) {
             println!("[측정] 스크립트 실행 실패: {e}");
@@ -612,7 +638,7 @@ impl Check {
         let Some(plan) = self.click.as_ref() else {
             return;
         };
-        if self.clicks_sent >= plan.total {
+        if !more_clicks_allowed(self.clicks_sent, plan.total, self.started_clicks, plan.until_play) {
             return;
         }
         if !self.load_done && self.started.elapsed() < CLICK_START_FALLBACK {
@@ -645,6 +671,31 @@ impl Check {
                 self.clicks_ok += 1;
             }
             println!("[클릭] 결과 {res}");
+        }
+    }
+
+    /// --click-until-play 설정 여부
+    fn until_play(&self) -> bool {
+        self.click.as_ref().map_or(false, |p| p.until_play)
+    }
+
+    /// --click-until-play에서 재생 시작을 본다. 최상위 재생 위치가 0보다 커졌거나 어떤 프레임의 영상이 재생 중이면, 그때까지 보낸 클릭 수를 기록한다.
+    fn check_started(&mut self) {
+        if !self.until_play() || self.started_clicks.is_some() {
+            return;
+        }
+        if self.play_start.is_some() || self.frames.values().any(|s| !s.paused) {
+            self.started_clicks = Some(self.clicks_sent);
+            println!("[클릭] 재생 시작을 감지했다. 클릭 {}회 뒤", self.clicks_sent);
+        }
+    }
+
+    /// 뒤에서 로드 중인 팝업 수를 보고 최댓값을 갱신한다. 늘어날 때만 알린다.
+    fn on_hidden(&mut self) {
+        let hidden = self.view.hidden_popup_count();
+        if hidden > self.hidden_max {
+            self.hidden_max = hidden;
+            println!("[숨김] 뒤에서 열린 팝업 최대 {hidden}개");
         }
     }
 
@@ -691,6 +742,12 @@ impl Check {
                 .map(|s| s.detail.clone())
                 .unwrap_or_default()
         };
+        if self.until_play() {
+            match self.started_clicks {
+                Some(n) => println!("PLAY_AFTER_CLICKS={n}"),
+                None => println!("PLAY_AFTER_CLICKS=none"),
+            }
+        }
         println!("[판정] 마지막 주소: {}", self.url);
         println!("{}", play.detail);
         if let Some(s) = &seek {
@@ -733,6 +790,8 @@ impl Check {
             ("clicks_sent", clicks_sent),
             ("clicks_ok", clicks_ok),
             ("nav_changed", self.nav_changed.to_string()),
+            ("hidden_popup_count_max", self.hidden_max.to_string()),
+            ("play_after_clicks", jint(self.started_clicks.map(u64::from))),
         ];
         if let Ok(mut slot) = self.outcome.lock() {
             *slot = Some(Outcome { ok, fields });
@@ -763,6 +822,8 @@ impl eframe::App for Check {
         }
         self.on_popups();
         self.on_frames(ctx);
+        self.on_hidden();
+        self.check_started();
         self.on_click_results();
         self.check_nav();
 
@@ -902,10 +963,12 @@ fn child_session(cli: &Cli) -> (bool, Fields) {
     let play_secs = cli.play_secs;
     let seek_on = cli.seek;
     let popup = cli.popup;
+    let probe = probe_js(!cli.click_until_play);
     let click = cli.click.clone().map(|selector| ClickPlan {
         selector,
         total: cli.click_count,
         interval: Duration::from_millis(cli.click_interval_ms),
+        until_play: cli.click_until_play,
     });
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -972,6 +1035,9 @@ fn child_session(cli: &Cli) -> (bool, Fields) {
                 frame_hosts: BTreeSet::new(),
                 popup_name: popup_arg(popup),
                 blocked_count: 0,
+                hidden_max: 0,
+                probe_js: probe,
+                started_clicks: None,
             }))
         }),
     );
@@ -1078,6 +1144,11 @@ fn summary_line(run: &Run, doh: bool) -> String {
         text_or_dash(r, "popup_policy"),
         text_or_dash(r, "blocked_popups")
     ));
+    parts.push(format!("숨김 팝업 최대 {}", text_or_dash(r, "hidden_popup_count_max")));
+    let after = text_or_dash(r, "play_after_clicks");
+    if after != "-" {
+        parts.push(format!("클릭 {after}회 뒤 재생"));
+    }
     if run.code != 0 {
         let reason: String = text_or_dash(r, "reason").chars().take(REASON_CHARS).collect();
         parts.push(format!("사유 {reason}"));
@@ -1165,6 +1236,9 @@ fn run_child_process(
             .arg(cli.click_count.to_string())
             .arg("--click-interval-ms")
             .arg(cli.click_interval_ms.to_string());
+        if cli.click_until_play {
+            cmd.arg("--click-until-play");
+        }
     }
     cmd.arg(url);
 
@@ -1362,7 +1436,7 @@ fn main() {
         Ok(cli) => cli,
         Err(e) => {
             eprintln!(
-                "{e}\n사용법: play_check <url>... [--urls-file 파일] [--proxy] [--no-split] [--no-doh] [--no-tlsrec] [--compare] [--seek] [--play-secs N] [--timeout-secs N] [--popup-policy fake|block|same] [--click 선택자] [--click-count N] [--click-interval-ms M]\n        play_check --handshake-only <호스트>"
+                "{e}\n사용법: play_check <url>... [--urls-file 파일] [--proxy] [--no-split] [--no-doh] [--no-tlsrec] [--compare] [--seek] [--play-secs N] [--timeout-secs N] [--popup-policy fake|block|same|background] [--click 선택자] [--click-count N] [--click-interval-ms M] [--click-until-play]\n        play_check --handshake-only <호스트>"
             );
             process::exit(2);
         }
@@ -1421,10 +1495,29 @@ mod tests {
 
     #[test]
     fn popup_policy_names_round_trip() {
-        for name in ["fake", "block", "same"] {
+        for name in ["fake", "block", "same", "background"] {
             assert_eq!(popup_arg(parse_popup_policy(name).unwrap()), name);
         }
         assert!(parse_popup_policy("open").is_err());
+    }
+
+    #[test]
+    fn probe_js_forces_play_only_when_asked() {
+        assert!(probe_js(true).contains("if (v.paused && true)"));
+        assert!(probe_js(false).contains("if (v.paused && false)"));
+        assert!(!probe_js(false).contains("__FORCE_PLAY__"));
+    }
+
+    #[test]
+    fn click_until_play_stops_after_start() {
+        // 재생 전에는 횟수가 남은 동안 계속 클릭한다.
+        assert!(more_clicks_allowed(0, 3, None, true));
+        assert!(more_clicks_allowed(2, 3, None, true));
+        // 재생이 시작되면 횟수가 남아도 멈춘다.
+        assert!(!more_clicks_allowed(1, 3, Some(1), true));
+        // 일반 --click은 재생과 무관하게 횟수만큼만 보낸다.
+        assert!(more_clicks_allowed(1, 3, Some(1), false));
+        assert!(!more_clicks_allowed(3, 3, None, false));
     }
 
     #[test]
