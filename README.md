@@ -228,7 +228,7 @@ cargo run --example play_check -- "https://www.youtube.com/watch?v=jNQXAC9IVRw" 
 ## 테스트
 
 ```bash
-cargo test                # 79개 통과, 4개 무시
+cargo test                # 94개 통과, 4개 무시
 cargo test -- --ignored   # 실제 네트워크가 필요한 4개 실행, 4개 통과
 ```
 

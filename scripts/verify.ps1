@@ -185,7 +185,8 @@ function Test-ProxyCurl([string]$TargetUrl, [bool]$NoLog) {
         if ($ready) {
             $run = Invoke-Limited $curl @('-s', '-x', "http://127.0.0.1:$port", $TargetUrl, '-o', 'NUL', '-w', '%{http_code}', '--max-time', '60') $work $TimeoutSec $NoLog
             $code = $run.Out.Trim()
-            $ok = ($code -eq '200' -and -not $run.TimedOut)
+            # 2xx와 3xx는 TLS 연결 뒤 서버가 응답한 것이므로 통과로 본다.
+            $ok = ($code -match '^[23][0-9][0-9]$' -and -not $run.TimedOut)
             $detail = "HTTP $code (포트 $port)"
             if ($run.TimedOut) { $detail = Get-Note $run }
             $sec = $run.Seconds
@@ -311,7 +312,7 @@ try {
         Write-Host '[추가] 차단 호스트 검사 (blocked-host)'
         if (-not $buildOk) {
             Add-Row '--selftest 차단 호스트' 'SKIP' '빌드 실패로 건너뜀' 0
-            Add-Row 'curl -x 프록시 차단 호스트 HTTP 200' 'SKIP' '빌드 실패로 건너뜀' 0
+            Add-Row 'curl -x 프록시 차단 호스트 HTTP 2xx/3xx' 'SKIP' '빌드 실패로 건너뜀' 0
         } else {
             $blockedDir = Join-Path $work 'blocked-host-run'
             New-Item -ItemType Directory -Path $blockedDir -Force | Out-Null
@@ -330,7 +331,7 @@ try {
             Remove-Item -LiteralPath $blockedDir -Recurse -Force -ErrorAction SilentlyContinue
 
             $blocked = Test-ProxyCurl "https://$BlockedHost/" $true
-            Add-Row 'curl -x 프록시 차단 호스트 HTTP 200' (Get-Status $blocked.Ok) $blocked.Detail $blocked.Seconds
+            Add-Row 'curl -x 프록시 차단 호스트 HTTP 2xx/3xx' (Get-Status $blocked.Ok) $blocked.Detail $blocked.Seconds
         }
     }
 } catch {
