@@ -72,6 +72,21 @@ pub enum PopupPolicy {
     Block = 0,
     /// 지금 화면을 그 주소로 바꾼다(기존 동작).
     SameView = 1,
+    /// 모든 프레임의 window.open이 실제 창 없이 '열린 것처럼 보이는 가짜 창'을 돌려준다. 주소는 차단 목록에 남긴다.
+    /// 아직 구현 전이라 Block과 같게 동작한다.
+    FakeOpen = 2,
+}
+
+/// 어떤 프레임의 video 요소 재생 상태 한 건
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoStatus {
+    /// video가 있는 프레임의 주소
+    pub frame_url: String,
+    /// 재생 위치(초)
+    pub current_time: f64,
+    /// 일시정지 여부
+    pub paused: bool,
 }
 
 /// eframe 창 안에 붙인 WebView2 자식 웹뷰 한 개
@@ -312,6 +327,12 @@ impl BrowserView {
         self.navigate(url)
     }
 
+    /// 모든 프레임의 video 재생 상태 보고를 모두 가져온다. 아직 구현 전이라 항상 비어 있다.
+    #[allow(dead_code)]
+    pub fn poll_video_status(&self) -> Vec<VideoStatus> {
+        Vec::new()
+    }
+
     /// 쌓인 단축키·포커스·전체 화면 이벤트를 모두 가져온다.
     pub fn poll_ui_events(&self) -> Vec<UiEvent> {
         self.ui_events.try_iter().collect()
@@ -330,6 +351,8 @@ impl PopupPolicy {
     fn from_u8(value: u8) -> Self {
         if value == PopupPolicy::SameView as u8 {
             PopupPolicy::SameView
+        } else if value == PopupPolicy::FakeOpen as u8 {
+            PopupPolicy::FakeOpen
         } else {
             PopupPolicy::Block
         }
@@ -348,7 +371,7 @@ enum PopupAction {
 /// 정책과 요청 주소로 처리 방식을 정한다. 웹뷰 없이 테스트할 수 있게 순수 함수로 둔다.
 fn decide_popup(policy: PopupPolicy, url: &str) -> PopupAction {
     match policy {
-        PopupPolicy::Block => PopupAction::Block(blocked_label(url)),
+        PopupPolicy::Block | PopupPolicy::FakeOpen => PopupAction::Block(blocked_label(url)),
         PopupPolicy::SameView => PopupAction::SameView(url.to_string()),
     }
 }

@@ -367,6 +367,7 @@ impl App {
             split_sni: AtomicBool::new(saved.split_sni),
             use_doh: AtomicBool::new(saved.use_doh),
             tls_record_split: AtomicBool::new(saved.tls_record_split),
+            block_ads: AtomicBool::new(false),
         });
         // 포트 0은 빈 포트를 고른다. 실제 포트는 프록시 시작 로그에 남는다.
         let (proxy_port, view_error) =
@@ -969,6 +970,7 @@ fn run_proxy_only(port: u16) {
         split_sni: AtomicBool::new(true),
         use_doh: AtomicBool::new(true),
         tls_record_split: AtomicBool::new(true),
+        block_ads: AtomicBool::new(false),
     });
     match proxy::start(port, tls::build_config(), settings, log_tx) {
         Ok((_, handle)) => {

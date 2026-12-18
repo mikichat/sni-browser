@@ -45,6 +45,8 @@ pub struct ProxyConfig {
     pub use_doh: AtomicBool,
     /// 첫 TLS 레코드(ClientHello)를 호스트 이름 안에서 여러 TLS 레코드로 나눈다.
     pub tls_record_split: AtomicBool,
+    /// 광고·팝업 도메인 목록에 있는 호스트로 가는 연결을 거부한다. 아직 구현 전이라 무시된다.
+    pub block_ads: AtomicBool,
 }
 
 /// 127.0.0.1의 `port`(0이면 자동)에서 프록시를 시작한다. 실제 포트와 수락 스레드 핸들을 돌려준다.
@@ -630,6 +632,7 @@ mod tests {
             split_sni: AtomicBool::new(split),
             use_doh: AtomicBool::new(false),
             tls_record_split: AtomicBool::new(record),
+            block_ads: AtomicBool::new(false),
         })
     }
 
@@ -948,6 +951,7 @@ mod tests {
             split_sni: AtomicBool::new(true),
             use_doh: AtomicBool::new(true),
             tls_record_split: AtomicBool::new(true),
+            block_ads: AtomicBool::new(false),
         });
         let (tx, rx) = channel();
         let (port, _h) = start(low_port(), cfg.clone(), settings, tx).unwrap();

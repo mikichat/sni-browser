@@ -662,6 +662,7 @@ fn child_session(cli: &Cli) -> (bool, Fields) {
             split_sni: AtomicBool::new(cli.split),
             use_doh: AtomicBool::new(cli.doh),
             tls_record_split: AtomicBool::new(cli.record),
+            block_ads: AtomicBool::new(false),
         });
         let (log_tx, log_rx) = channel::<String>();
         match proxy::start(0, tls::build_config(), settings, log_tx) {
@@ -1059,6 +1060,7 @@ fn run_handshake(host: &str, cli: &Cli) -> ! {
         split_sni: AtomicBool::new(true),
         use_doh: AtomicBool::new(cli.doh),
         tls_record_split: AtomicBool::new(true),
+        block_ads: AtomicBool::new(false),
     });
     let (log_tx, log_rx) = channel::<String>();
     let port = match proxy::start(0, cfg.clone(), settings.clone(), log_tx) {
