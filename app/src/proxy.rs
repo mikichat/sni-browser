@@ -12,8 +12,7 @@ use std::time::{Duration, Instant};
 use rustls::ClientConfig;
 
 use crate::dns::{self, Source};
-use crate::hello::find_sni;
-use crate::tls::{find_sub, split_plan};
+use crate::tls::{find_sub, first_flight_plan, split_plan};
 
 /// 요청 헤더의 최대 크기.
 const HEAD_LIMIT: usize = 16 * 1024;
@@ -201,8 +200,9 @@ fn tunnel(mut client: TcpStream, target: &str, rest: Vec<u8>, ctx: &Ctx) {
         Err(e) => return ctx.fail(format!("첫 TLS 레코드 읽기 실패: {e}")),
     };
     let split_on = ctx.settings.split_sni.load(Ordering::Relaxed);
-    let (ranges, reason) = plan_split(&first, is_tls, split_on);
-    if let Err(e) = write_pieces(&mut upstream, &first, &ranges) {
+    let record_on = ctx.settings.tls_record_split.load(Ordering::Relaxed);
+    let (bytes, ranges, reason) = plan_first(&first, is_tls, record_on, split_on);
+    if let Err(e) = write_pieces(&mut upstream, &bytes, &ranges) {
         return ctx.fail(format!("업스트림 쓰기 실패: {e}"));
     }
     if !extra.is_empty() {
@@ -214,11 +214,10 @@ fn tunnel(mut client: TcpStream, target: &str, rest: Vec<u8>, ctx: &Ctx) {
         SPLITS.fetch_add(1, Ordering::Relaxed);
     }
     ctx.say(format!(
-        "{host}:{port} → {} ({}), 첫 전송 {}바이트 · {reason} · {}조각",
+        "{host}:{port} → {} ({}), 첫 전송 {}바이트 · {reason}",
         addr.ip(),
         src.label(),
-        first.len(),
-        ranges.len()
+        bytes.len()
     ));
     relay_and_log(client, upstream, ctx);
 }
@@ -395,30 +394,40 @@ fn fill(client: &mut TcpStream, buf: &mut Vec<u8>, n: usize, deadline: Instant) 
     Ok(())
 }
 
-/// 보낼 조각의 구간 목록과 분할 사유(로그용)를 정한다. 조각 경계는 `tls::split_plan`이 정한다.
-fn plan_split(first: &[u8], is_tls: bool, split_on: bool) -> (Vec<Range<usize>>, String) {
+/// 첫 레코드를 실제로 보낼 바이트, TCP 조각 구간, 로그 사유를 정한다. 네트워크를 쓰지 않는 순수 함수다.
+/// TLS가 아니면 한 덩어리로 보낸다. TLS면 `record_on`일 때 레코드를 나누고, `split_on`일 때 그 경계로 조각을 나눈다.
+fn plan_first(
+    first: &[u8],
+    is_tls: bool,
+    record_on: bool,
+    split_on: bool,
+) -> (Vec<u8>, Vec<Range<usize>>, String) {
     if !is_tls {
-        return (split_plan(first, None, false), "TLS 레코드가 아니어서 나누지 않음".into());
+        return (
+            first.to_vec(),
+            split_plan(first, None, false),
+            "TLS 레코드가 아니어서 나누지 않음".into(),
+        );
     }
-    if !split_on {
-        return (split_plan(first, None, false), "분할 설정이 꺼져 있음".into());
-    }
-    let sni = find_sni(first);
-    let ranges = split_plan(first, sni, true);
-    let reason = match sni {
-        Some((at, _)) => format!(
-            "서버 이름 {at}번 위치, 첫 조각에 SNI {}바이트 노출",
-            ranges[0].end.saturating_sub(at)
-        ),
-        None => "서버 이름을 찾지 못해 나누지 않음".into(),
+    let plan = first_flight_plan(first, split_on, record_on);
+    let head = match (split_on, plan.sni) {
+        (false, _) if record_on => "SNI 쪼개기 꺼짐".to_string(),
+        (false, _) => "분할 설정이 꺼져 있음".to_string(),
+        (true, Some((at, _))) => format!("서버 이름 {at}번 위치"),
+        (true, None) => "서버 이름을 찾지 못해 나누지 않음".to_string(),
     };
-    (ranges, reason)
+    let reason = format!(
+        "{head} · TLS 레코드 {}개, TCP 조각 {}개",
+        plan.records,
+        plan.ranges.len()
+    );
+    (plan.bytes, plan.ranges, reason)
 }
 
 /// 구간마다 따로 쓴다. 조각 사이에 `PIECE_GAP`을 쉬어 별도 TCP 세그먼트가 되게 한다.
-fn write_pieces(up: &mut TcpStream, hello: &[u8], ranges: &[Range<usize>]) -> Result<(), String> {
+fn write_pieces(up: &mut TcpStream, bytes: &[u8], ranges: &[Range<usize>]) -> Result<(), String> {
     for (i, r) in ranges.iter().enumerate() {
-        up.write_all(&hello[r.start..r.end])
+        up.write_all(&bytes[r.start..r.end])
             .map_err(|e| format!("업스트림 쓰기 실패: {e}"))?;
         if i + 1 < ranges.len() {
             thread::sleep(PIECE_GAP);
@@ -559,6 +568,7 @@ mod tests {
     use rustls::pki_types::ServerName;
     use rustls::ClientConnection;
 
+    use crate::hello::find_sni;
     use crate::tls::{CHUNK, SNI_HEAD_BYTES};
 
     /// 프록시를 띄우는 테스트끼리 카운터와 스레드 수를 섞지 않도록 한 번에 하나만 돌린다.
@@ -610,11 +620,16 @@ mod tests {
         out
     }
 
+    /// 레코드 분할을 켠 설정(기본값).
     fn settings(split: bool) -> Arc<ProxyConfig> {
+        settings_with(split, true)
+    }
+
+    fn settings_with(split: bool, record: bool) -> Arc<ProxyConfig> {
         Arc::new(ProxyConfig {
             split_sni: AtomicBool::new(split),
             use_doh: AtomicBool::new(false),
-            tls_record_split: AtomicBool::new(true),
+            tls_record_split: AtomicBool::new(record),
         })
     }
 
@@ -690,8 +705,9 @@ mod tests {
         let (sni_at, _) = find_sni(&hello).expect("SNI 위치");
         let (up_port, upstream) = fake_upstream(hello.len());
         let (tx, rx) = channel();
+        // 레코드 분할을 끈 기존 경로: 첫 조각에 SNI 1바이트, 나머지 64바이트 조각.
         let (proxy_port, _h) =
-            start_with_resolver(low_port(), loopback_resolver(), settings(true), tx).unwrap();
+            start_with_resolver(low_port(), loopback_resolver(), settings_with(true, false), tx).unwrap();
 
         let mut c = connect_via(proxy_port, &format!("www.example.test:{up_port}"));
         c.write_all(&hello).unwrap();
@@ -711,14 +727,65 @@ mod tests {
     fn split_plan_cuts_after_one_sni_byte_and_covers_all() {
         let hello = client_hello("www.example.test");
         let (at, _) = find_sni(&hello).unwrap();
-        let (ranges, reason) = plan_split(&hello, true, true);
+        let (bytes, ranges, reason) = plan_first(&hello, true, false, true);
+        assert_eq!(bytes, hello);
         assert_eq!(ranges[0], 0..at + SNI_HEAD_BYTES);
         assert_eq!(ranges.last().unwrap().end, hello.len());
         assert!(ranges.windows(2).all(|w| w[0].end == w[1].start));
         assert!(ranges[1..].iter().all(|r| r.len() <= CHUNK));
         assert!(reason.contains("번 위치"), "{reason}");
-        let (whole, _) = plan_split(&hello, true, false);
+        let (_, whole, _) = plan_first(&hello, true, false, false);
         assert_eq!(whole, vec![0..hello.len()]);
+    }
+
+    #[test]
+    fn plan_first_splits_records_and_tcp_pieces_at_name_boundaries() {
+        let hello = client_hello("www.example.test");
+        let (at, _) = find_sni(&hello).unwrap();
+        let (bytes, ranges, reason) = plan_first(&hello, true, true, true);
+        assert_ne!(bytes, hello, "레코드 분할 뒤에는 바이트가 달라진다");
+        assert!(reason.contains("TLS 레코드 3개, TCP 조각"), "{reason}");
+        assert!(reason.contains(&format!("{at}번 위치")), "{reason}");
+        // 이름 앞, 이름 첫 글자, 그 뒤 순서로 나뉜다.
+        assert_eq!(ranges[0], 0..at);
+        assert_eq!(ranges[1], at..at + 1);
+        assert!(ranges.len() >= 4, "{ranges:?}");
+        assert_eq!(ranges.last().unwrap().end, bytes.len());
+        assert!(ranges.windows(2).all(|w| w[0].end == w[1].start));
+    }
+
+    #[test]
+    fn plan_first_with_split_off_sends_records_at_once() {
+        let hello = client_hello("www.example.test");
+        let (bytes, ranges, reason) = plan_first(&hello, true, true, false);
+        assert_eq!(ranges, vec![0..bytes.len()]);
+        assert!(reason.contains("SNI 쪼개기 꺼짐"), "{reason}");
+        assert!(reason.contains("TLS 레코드 3개, TCP 조각 1개"), "{reason}");
+        let raw = b"GET / HTTP/1.1\r\n\r\n";
+        let (out, raw_ranges, raw_reason) = plan_first(raw, false, true, true);
+        assert_eq!(out, raw.to_vec());
+        assert_eq!(raw_ranges, vec![0..raw.len()]);
+        assert!(raw_reason.contains("TLS 레코드가 아니어서"), "{raw_reason}");
+    }
+
+    /// 레코드 분할 경로로 보낸 ClientHello를 실제 rustls 서버가 끝까지 재조립해 서버 이름을 읽는지 본다.
+    #[test]
+    fn connect_forwards_record_split_hello_to_tls_server() {
+        let _g = serial();
+        let hello = client_hello("www.example.test");
+        let listener = low_listener();
+        let up_port = listener.local_addr().unwrap().port();
+        let upstream = crate::tls::sni_server(listener);
+        let (tx, rx) = channel();
+        let (proxy_port, _h) =
+            start_with_resolver(low_port(), loopback_resolver(), settings(true), tx).unwrap();
+
+        let mut c = connect_via(proxy_port, &format!("www.example.test:{up_port}"));
+        c.write_all(&hello).unwrap();
+
+        assert_eq!(upstream.join().unwrap().as_deref(), Some("www.example.test"));
+        let summary = wait_log(&rx, "TLS 레코드");
+        assert!(summary.contains("TLS 레코드 3개, TCP 조각"), "{summary}");
     }
 
     #[test]
