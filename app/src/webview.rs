@@ -101,6 +101,8 @@ pub struct BrowserView {
     pending_urls: Receiver<String>,
     // 차단한 새 창 요청의 주소. 주소가 없던 요청은 '(빈 주소)'로 들어온다. poll_blocked_popups로 받는다.
     blocked_urls: Receiver<String>,
+    // 모든 프레임이 보고한 video 재생 상태. poll_video_status로 받는다.
+    video_status: Receiver<VideoStatus>,
     // 새 창 요청 처리 방식. 핸들러가 요청마다 읽고, set_popup_policy가 바꾼다.
     popup_policy: Arc<AtomicU8>,
     // 이벤트가 오면 다시 그리도록 등록하는 egui Context. set_repaint_context로 넣는다.
@@ -108,9 +110,11 @@ pub struct BrowserView {
 }
 
 impl BrowserView {
-    /// `parent` 창 안에 웹뷰를 만들고 `url`을 연다.
+    /// `parent` 창 안에 웹뷰를 만들고 `url`을 연다. 팝업 정책은 Block으로 시작한다.
     /// `proxy_port`가 있으면 127.0.0.1의 그 HTTP 프록시로 연결한다.
     /// `rect`는 egui 논리 좌표이고, `pixels_per_point`로 물리 픽셀로 바꾼다.
+    /// 예제에서 쓰는 기존 생성자라 앱 바이너리에서는 호출하지 않는다.
+    #[allow(dead_code)]
     pub fn new(
         parent: &impl HasWindowHandle,
         url: &str,
@@ -118,12 +122,26 @@ impl BrowserView {
         rect: egui::Rect,
         pixels_per_point: f32,
     ) -> Result<Self, String> {
+        Self::new_with_policy(parent, url, proxy_port, rect, pixels_per_point, PopupPolicy::Block)
+    }
+
+    /// `new`와 같지만 처음부터 `initial_policy`로 동작한다. 초기화 스크립트에 이 값이 박혀 첫 페이지와
+    /// 모든 프레임에 앱 시작 정책이 바로 적용된다.
+    pub fn new_with_policy(
+        parent: &impl HasWindowHandle,
+        url: &str,
+        proxy_port: Option<u16>,
+        rect: egui::Rect,
+        pixels_per_point: f32,
+        initial_policy: PopupPolicy,
+    ) -> Result<Self, String> {
         let mut web_context = WebContext::new(Some(user_data_dir()?));
         let (event_tx, events) = channel::<WebEvent>();
         let (url_tx, pending_urls) = channel::<String>();
         let (blocked_tx, blocked_urls) = channel::<String>();
         let (ui_tx, ui_events) = channel::<UiEvent>();
-        let popup_policy = Arc::new(AtomicU8::new(PopupPolicy::Block as u8));
+        let (video_tx, video_status) = channel::<VideoStatus>();
+        let popup_policy = Arc::new(AtomicU8::new(initial_policy as u8));
         let repaint: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
         // 마지막으로 보낸 주소와 제목. 모든 경로의 이벤트가 여기서 중복을 거른다.
         let sent = Rc::new(RefCell::new(Sent::default()));
@@ -153,7 +171,7 @@ impl BrowserView {
             .with_url(url)
             .with_bounds(to_wry_rect(rect, pixels_per_point))
             .with_additional_browser_args(browser_args(proxy_port))
-            .with_initialization_script(init_script())
+            .with_initialization_script(init_script(initial_policy))
             .with_on_page_load_handler({
                 let notify = notify.clone();
                 move |event, page_url| match event {
@@ -171,14 +189,22 @@ impl BrowserView {
             .with_ipc_handler({
                 let notify = notify.clone();
                 let wake = wake.clone();
+                let blocked_tx = blocked_tx.clone();
                 move |request| {
                     let body = request.body();
-                    // 주소·제목 메시지는 웹 이벤트로, 단축키·포커스·전체 화면 메시지는 조작 이벤트로 보낸다.
+                    // 주소·제목 메시지는 웹 이벤트로, 단축키·포커스·전체 화면은 조작 이벤트로 보낸다.
+                    // 가짜 window.open 호출은 차단 목록으로, video 재생 상태는 영상 상태 목록으로 보낸다.
                     if let Some(event) = parse_ipc_message(body) {
                         notify(event);
                     } else if let Some(event) = parse_ui_message(body) {
                         // 수신 측이 이미 사라졌다면 이벤트를 버린다.
                         let _ = ui_tx.send(event);
+                        wake();
+                    } else if let Some(label) = parse_popup_message(body) {
+                        let _ = blocked_tx.send(label);
+                        wake();
+                    } else if let Some(status) = parse_video_message(body) {
+                        let _ = video_tx.send(status);
                         wake();
                     }
                 }
@@ -221,6 +247,7 @@ impl BrowserView {
             ui_events,
             pending_urls,
             blocked_urls,
+            video_status,
             popup_policy,
             repaint,
         })
@@ -300,19 +327,35 @@ impl BrowserView {
     }
 
     /// 쌓인 이벤트를 모두 가져온다. 새 창 요청은 여기서 같은 웹뷰의 탐색으로 처리한다.
+    /// 페이지 로드 이벤트가 있으면 지금 정책을 최상위 문서와 모든 프레임에 다시 심는다.
     pub fn poll_events(&self) -> Vec<WebEvent> {
         while let Ok(url) = self.pending_urls.try_recv() {
             if let Err(e) = self.webview.load_url(&url) {
                 eprintln!("새 창 요청을 같은 웹뷰에서 여는 데 실패했다: {e}");
             }
         }
-        self.events.try_iter().collect()
+        let events: Vec<WebEvent> = self.events.try_iter().collect();
+        if events
+            .iter()
+            .any(|e| matches!(e, WebEvent::LoadStarted | WebEvent::LoadFinished))
+        {
+            self.apply_popup_policy_now();
+        }
+        events
     }
 
-    /// 새 창 요청 처리 방식을 바꾼다. 바꾼 뒤 들어오는 요청부터 적용된다.
+    /// 새 창 요청 처리 방식을 바꾼다. 새 창 핸들러에는 바로, 각 프레임의 window.open 스크립트에는
+    /// 다음 최상위 페이지 로드부터 적용된다(로드 이벤트 때 `apply_popup_policy_now`가 심는다).
     #[allow(dead_code)]
     pub fn set_popup_policy(&self, policy: PopupPolicy) {
         self.popup_policy.store(policy as u8, Ordering::Relaxed);
+    }
+
+    /// 지금 정책을 최상위 문서에 심는다. 초기화 스크립트가 만든 함수가 하위 프레임 전체에 다시 알린다.
+    fn apply_popup_policy_now(&self) {
+        let policy = self.popup_policy.load(Ordering::Relaxed);
+        let js = format!("window.__sniSetPopupPolicy && window.__sniSetPopupPolicy({policy})");
+        let _ = self.webview.evaluate_script(&js);
     }
 
     /// 차단된 새 창 요청 주소를 모두 가져온다. 쌓인 것이 없으면 빈 목록이다.
@@ -327,10 +370,10 @@ impl BrowserView {
         self.navigate(url)
     }
 
-    /// 모든 프레임의 video 재생 상태 보고를 모두 가져온다. 아직 구현 전이라 항상 비어 있다.
+    /// 모든 프레임의 video 재생 상태 보고를 모두 가져온다. 보고가 없으면 빈 목록이다.
     #[allow(dead_code)]
     pub fn poll_video_status(&self) -> Vec<VideoStatus> {
-        Vec::new()
+        self.video_status.try_iter().collect()
     }
 
     /// 쌓인 단축키·포커스·전체 화면 이벤트를 모두 가져온다.
@@ -401,16 +444,24 @@ fn dedupe(sent: &mut Sent, event: WebEvent) -> Option<WebEvent> {
     Some(event)
 }
 
-/// 페이지 문서에 주입하는 스크립트. SPA의 주소 변경과 제목 변경, 단축키, 포커스, 전체 화면 전환을 `window.ipc`로 보낸다.
-fn init_script() -> &'static str {
-    r#"
+/// 페이지 문서에 주입하는 스크립트. Windows의 wry 초기화 스크립트는 최상위 프레임과 모든 하위 프레임에 들어간다.
+/// SPA의 주소 변경과 제목 변경, 단축키, 포커스, 전체 화면 전환을 `window.ipc`로 보내고,
+/// 모든 프레임에서 window.open을 감싸 FakeOpen 정책이면 가짜 창을 돌려주며,
+/// video 요소의 재생 상태(play/pause/timeupdate 2초 간격)를 `t:'video'` 메시지로 보낸다.
+/// `initial_policy`는 스크립트를 만들 때 박히는 기본 정책이다. 앱은 문서가 로드될 때 최상위 프레임의
+/// `window.__sniSetPopupPolicy`를 불러 정책을 다시 심고, 그 함수가 모든 프레임에 알린다.
+fn init_script(initial_policy: PopupPolicy) -> String {
+    r##"
 (function () {
-  // 최상위 프레임만 주소와 제목을 앱에 보낸다. 하위 프레임(iframe)의 키·포커스·누름·전체 화면 메시지는
+  // 최상위 프레임만 주소와 제목을 앱에 보낸다. 하위 프레임(iframe)의 키·포커스·누름·전체 화면·팝업·영상 메시지는
   // 부모 프레임으로 올려 보내고, 최상위 프레임이 window.ipc로 앱에 전한다.
   var isTop = window.top === window;
   var BRIDGE = 'sni-frame';
   // 하위 프레임에서 올라올 수 있는 메시지 종류. 주소와 제목은 최상위 프레임만 보내므로 막는다.
-  var RELAYED = ['key', 'focus', 'press', 'fullscreen'];
+  var RELAYED = ['key', 'focus', 'press', 'fullscreen', 'popup', 'video'];
+  // 팝업 정책 값. 0=차단, 1=같은 화면, 2=가짜 열기.
+  var POLICY_FAKE = 2;
+  var popupPolicy = __SNI_INITIAL_POLICY__;
 
   function send(message) {
     // IPC 실패가 페이지 스크립트를 깨지 않게 한다.
@@ -423,13 +474,257 @@ fn init_script() -> &'static str {
     } catch (e) {}
   }
 
+  // 팝업 정책을 하위 프레임 전체에 알린다. 받은 프레임은 자기 자식들에게 다시 전달한다.
+  function forwardPolicy(p) {
+    try {
+      for (var i = 0; i < window.frames.length; i++) {
+        window.frames[i].postMessage({ sni: BRIDGE, msg: { t: 'policy', p: p } }, '*');
+      }
+    } catch (e) {}
+  }
+
+  if (isTop) {
+    // 앱이 문서 로드 때 evaluate_script로 부른다.
+    window.__sniSetPopupPolicy = function (p) {
+      if (typeof p !== 'number') return;
+      popupPolicy = p;
+      forwardPolicy(p);
+    };
+  } else {
+    // 최상위 프레임에 지금 정책을 묻는다. 답은 아래 message 리스너가 받는다.
+    try {
+      window.top.postMessage({ sni: BRIDGE, msg: { t: 'policy-query' } }, '*');
+    } catch (e) {}
+  }
+
   // 하위 프레임이 보낸 메시지를 한 단계 위로 올린다. 최상위 프레임에서는 앱으로 보낸다.
+  // 팝업 정책 메시지는 앱으로 올리지 않고 각 프레임이 자기 정책만 바꾼 뒤 자식에게 전달한다.
   window.addEventListener('message', function (e) {
     var d = e.data;
     if (!d || d.sni !== BRIDGE || !d.msg || e.source === window) return;
-    if (RELAYED.indexOf(d.msg.t) < 0) return;
-    send(d.msg);
+    var m = d.msg;
+    if (m.t === 'policy') {
+      if (typeof m.p === 'number') {
+        popupPolicy = m.p;
+        forwardPolicy(m.p);
+      }
+      return;
+    }
+    if (m.t === 'policy-query') {
+      if (isTop) {
+        try {
+          e.source.postMessage({ sni: BRIDGE, msg: { t: 'policy', p: popupPolicy } }, '*');
+        } catch (err) {}
+      }
+      return;
+    }
+    if (RELAYED.indexOf(m.t) < 0) return;
+    send(m);
   });
+
+  function fakeElement() {
+    return {
+      style: {},
+      innerHTML: '',
+      textContent: '',
+      setAttribute: function () {},
+      getAttribute: function () { return null; },
+      appendChild: function (c) { return c; },
+      removeChild: function (c) { return c; },
+      insertBefore: function (c) { return c; },
+      addEventListener: function () {},
+      removeEventListener: function () {},
+      click: function () {},
+      focus: function () {},
+      remove: function () {}
+    };
+  }
+
+  // 가짜 창: 실제 창을 만들지 않고 광고 스크립트가 기대하는 속성과 메서드만 흉내 낸다.
+  function makeFakeWindow(url, name) {
+    var loc = {
+      href: url,
+      assign: function (u) { try { loc.href = String(u); } catch (e) {} },
+      replace: function (u) { try { loc.href = String(u); } catch (e) {} },
+      reload: function () {},
+      toString: function () { return loc.href; }
+    };
+    var body = fakeElement();
+    var doc = {
+      write: function () {},
+      writeln: function () {},
+      open: function () { return doc; },
+      close: function () {},
+      body: body,
+      documentElement: fakeElement(),
+      head: fakeElement(),
+      title: '',
+      readyState: 'complete',
+      location: loc,
+      createElement: function () { return fakeElement(); },
+      createTextNode: function (t) { return { nodeValue: String(t) }; },
+      getElementById: function () { return null; },
+      getElementsByTagName: function () { return []; },
+      getElementsByClassName: function () { return []; },
+      querySelector: function () { return null; },
+      querySelectorAll: function () { return []; },
+      addEventListener: function () {},
+      removeEventListener: function () {}
+    };
+    var noop = function () {};
+    var target = {
+      closed: false,
+      opener: null,
+      name: (name === undefined || name === null) ? '' : String(name),
+      location: loc,
+      document: doc,
+      innerWidth: 0,
+      innerHeight: 0,
+      outerWidth: 0,
+      outerHeight: 0,
+      screenX: 0,
+      screenY: 0,
+      pageXOffset: 0,
+      pageYOffset: 0,
+      scrollX: 0,
+      scrollY: 0,
+      status: '',
+      length: 0,
+      frames: [],
+      focus: noop,
+      blur: noop,
+      close: function () { target.closed = true; },
+      postMessage: noop,
+      moveTo: noop,
+      moveBy: noop,
+      resizeTo: noop,
+      resizeBy: noop,
+      scrollTo: noop,
+      scrollBy: noop,
+      scroll: noop,
+      print: noop,
+      stop: noop,
+      alert: noop,
+      confirm: function () { return false; },
+      prompt: function () { return null; },
+      addEventListener: noop,
+      removeEventListener: noop,
+      dispatchEvent: function () { return false; },
+      attachEvent: noop,
+      detachEvent: noop,
+      setTimeout: function () { return 0; },
+      clearTimeout: noop,
+      setInterval: function () { return 0; },
+      clearInterval: noop,
+      requestAnimationFrame: function () { return 0; },
+      cancelAnimationFrame: noop,
+      open: function () { return null; },
+      history: { back: noop, forward: noop, go: noop, pushState: noop, replaceState: noop },
+      navigator: { userAgent: 'Mozilla/5.0', platform: '', language: 'ko-KR' },
+      screen: { width: 0, height: 0, availWidth: 0, availHeight: 0 }
+    };
+    target.self = target;
+    target.window = target;
+    target.top = target;
+    target.parent = target;
+    // 모르는 속성을 읽어도 예외가 나지 않게 Proxy로 감싼다. location에 문자열을 넣는 대입도 받아 준다.
+    return new Proxy(target, {
+      get: function (t, prop) {
+        if (prop === 'location') return loc;
+        return t[prop];
+      },
+      set: function (t, prop, value) {
+        if (prop === 'location') {
+          if (typeof value === 'string') loc.href = value;
+          else if (value && value.href !== undefined) loc.href = String(value.href);
+          return true;
+        }
+        t[prop] = value;
+        return true;
+      },
+      has: function (t, prop) {
+        return prop in t || prop === 'location';
+      }
+    });
+  }
+
+  // window.open을 모든 프레임에서 감싼다. FakeOpen일 때만 가짜 창을 돌려주고, 그 밖에는 원래 동작(새 창 핸들러)에 맡긴다.
+  var nativeOpen = window.open;
+  try {
+    window.open = function (url, name) {
+      if (popupPolicy === POLICY_FAKE) {
+        var target = '';
+        try {
+          target = (url === undefined || url === null) ? '' : String(url);
+        } catch (e) {
+          target = '';
+        }
+        try { send({ t: 'popup', url: target }); } catch (e) {}
+        try { return makeFakeWindow(target, name); } catch (e) { return null; }
+      }
+      return nativeOpen.apply(window, arguments);
+    };
+  } catch (e) {}
+
+  // video 재생 상태를 앱에 보낸다. timeupdate는 video마다 2초에 한 번만 보낸다.
+  var watched = typeof WeakSet === 'function' ? new WeakSet() : null;
+  var VIDEO_INTERVAL_MS = 2000;
+  function sendVideo(v) {
+    try {
+      var t = Number(v.currentTime);
+      if (!isFinite(t)) t = 0;
+      send({
+        t: 'video',
+        frame_url: String(location.href || ''),
+        current_time: t.toFixed(3),
+        paused: v.paused ? '1' : '0'
+      });
+    } catch (e) {}
+  }
+  function watchVideo(v) {
+    if (!v) return;
+    if (watched) {
+      if (watched.has(v)) return;
+      watched.add(v);
+    } else {
+      if (v.__sniVideoWatched) return;
+      v.__sniVideoWatched = true;
+    }
+    var last = 0;
+    function report() {
+      last = Date.now();
+      sendVideo(v);
+    }
+    v.addEventListener('play', report);
+    v.addEventListener('pause', report);
+    v.addEventListener('timeupdate', function () {
+      var now = Date.now();
+      if (now - last >= VIDEO_INTERVAL_MS) report();
+    });
+  }
+  function scanVideos(root) {
+    try {
+      if (!root || !root.querySelectorAll) return;
+      if (root.tagName === 'VIDEO') watchVideo(root);
+      var list = root.querySelectorAll('video');
+      for (var i = 0; i < list.length; i++) watchVideo(list[i]);
+    } catch (e) {}
+  }
+  scanVideos(document);
+  try {
+    new MutationObserver(function (muts) {
+      for (var i = 0; i < muts.length; i++) {
+        var added = muts[i].addedNodes;
+        for (var j = 0; j < added.length; j++) {
+          var n = added[j];
+          if (n && n.nodeType === 1) scanVideos(n);
+        }
+      }
+    }).observe(document, { childList: true, subtree: true });
+  } catch (e) {}
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', function () { scanVideos(document); });
+  }
 
   function sendUrl() {
     send({ t: 'url', href: location.href });
@@ -496,7 +791,8 @@ fn init_script() -> &'static str {
     send({ t: 'fullscreen', on: document.fullscreenElement ? '1' : '0' });
   });
 })();
-"#
+"##
+    .replace("__SNI_INITIAL_POLICY__", &(initial_policy as u8).to_string())
 }
 
 /// 평평한 JSON 객체에서 키에 해당하는 문자열 값을 찾는다.
@@ -526,6 +822,36 @@ fn parse_ui_message(body: &str) -> Option<UiEvent> {
         "fullscreen" => Some(UiEvent::Fullscreen(field(&fields, "on")? == "1")),
         _ => None,
     }
+}
+
+/// 초기화 스크립트가 보낸 가짜 팝업 열기 메시지(`{t:'popup', url:...}`)를 차단 목록 항목으로 바꾼다.
+/// 실제 창을 열지 않았으므로 '가짜 열기: ' 접두사를 붙여 구분한다.
+fn parse_popup_message(body: &str) -> Option<String> {
+    let fields = parse_flat_object(body)?;
+    if field(&fields, "t")? != "popup" {
+        return None;
+    }
+    let url = field(&fields, "url").unwrap_or_default();
+    Some(format!("가짜 열기: {}", blocked_label(&url)))
+}
+
+/// 초기화 스크립트가 보낸 video 재생 상태 메시지를 VideoStatus로 바꾼다.
+/// 시간이 숫자가 아니거나 무한값이면 None이다.
+fn parse_video_message(body: &str) -> Option<VideoStatus> {
+    let fields = parse_flat_object(body)?;
+    if field(&fields, "t")? != "video" {
+        return None;
+    }
+    let frame_url = field(&fields, "frame_url")?;
+    let time: f64 = field(&fields, "current_time")?.parse().ok()?;
+    if !time.is_finite() {
+        return None;
+    }
+    Some(VideoStatus {
+        frame_url,
+        current_time: time,
+        paused: field(&fields, "paused")? == "1",
+    })
 }
 
 /// 초기화 스크립트가 만든 키 조합(`Ctrl+l`, `Alt+ArrowLeft` 등)을 단축키로 바꾼다. 다른 조합이면 None이다.
@@ -722,7 +1048,7 @@ mod tests {
 
     #[test]
     fn init_script_hooks_spa_navigation_and_title() {
-        let script = init_script();
+        let script = init_script(PopupPolicy::Block);
         for needle in [
             "history.pushState",
             "history.replaceState",
@@ -791,7 +1117,7 @@ mod tests {
 
     #[test]
     fn init_script_sends_shortcuts_focus_and_fullscreen() {
-        let script = init_script();
+        let script = init_script(PopupPolicy::Block);
         for needle in [
             "'keydown'",
             "t: 'key'",
@@ -808,11 +1134,11 @@ mod tests {
     #[test]
     fn init_script_relays_subframe_messages_to_top() {
         // 하위 프레임은 부모로 올리고, 최상위 프레임이 앱에 보낸다. 주소와 제목은 올리지 않는다.
-        let script = init_script();
+        let script = init_script(PopupPolicy::Block);
         for needle in [
             "window.parent.postMessage({ sni: BRIDGE, msg: message }, '*')",
             "addEventListener('message'",
-            "RELAYED = ['key', 'focus', 'press', 'fullscreen']",
+            "RELAYED = ['key', 'focus', 'press', 'fullscreen', 'popup', 'video']",
         ] {
             assert!(script.contains(needle), "스크립트에 {needle}가 없다");
         }
@@ -920,6 +1246,10 @@ mod tests {
             PopupPolicy::from_u8(PopupPolicy::SameView as u8),
             PopupPolicy::SameView
         );
+        assert_eq!(
+            PopupPolicy::from_u8(PopupPolicy::FakeOpen as u8),
+            PopupPolicy::FakeOpen
+        );
         // 모르는 값은 안전한 쪽인 Block이다.
         assert_eq!(PopupPolicy::from_u8(7), PopupPolicy::Block);
     }
@@ -949,6 +1279,105 @@ mod tests {
                 "주소 {url:?}"
             );
         }
+    }
+
+    #[test]
+    fn init_script_embeds_initial_policy_and_fake_window_open() {
+        assert!(init_script(PopupPolicy::Block).contains("var popupPolicy = 0;"));
+        assert!(init_script(PopupPolicy::SameView).contains("var popupPolicy = 1;"));
+        let script = init_script(PopupPolicy::FakeOpen);
+        assert!(script.contains("var popupPolicy = 2;"));
+        assert!(!script.contains("__SNI_INITIAL_POLICY__"));
+        for needle in [
+            "function makeFakeWindow(",
+            "new Proxy(target",
+            "window.open = function",
+            "t: 'popup'",
+            "window.__sniSetPopupPolicy",
+            "t: 'policy-query'",
+            "POLICY_FAKE",
+            "target.closed = true",
+            "loc.href",
+            "document: doc",
+            "opener: null",
+            "postMessage: noop",
+            "moveTo: noop",
+            "resizeTo: noop",
+            "t: 'video'",
+            "frame_url: String(location.href",
+            "current_time: t.toFixed(3)",
+            "addEventListener('play', report)",
+            "addEventListener('pause', report)",
+            "addEventListener('timeupdate'",
+            "VIDEO_INTERVAL_MS = 2000",
+        ] {
+            assert!(script.contains(needle), "스크립트에 {needle}가 없다");
+        }
+    }
+
+    #[test]
+    fn parse_fake_popup_message_labels_call() {
+        assert_eq!(
+            parse_popup_message(r#"{"t":"popup","url":"https://example.com/ad"}"#),
+            Some("가짜 열기: https://example.com/ad".to_string())
+        );
+        assert_eq!(
+            parse_popup_message(r#"{"t":"popup","url":""}"#),
+            Some("가짜 열기: (빈 주소)".to_string())
+        );
+        assert_eq!(
+            parse_popup_message(r#"{"t":"popup","url":"about:blank"}"#),
+            Some("가짜 열기: (빈 주소)".to_string())
+        );
+        // 다른 메시지 종류는 가짜 팝업이 아니다.
+        assert_eq!(parse_popup_message(r#"{"t":"url","href":"https://a/"}"#), None);
+    }
+
+    #[test]
+    fn parse_video_status_messages() {
+        assert_eq!(
+            parse_video_message(
+                r#"{"t":"video","frame_url":"https://player.example/embed","current_time":"12.345","paused":"0"}"#
+            ),
+            Some(VideoStatus {
+                frame_url: "https://player.example/embed".to_string(),
+                current_time: 12.345,
+                paused: false,
+            })
+        );
+        assert_eq!(
+            parse_video_message(
+                r#"{"t":"video","frame_url":"https://a/","current_time":"0.000","paused":"1"}"#
+            ),
+            Some(VideoStatus {
+                frame_url: "https://a/".to_string(),
+                current_time: 0.0,
+                paused: true,
+            })
+        );
+        // 시간이 숫자가 아니거나 무한값이거나 항목이 빠지면 버린다.
+        assert_eq!(
+            parse_video_message(r#"{"t":"video","frame_url":"https://a/","current_time":"abc","paused":"0"}"#),
+            None
+        );
+        assert_eq!(
+            parse_video_message(r#"{"t":"video","frame_url":"https://a/","current_time":"NaN","paused":"0"}"#),
+            None
+        );
+        assert_eq!(
+            parse_video_message(r#"{"t":"video","frame_url":"https://a/","paused":"0"}"#),
+            None
+        );
+        assert_eq!(parse_video_message(r#"{"t":"url","href":"https://a/"}"#), None);
+    }
+
+    #[test]
+    fn fake_open_new_window_handler_blocks_and_records_target_blank() {
+        // target=_blank 링크·폼은 JS 래퍼를 거치지 않고 새 창 핸들러로 오므로 FakeOpen도 Deny로 막는다.
+        assert_eq!(
+            decide_popup(PopupPolicy::FakeOpen, "https://example.com/blank"),
+            PopupAction::Block("https://example.com/blank".to_string())
+        );
     }
 
     #[test]
