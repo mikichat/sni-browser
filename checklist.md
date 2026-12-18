@@ -65,6 +65,17 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 - [ ] proxy 테스트 connect_forwards의 첫 읽기 크기 검사가 타이밍에 의존
 - [ ] tls.rs build_config의 deprecated 허용(근본 해결은 aws_lc_rs 전환)
 
-## 라운드 5 이후
+## 라운드 5 — TLS 레코드 분할 (워커 5개)
+
+배경: SNI 기반 차단 사이트 하나가 현재 TCP 분할로는 연결 리셋(10054)이 난다. 같은 IP에 다른 SNI는 통과한다.
+완료 기준: 차단 호스트에 앱 프록시로 TLS 핸드셰이크와 HTTP 응답 성공, 유튜브 재생 회귀 없음.
+
+- [ ] W1 tls.rs/hello.rs/proxy.rs: fragment_hello_records 구현, 프록시·selftest 적용
+- [ ] W2 examples/dpi_probe.rs: 전략별 실측 도구
+- [ ] W3 main.rs/webview.rs: 'TLS 레코드 분할' 체크박스, settings.json 저장
+- [ ] W4 play_check --no-tlsrec/--handshake-only, verify.ps1 -BlockedHost
+- [ ] W5 README/app/CLAUDE.md, 버전 0.2.0
+
+## 라운드 6 이후
 
 - [ ] 실사용 테스트에서 나온 문제 수정 (라운드마다 추가)
