@@ -2,7 +2,7 @@
 //
 // 사용법: play_check <url>... [--urls-file 파일] [--proxy] [--no-split] [--no-doh] [--no-tlsrec]
 //                    [--compare] [--seek] [--play-secs N] [--timeout-secs N]
-//                    [--popup-policy fake|block|same|background] [--click <선택자> [--click-count N] [--click-interval-ms M] [--click-until-play]]
+//                    [--popup-policy fake|block|same|background] [--click <선택자> [--click-count N] [--click-interval-ms M] [--click-until-play | --first-click]]
 //         play_check --handshake-only <호스트>
 //   <url>             검사할 주소. 여러 개를 나열할 수 있다.
 //   --urls-file       주소를 한 줄에 하나씩 적은 파일. 빈 줄과 #으로 시작하는 줄은 건너뛴다.
@@ -19,6 +19,7 @@
 //   --click           로드가 끝나면 최상위 문서의 선택자 요소를 element.click()으로 누른다. 클릭 전후 최상위 주소가 바뀌면 NAV_CHANGED를 낸다.
 //   --click-count     클릭 횟수(기본 1). --click-interval-ms는 클릭 간격(기본 1000ms)이다. 클릭 뒤에도 영상 상태를 계속 본다.
 //   --click-until-play  재생이 시작될 때까지만 클릭한다(--click과 함께 쓴다). 최상위와 모든 프레임의 영상 상태로 재생 시작을 보고, 시작 때까지 보낸 클릭 수를 PLAY_AFTER_CLICKS=n으로 낸다. 이 모드에서는 판정기가 멈춘 최상위 영상을 직접 재생하지 않는다. 0이면 클릭 없이 이미 재생 중이었다.
+//   --first-click     클릭을 딱 한 번만 보낸다(--click과 함께 쓴다. --click-until-play, --click-count와는 함께 쓸 수 없다). 클릭은 선택자 요소 가운데에서 맨 위에 있는 요소에 보낸다. 가림막이 있으면 가림막이 받는다. 재생이 그 클릭으로 시작돼야 PLAY_OK다. 클릭 전에 이미 재생 중이었으면 PLAY_FAIL이다. PLAY_AFTER_CLICKS는 1 또는 0(클릭 전 재생), 시작하지 못하면 none이다.
 //   영상은 최상위 문서의 video뿐 아니라 모든 프레임의 보고(BrowserView::poll_video_status)로도 판정한다. 프레임 판정은 호스트만 보여 준다.
 //
 // 창 이벤트 루프는 프로세스당 한 번만 만들 수 있어서 URL마다 자식 프로세스(--child --result-file <파일>)를 띄운다.
@@ -131,6 +132,8 @@ struct Cli {
     click_interval_ms: u64,
     /// --click-until-play. 재생이 시작될 때까지만 클릭한다.
     click_until_play: bool,
+    /// --first-click. 클릭을 한 번만 보내고, 그 클릭으로 재생이 시작돼야 통과한다.
+    first_click: bool,
 }
 
 impl Cli {
@@ -177,6 +180,7 @@ fn parse_args() -> Result<Cli, String> {
         click_count: DEFAULT_CLICK_COUNT,
         click_interval_ms: DEFAULT_CLICK_INTERVAL_MS,
         click_until_play: false,
+        first_click: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -187,6 +191,7 @@ fn parse_args() -> Result<Cli, String> {
             }
             "--click" => cli.click = Some(next_value(&mut it, "--click")?),
             "--click-until-play" => cli.click_until_play = true,
+            "--first-click" => cli.first_click = true,
             "--click-count" => {
                 let v = next_value(&mut it, "--click-count")?;
                 cli.click_count = v
@@ -242,6 +247,15 @@ fn parse_args() -> Result<Cli, String> {
     }
     if cli.click_until_play && cli.click.is_none() {
         return Err("--click-until-play는 --click과 함께 써야 한다".into());
+    }
+    if cli.first_click && cli.click.is_none() {
+        return Err("--first-click은 --click과 함께 써야 한다".into());
+    }
+    if cli.first_click && cli.click_until_play {
+        return Err("--first-click과 --click-until-play는 함께 쓸 수 없다".into());
+    }
+    if cli.first_click && cli.click_count != DEFAULT_CLICK_COUNT {
+        return Err("--first-click은 클릭을 한 번만 보낸다. --click-count와 함께 쓸 수 없다".into());
     }
     Ok(cli)
 }
@@ -351,7 +365,15 @@ fn click_js(selector: &str) -> String {
     )
 }
 
-/// 영상 상태 JS를 만든다. force_play가 true면 멈춘 최상위 영상을 재생한다. --click-until-play에서는 false로 둔다.
+/// --first-click용 클릭 JS. 선택자 요소 가운데에서 맨 위에 보이는 요소를 찾아 누른다. 그 요소가 선택자 요소나 그 자식이 아니면(가림막 등) 누르고 covered:<태그>를 낸다.
+fn first_click_js(selector: &str) -> String {
+    format!(
+        "(() => {{ try {{ const el = document.querySelector({sel}); if (!el) return 'missing'; el.scrollIntoView({{block: 'center', inline: 'center'}}); const r = el.getBoundingClientRect(); const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); if (!top || top === el || el.contains(top)) {{ el.click(); return 'ok'; }} top.click(); return 'covered:' + top.tagName.toLowerCase(); }} catch (e) {{ return 'bad-selector'; }} }})()",
+        sel = jstr(selector)
+    )
+}
+
+/// 영상 상태 JS를 만든다. force_play가 true면 멈춘 최상위 영상을 재생한다. --click-until-play와 --first-click에서는 false로 둔다.
 fn probe_js(force_play: bool) -> String {
     PROBE_JS.replace("__FORCE_PLAY__", if force_play { "true" } else { "false" })
 }
@@ -423,11 +445,13 @@ struct Outcome {
 }
 
 /// --click 설정. 선택자 요소를 total번 interval 간격으로 클릭한다. until_play면 재생이 시작되는 순간 멈춘다.
+/// first_click이면 total은 1이고, 클릭은 맨 위 요소에 보내며 그 클릭으로 재생이 시작돼야 통과한다.
 struct ClickPlan {
     selector: String,
     total: u32,
     interval: Duration,
     until_play: bool,
+    first_click: bool,
 }
 
 /// 판정 한 번을 담당하는 앱. 웹뷰, 측정 결과 채널, 판정 상태를 든다.
@@ -536,6 +560,11 @@ impl Check {
 
     /// 재생 확인을 통과했다. detail은 근거(최상위 t 또는 프레임 호스트)다. 탐색 옵션이 없으면 끝내고, 있으면 길이의 절반으로 옮긴다.
     fn play_passed(&mut self, ctx: &egui::Context, detail: String) {
+        if let Some(reason) = self.first_click_violation() {
+            self.play = Some(Step { ok: false, detail: reason });
+            self.finish(ctx, None);
+            return;
+        }
         self.play = Some(Step { ok: true, detail });
         if !self.seek_on {
             self.finish(ctx, None);
@@ -638,7 +667,7 @@ impl Check {
         let Some(plan) = self.click.as_ref() else {
             return;
         };
-        if !more_clicks_allowed(self.clicks_sent, plan.total, self.started_clicks, plan.until_play) {
+        if !more_clicks_allowed(self.clicks_sent, plan.total, self.started_clicks, plan.until_play || plan.first_click) {
             return;
         }
         if !self.load_done && self.started.elapsed() < CLICK_START_FALLBACK {
@@ -647,7 +676,11 @@ impl Check {
         if self.last_click.map_or(false, |t| t.elapsed() < plan.interval) {
             return;
         }
-        let js = click_js(&plan.selector);
+        let js = if plan.first_click {
+            first_click_js(&plan.selector)
+        } else {
+            click_js(&plan.selector)
+        };
         let total = plan.total;
         if self.clicks_sent == 0 {
             self.nav_base = Some(self.url.clone());
@@ -674,14 +707,24 @@ impl Check {
         }
     }
 
-    /// --click-until-play 설정 여부
-    fn until_play(&self) -> bool {
-        self.click.as_ref().map_or(false, |p| p.until_play)
+    /// 재생이 시작되면 클릭을 멈추는 모드인지(--click-until-play 또는 --first-click)
+    fn stops_on_play(&self) -> bool {
+        self.click.as_ref().map_or(false, |p| p.until_play || p.first_click)
     }
 
-    /// --click-until-play에서 재생 시작을 본다. 최상위 재생 위치가 0보다 커졌거나 어떤 프레임의 영상이 재생 중이면, 그때까지 보낸 클릭 수를 기록한다.
+    /// --first-click에서 재생이 첫 클릭 뒤에 시작됐는지 본다. 클릭 전에 이미 재생 중이었으면 사유를 돌려준다.
+    fn first_click_violation(&mut self) -> Option<String> {
+        if !self.click.as_ref().map_or(false, |p| p.first_click) {
+            return None;
+        }
+        self.check_started();
+        let started = *self.started_clicks.get_or_insert(self.clicks_sent);
+        (started == 0).then(|| "PLAY_FAIL 첫 클릭 전에 이미 재생 중이었다".to_string())
+    }
+
+    /// --click-until-play와 --first-click에서 재생 시작을 본다. 최상위 재생 위치가 0보다 커졌거나 어떤 프레임의 영상이 재생 중이면, 그때까지 보낸 클릭 수를 기록한다.
     fn check_started(&mut self) {
-        if !self.until_play() || self.started_clicks.is_some() {
+        if !self.stops_on_play() || self.started_clicks.is_some() {
             return;
         }
         if self.play_start.is_some() || self.frames.values().any(|s| !s.paused) {
@@ -742,7 +785,7 @@ impl Check {
                 .map(|s| s.detail.clone())
                 .unwrap_or_default()
         };
-        if self.until_play() {
+        if self.stops_on_play() {
             match self.started_clicks {
                 Some(n) => println!("PLAY_AFTER_CLICKS={n}"),
                 None => println!("PLAY_AFTER_CLICKS=none"),
@@ -963,12 +1006,13 @@ fn child_session(cli: &Cli) -> (bool, Fields) {
     let play_secs = cli.play_secs;
     let seek_on = cli.seek;
     let popup = cli.popup;
-    let probe = probe_js(!cli.click_until_play);
+    let probe = probe_js(!(cli.click_until_play || cli.first_click));
     let click = cli.click.clone().map(|selector| ClickPlan {
         selector,
-        total: cli.click_count,
+        total: if cli.first_click { 1 } else { cli.click_count },
         interval: Duration::from_millis(cli.click_interval_ms),
         until_play: cli.click_until_play,
+        first_click: cli.first_click,
     });
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -1239,6 +1283,9 @@ fn run_child_process(
         if cli.click_until_play {
             cmd.arg("--click-until-play");
         }
+        if cli.first_click {
+            cmd.arg("--first-click");
+        }
     }
     cmd.arg(url);
 
@@ -1436,7 +1483,7 @@ fn main() {
         Ok(cli) => cli,
         Err(e) => {
             eprintln!(
-                "{e}\n사용법: play_check <url>... [--urls-file 파일] [--proxy] [--no-split] [--no-doh] [--no-tlsrec] [--compare] [--seek] [--play-secs N] [--timeout-secs N] [--popup-policy fake|block|same|background] [--click 선택자] [--click-count N] [--click-interval-ms M] [--click-until-play]\n        play_check --handshake-only <호스트>"
+                "{e}\n사용법: play_check <url>... [--urls-file 파일] [--proxy] [--no-split] [--no-doh] [--no-tlsrec] [--compare] [--seek] [--play-secs N] [--timeout-secs N] [--popup-policy fake|block|same|background] [--click 선택자] [--click-count N] [--click-interval-ms M] [--click-until-play | --first-click]\n        play_check --handshake-only <호스트>"
             );
             process::exit(2);
         }
@@ -1526,6 +1573,23 @@ mod tests {
         let js = click_js(sel);
         assert!(js.contains(&format!("querySelector({})", jstr(sel))));
         assert!(js.contains("'missing'") && js.contains("'ok'"));
+    }
+
+    #[test]
+    fn first_click_sends_one_click_and_skips_when_already_playing() {
+        // 클릭은 한 번뿐이다. 클릭 전에 이미 재생 중이었으면(Some(0)) 클릭을 보내지 않는다.
+        assert!(more_clicks_allowed(0, 1, None, true));
+        assert!(!more_clicks_allowed(1, 1, Some(1), true));
+        assert!(!more_clicks_allowed(0, 1, Some(0), true));
+    }
+
+    #[test]
+    fn first_click_script_hits_topmost_element() {
+        // 맨 위 요소가 선택자 요소가 아니면(가림막) 그 요소를 누르고 covered를 낸다.
+        let js = first_click_js("#play");
+        assert!(js.contains("document.elementFromPoint("));
+        assert!(js.contains("'covered:'"));
+        assert!(js.contains(&format!("querySelector({})", jstr("#play"))));
     }
 
     #[test]
