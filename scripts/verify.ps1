@@ -1,14 +1,22 @@
 ﻿# 빌드 경고, 테스트, 프록시 HTTP 200, 유튜브 재생 판정을 한 번에 돌려 결과 표와 종료 코드를 내는 회귀 검증 스크립트
-# 사용법: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify.ps1 [-Quick] [-TimeoutSec 180]
-#   -Quick       유튜브 재생 판정(play_check) 단계를 건너뛴다
-#   -TimeoutSec  단계마다 허용하는 시간(초). 넘기면 프로세스 트리를 끈다
+# 사용법: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify.ps1 [-Quick] [-TimeoutSec 180] [-BlockedHost <호스트>]
+#   -Quick         유튜브 재생 판정(play_check) 단계를 건너뛴다
+#   -TimeoutSec    단계마다 허용하는 시간(초). 넘기면 프로세스 트리를 끈다
+#   -BlockedHost   차단 확인용 호스트. 주면 --selftest https://<호스트>/ 와 프록시 curl 상태 코드를 추가로 본다.
+#                  결과 출력에는 호스트 이름 대신 'blocked-host'로 쓰고, 페이지 내용과 출력 로그는 남기지 않는다. 기본은 생략한다.
 #   CARGO_TARGET_DIR가 설정되어 있으면 그 폴더의 산출물을 쓴다. 상대 경로는 app/ 기준으로 푼다
 param(
     [switch]$Quick,
-    [int]$TimeoutSec = 180
+    [int]$TimeoutSec = 180,
+    [string]$BlockedHost = ''
 )
 $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
+
+if ($BlockedHost -and $BlockedHost -notmatch '^[A-Za-z0-9.-]+$') {
+    Write-Host "-BlockedHost 값은 호스트 이름만 쓸 수 있다(스킴, 경로, 포트 제외)."
+    exit 2
+}
 
 $root = Split-Path -Parent $PSScriptRoot
 $app = Join-Path $root 'app'
@@ -32,12 +40,18 @@ New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 
 $rows = New-Object System.Collections.Generic.List[object]
 
+# 차단 호스트 이름이 결과 표에 나오지 않도록 'blocked-host'로 바꾼다. -BlockedHost가 없으면 그대로 둔다
+function Hide-Host([string]$Text) {
+    if (-not $BlockedHost) { return $Text }
+    return $Text -replace [regex]::Escape($BlockedHost), 'blocked-host'
+}
+
 function Add-Row([string]$Step, [string]$Status, [string]$Detail, [double]$Seconds) {
     $script:rows.Add([pscustomobject]@{
-        '단계' = $Step
+        '단계' = Hide-Host $Step
         '결과' = $Status
         '시간(초)' = [math]::Round($Seconds, 1)
-        '세부' = $Detail
+        '세부' = Hide-Host $Detail
     })
 }
 
@@ -77,7 +91,8 @@ function Start-Logged([string]$File, [string[]]$Arguments, [string]$WorkDir, [st
 }
 
 # 실행 파일을 제한 시간 안에 돌리고 종료 코드와 출력을 모은다. 시간을 넘기면 트리를 끄고 TimedOut을 표시한다
-function Invoke-Limited([string]$File, [string[]]$Arguments, [string]$WorkDir, [int]$Seconds) {
+# NoLog가 참이면 출력 파일을 읽은 뒤 지운다(페이지 내용이 로그 폴더에 남지 않게 한다)
+function Invoke-Limited([string]$File, [string[]]$Arguments, [string]$WorkDir, [int]$Seconds, [bool]$NoLog = $false) {
     $id = [guid]::NewGuid().ToString('N')
     $outFile = Join-Path $logDir "$id.out.txt"
     $errFile = Join-Path $logDir "$id.err.txt"
@@ -91,11 +106,14 @@ function Invoke-Limited([string]$File, [string[]]$Arguments, [string]$WorkDir, [
     $sw.Stop()
     $code = -1
     if (-not $timedOut) { $code = $p.ExitCode }
+    $out = Read-Text $outFile
+    $err = Read-Text $errFile
+    if ($NoLog) { Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue }
     [pscustomobject]@{
         Code = $code
         TimedOut = $timedOut
-        Out = Read-Text $outFile
-        Err = Read-Text $errFile
+        Out = $out
+        Err = $err
         Seconds = $sw.Elapsed.TotalSeconds
     }
 }
@@ -140,6 +158,52 @@ function Test-Port([int]$Port) {
 function Format-Sec($Value) {
     if ($null -eq $Value) { return '-' }
     return ([double]$Value).ToString('0.00', [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+# 빈 포트에 --proxy-only를 띄우고 curl.exe -x로 $TargetUrl에 요청해 상태 코드를 본 뒤 프록시를 끈다
+# NoLog가 참이면 프록시와 curl의 출력 파일을 지운다(차단 호스트 검사용)
+function Test-ProxyCurl([string]$TargetUrl, [bool]$NoLog) {
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    $listener.Start()
+    $port = $listener.LocalEndpoint.Port
+    $listener.Stop()
+
+    $tag = [guid]::NewGuid().ToString('N')
+    $proxyOut = Join-Path $logDir "$tag.proxy.out.txt"
+    $proxyErr = Join-Path $logDir "$tag.proxy.err.txt"
+    $proxy = Start-Logged $exe @('--proxy-only', "$port") $work $proxyOut $proxyErr
+    $ok = $false
+    $detail = ''
+    $sec = 0.0
+    try {
+        $ready = $false
+        $deadline = (Get-Date).AddSeconds($TimeoutSec)
+        while (-not $ready -and -not $proxy.HasExited -and (Get-Date) -lt $deadline) {
+            $ready = Test-Port $port
+            if (-not $ready) { Start-Sleep -Milliseconds 200 }
+        }
+        if ($ready) {
+            $run = Invoke-Limited $curl @('-s', '-x', "http://127.0.0.1:$port", $TargetUrl, '-o', 'NUL', '-w', '%{http_code}', '--max-time', '60') $work $TimeoutSec $NoLog
+            $code = $run.Out.Trim()
+            $ok = ($code -eq '200' -and -not $run.TimedOut)
+            $detail = "HTTP $code (포트 $port)"
+            if ($run.TimedOut) { $detail = Get-Note $run }
+            $sec = $run.Seconds
+        } else {
+            $detail = "프록시 포트 $port 가 열리지 않았다"
+        }
+    } finally {
+        if (-not $proxy.HasExited) { Stop-Tree $proxy.Id }
+        $proxy.WaitForExit(5000) | Out-Null
+    }
+    if ($proxy.HasExited) {
+        $detail += ' · 프록시 종료 확인'
+    } else {
+        $detail += ' · 프록시 종료 실패'
+        $ok = $false
+    }
+    if ($NoLog) { Remove-Item -LiteralPath $proxyOut, $proxyErr -Force -ErrorAction SilentlyContinue }
+    [pscustomobject]@{ Ok = $ok; Detail = $detail; Seconds = $sec }
 }
 
 $buildOk = $false
@@ -207,43 +271,8 @@ try {
     if (-not $buildOk) {
         Add-Row 'curl -x 프록시 HTTP 200' 'SKIP' '빌드 실패로 건너뜀' 0
     } else {
-        $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
-        $listener.Start()
-        $port = $listener.LocalEndpoint.Port
-        $listener.Stop()
-
-        $proxy = Start-Logged $exe @('--proxy-only', "$port") $work (Join-Path $logDir 'proxy.out.txt') (Join-Path $logDir 'proxy.err.txt')
-        $stepOk = $false
-        $stepDetail = ''
-        $stepSec = 0.0
-        try {
-            $ready = $false
-            $deadline = (Get-Date).AddSeconds($TimeoutSec)
-            while (-not $ready -and -not $proxy.HasExited -and (Get-Date) -lt $deadline) {
-                $ready = Test-Port $port
-                if (-not $ready) { Start-Sleep -Milliseconds 200 }
-            }
-            if ($ready) {
-                $run = Invoke-Limited $curl @('-s', '-x', "http://127.0.0.1:$port", 'https://www.youtube.com/', '-o', 'NUL', '-w', '%{http_code}', '--max-time', '60') $work $TimeoutSec
-                $code = $run.Out.Trim()
-                $stepOk = ($code -eq '200' -and -not $run.TimedOut)
-                $stepDetail = "HTTP $code (포트 $port)"
-                if ($run.TimedOut) { $stepDetail = Get-Note $run }
-                $stepSec = $run.Seconds
-            } else {
-                $stepDetail = "프록시 포트 $port 가 열리지 않았다"
-            }
-        } finally {
-            if (-not $proxy.HasExited) { Stop-Tree $proxy.Id }
-            $proxy.WaitForExit(5000) | Out-Null
-        }
-        if ($proxy.HasExited) {
-            $stepDetail += ' · 프록시 종료 확인'
-        } else {
-            $stepDetail += ' · 프록시 종료 실패'
-            $stepOk = $false
-        }
-        Add-Row 'curl -x 프록시 HTTP 200' (Get-Status $stepOk) $stepDetail $stepSec
+        $smoke = Test-ProxyCurl 'https://www.youtube.com/' $false
+        Add-Row 'curl -x 프록시 HTTP 200' (Get-Status $smoke.Ok) $smoke.Detail $smoke.Seconds
     }
 
     # 6. 유튜브 재생 판정(play_check). -Quick이면 생략한다
@@ -274,6 +303,34 @@ try {
                 if (-not $playOk) { $detail += " · $($item.reason)" }
                 Add-Row 'play_check 재생' (Get-Status $playOk) $detail $run.Seconds
             }
+        }
+    }
+
+    # 7. 차단 호스트 추가 검사(-BlockedHost). 페이지 제목과 본문은 출력하지 않고, 출력 로그는 읽은 뒤 지운다
+    if ($BlockedHost) {
+        Write-Host '[추가] 차단 호스트 검사 (blocked-host)'
+        if (-not $buildOk) {
+            Add-Row '--selftest 차단 호스트' 'SKIP' '빌드 실패로 건너뜀' 0
+            Add-Row 'curl -x 프록시 차단 호스트 HTTP 200' 'SKIP' '빌드 실패로 건너뜀' 0
+        } else {
+            $blockedDir = Join-Path $work 'blocked-host-run'
+            New-Item -ItemType Directory -Path $blockedDir -Force | Out-Null
+            $run = Invoke-Limited $exe @('--selftest', "https://$BlockedHost/") $blockedDir $TimeoutSec $true
+            $okLine = Find-Line $run.Out '^OK '
+            $failLine = Find-Line $run.Out '^FAIL '
+            if ($run.TimedOut) {
+                Add-Row '--selftest 차단 호스트' 'FAIL' (Get-Note $run) $run.Seconds
+            } elseif ($okLine) {
+                Add-Row '--selftest 차단 호스트' 'PASS' 'OK (페이지 제목은 출력하지 않음)' $run.Seconds
+            } elseif ($failLine) {
+                Add-Row '--selftest 차단 호스트' 'FAIL' $failLine.Substring(5) $run.Seconds
+            } else {
+                Add-Row '--selftest 차단 호스트' 'FAIL' (Get-Note $run) $run.Seconds
+            }
+            Remove-Item -LiteralPath $blockedDir -Recurse -Force -ErrorAction SilentlyContinue
+
+            $blocked = Test-ProxyCurl "https://$BlockedHost/" $true
+            Add-Row 'curl -x 프록시 차단 호스트 HTTP 200' (Get-Status $blocked.Ok) $blocked.Detail $blocked.Seconds
         }
     }
 } catch {
