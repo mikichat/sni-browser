@@ -331,7 +331,7 @@ try {
             $env:APPDATA = $prevAppData
         }
         $okLine = Find-Line $run.Out 'POPUP_CHECK_OK'
-        $failLine = Find-Line $run.Out '^FAIL'
+        $failLine = Find-Line $run.Out '^POPUP_CHECK_FAIL'
         if ($run.TimedOut) {
             Add-Row 'popup_check 팝업' 'FAIL' (Get-Note $run) $run.Seconds
         } elseif ($okLine -and -not $failLine -and $run.Code -eq 0) {
