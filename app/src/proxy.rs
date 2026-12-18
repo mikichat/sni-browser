@@ -1,8 +1,10 @@
 //! 로컬 HTTP 프록시. CONNECT는 첫 TLS 레코드(ClientHello)를 SNI 근처에서 나눠 보내고, 평문 HTTP는 absolute-form을 origin-form으로 바꿔 중계한다.
 
+use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::ops::Range;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -35,6 +37,8 @@ static ERRORS: AtomicU64 = AtomicU64::new(0);
 static LIVE: AtomicU64 = AtomicU64::new(0);
 /// 광고 도메인 차단으로 403을 보낸 연결 수. 프로세스 시작 뒤 누적한다.
 static AD_BLOCKS: AtomicU64 = AtomicU64::new(0);
+/// 지금 프록시가 쓰는 사용자 차단 목록. `start`가 등록하고, 도메인을 추가하면 이 목록을 바로 다시 읽는다.
+static ACTIVE_BLOCKS: Mutex<Option<Arc<AdBlocklist>>> = Mutex::new(None);
 
 /// 호스트를 IPv4 주소 목록으로 바꾸는 함수. (호스트, DoH 사용 여부, 로그 버퍼) → (주소 목록, 출처).
 type Resolver =
@@ -65,6 +69,7 @@ pub fn start(
         });
     // 사용자 차단 목록은 프록시를 시작할 때 한 번 읽고, 그 뒤에는 판정할 때 60초마다 수정 시각을 본다.
     let blocks = Arc::new(AdBlocklist::new(dns::user_blocklist_path(), Instant::now()));
+    *ACTIVE_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()) = Some(blocks.clone());
     start_with_resolver(port, resolver, settings, blocks, log)
 }
 
@@ -597,11 +602,60 @@ fn is_peer_teardown(e: &io::Error) -> bool {
     )
 }
 
-/// 사용자 차단 목록(blocklist.txt)에 도메인 한 줄을 추가하고 다음 연결부터 적용한다. 아직 구현 전이다.
+/// 사용자 차단 목록(`%APPDATA%\SNI Browser\blocklist.txt`)에 도메인 한 줄을 더하고, 프록시가 쓰는 목록을 바로 다시 읽는다.
+/// 입력은 `normalize_user_domain`으로 정리한다. 이미 있는 도메인이면 파일을 건드리지 않고 `Ok`를 돌려준다.
 #[allow(dead_code)]
 pub fn add_user_block_domain(host: &str) -> Result<(), String> {
-    let _ = host;
-    Err("아직 구현되지 않았다".to_string())
+    let path = dns::user_blocklist_path()
+        .ok_or_else(|| "APPDATA가 없어 사용자 차단 목록을 쓸 수 없습니다".to_string())?;
+    add_user_rule_at(&path, host)
+}
+
+/// `path` 파일에 도메인을 더한 뒤 활성 차단 목록을 다시 읽는다. 테스트가 임시 파일로 쓸 수 있게 따로 뺐다.
+fn add_user_rule_at(path: &Path, host: &str) -> Result<(), String> {
+    append_user_rule(path, host)?;
+    let active = ACTIVE_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(blocks) = active {
+        blocks.reload(Instant::now());
+    }
+    Ok(())
+}
+
+/// 정규화한 도메인을 `path`에 한 줄로 더한다. 파일이나 폴더가 없으면 만든다. 이미 있으면 아무것도 쓰지 않는다.
+fn append_user_rule(path: &Path, host: &str) -> Result<(), String> {
+    let rule = normalize_user_domain(host)?;
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("차단 목록을 읽지 못했습니다: {e}")),
+    };
+    if dns::parse_rules(&text).contains(&rule) {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("차단 목록 폴더를 만들지 못했습니다: {e}"))?;
+    }
+    let lead = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("차단 목록을 열지 못했습니다: {e}"))?;
+    file.write_all(format!("{lead}{rule}\n").as_bytes())
+        .map_err(|e| format!("차단 목록에 쓰지 못했습니다: {e}"))
+}
+
+/// 사용자 입력을 목록 규칙으로 바꾼다. 소문자로 맞추고 앞뒤 공백과 점을 뗀다.
+/// 빈 값이거나 가운데 공백·제어 문자, 또는 `/ \ : # ? @ *`가 있으면 거부한다. `:`·`/`는 포트나 주소 형식이고, `#`은 목록의 주석 시작이라 파일 형식을 깨뜨린다.
+fn normalize_user_domain(host: &str) -> Result<String, String> {
+    let rule = host.trim().trim_matches('.').to_ascii_lowercase();
+    if rule.is_empty() {
+        return Err("도메인이 비어 있습니다".into());
+    }
+    if rule.chars().any(|c| c.is_whitespace() || c.is_control() || "/\\:#?@*".contains(c)) {
+        return Err(format!("도메인 형식이 아닙니다: {}", host.trim()));
+    }
+    Ok(rule)
 }
 
 #[cfg(test)]
@@ -609,6 +663,7 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::path::PathBuf;
     use std::sync::mpsc::{channel, Receiver};
 
     use rustls::pki_types::ServerName;
@@ -1104,6 +1159,81 @@ mod tests {
         assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 502"), "{}", String::from_utf8_lossy(&resp));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(wait_idle(), "연결 처리 스레드가 남아 있다");
+    }
+
+    /// 임시 폴더 아래 `SNI Browser\blocklist.txt` 경로를 만든다. 실제 APPDATA는 건드리지 않는다.
+    fn temp_user_file(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("sni-add-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let file = dir.join("SNI Browser").join("blocklist.txt");
+        (dir, file)
+    }
+
+    #[test]
+    fn normalize_user_domain_cleans_case_space_and_dots() {
+        assert_eq!(normalize_user_domain("  Ads.Example.ORG. ").unwrap(), "ads.example.org");
+        assert_eq!(normalize_user_domain(".Track.Example.NET.").unwrap(), "track.example.net");
+        assert_eq!(normalize_user_domain("203.0.113.7").unwrap(), "203.0.113.7");
+        for bad in ["", "   ", ".", "a b.com", "a.com/x", "https://a.com", "a.com:443", "a.com#메모", "*.a.com", "a.com?x"] {
+            assert!(normalize_user_domain(bad).is_err(), "{bad:?}가 통과했다");
+        }
+    }
+
+    #[test]
+    fn invalid_input_is_rejected_and_writes_nothing() {
+        let (dir, file) = temp_user_file("reject");
+        assert!(add_user_rule_at(&file, "a.example.org:443").is_err());
+        assert!(add_user_rule_at(&file, "a b.example.org").is_err());
+        assert!(!file.exists(), "거부한 입력으로 파일이 생겼다");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_creates_folder_and_file_with_one_normalized_line() {
+        let (dir, file) = temp_user_file("create");
+        add_user_rule_at(&file, " Ads.Example.ORG. ").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "ads.example.org\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_keeps_existing_lines_and_adds_missing_newline() {
+        let (dir, file) = temp_user_file("append");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "# 메모\nfirst.example.org").unwrap();
+        add_user_rule_at(&file, "second.example.org").unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "# 메모\nfirst.example.org\nsecond.example.org\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_is_ok_and_leaves_file_unchanged() {
+        let (dir, file) = temp_user_file("dup");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let text = "ads.example.org  # 메모\n";
+        fs::write(&file, text).unwrap();
+        add_user_rule_at(&file, "ADS.example.org.").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 추가한 도메인은 60초를 기다리지 않고 활성 목록에 바로 적용된다.
+    #[test]
+    fn added_domain_applies_to_active_list_without_waiting() {
+        let (dir, file) = temp_user_file("apply");
+        let now = Instant::now();
+        let list = Arc::new(AdBlocklist::new(Some(file.clone()), now));
+        assert!(!list.is_blocked("ads.example.org", now));
+        *ACTIVE_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()) = Some(list.clone());
+        let result = add_user_rule_at(&file, "ads.example.org");
+        *ACTIVE_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        result.unwrap();
+        assert!(list.is_blocked("ads.example.org", now), "60초를 기다리지 않고 적용돼야 한다");
+        assert!(list.is_blocked("x.ads.example.org", now));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// 실제 네트워크 필요. `cargo test -- --ignored`로 실행한다.

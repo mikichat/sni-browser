@@ -394,6 +394,12 @@ impl AdBlocklist {
         }
         matches_rules(&state.rules, host)
     }
+
+    /// 사용자 파일을 지금 다시 읽는다. 수정 시각과 60초 간격을 기다리지 않고 바로 적용할 때 쓴다.
+    pub fn reload(&self, now: Instant) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *state = load(self.path.as_deref(), now);
+    }
 }
 
 /// 파일을 읽어 기본 목록과 합친 상태를 만든다. 파일이 없거나 읽지 못하면 사용자 규칙은 비어 있다.
@@ -456,6 +462,29 @@ pub fn user_blocklist_path() -> Option<PathBuf> {
 /// `appdata` 아래의 차단 목록 경로. 테스트가 임시 폴더로 바꿔 볼 수 있게 따로 뺐다.
 fn blocklist_path_in(appdata: &Path) -> PathBuf {
     appdata.join("SNI Browser").join("blocklist.txt")
+}
+
+/// 등록 도메인으로 묶을 때 쓰는 흔한 2단계 접미사. 이 접미사 아래에서는 라벨 세 개를 남긴다.
+const TWO_LEVEL_SUFFIXES: &[&str] = &[
+    "co.kr", "or.kr", "go.kr", "ac.kr", "ne.kr", "co.uk", "com.au", "co.jp", "com.cn", "com.tw", "com.hk", "com.br", "co.nz",
+];
+
+/// 호스트의 등록 도메인을 돌려준다. 마지막 두 라벨을 쓰고, `co.kr`처럼 흔한 2단계 접미사 아래이면 세 라벨을 쓴다.
+/// 소문자로 맞추고 끝 점을 뗀다. 라벨이 두 개 이하이거나 IP 주소이면 그대로 돌려준다. 공개 접미사 전체 목록을 쓰지 않는 간단한 규칙이다.
+#[allow(dead_code)]
+pub fn registrable_domain(host: &str) -> String {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if bare.parse::<IpAddr>().is_ok() {
+        return host;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    let n = labels.len();
+    if n <= 2 {
+        return host;
+    }
+    let keep = if TWO_LEVEL_SUFFIXES.contains(&labels[n - 2..].join(".").as_str()) { 3 } else { 2 };
+    labels[n - keep..].join(".")
 }
 
 #[cfg(test)]
@@ -672,5 +701,29 @@ mod tests {
         assert!(!list.is_blocked("second.example.org", t0 + Duration::from_secs(122)));
         assert!(list.is_blocked("ad.doubleclick.net", t0 + Duration::from_secs(122)));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 등록 도메인 계산 표. 라벨 두 개 이하, IP, 2단계 접미사 아래의 세 라벨을 확인한다.
+    #[test]
+    fn registrable_domain_keeps_two_labels_and_three_under_two_level_suffix() {
+        let table = [
+            ("www.youtube.com", "youtube.com"),
+            ("youtube.com", "youtube.com"),
+            ("a.b.c.example.com", "example.com"),
+            ("ad.doubleclick.net.", "doubleclick.net"),
+            ("WWW.Example.CO.KR.", "example.co.kr"),
+            ("example.co.kr", "example.co.kr"),
+            ("news.example.or.kr", "example.or.kr"),
+            ("co.kr", "co.kr"),
+            ("news.bbc.co.uk", "bbc.co.uk"),
+            ("shop.example.com.au", "example.com.au"),
+            ("localhost", "localhost"),
+            ("", ""),
+            ("192.168.0.1", "192.168.0.1"),
+            ("[2001:db8::1]", "[2001:db8::1]"),
+        ];
+        for (host, want) in table {
+            assert_eq!(registrable_domain(host), want, "{host}");
+        }
     }
 }
