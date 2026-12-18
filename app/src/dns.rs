@@ -1,9 +1,11 @@
-//! 호스트를 IPv4 주소로 해석하는 모듈(DoH 또는 시스템 DNS). 성공은 응답 TTL(30초~5분), 실패는 30초 동안 부정 캐시한다. 같은 호스트의 동시 질의는 한 번만 보낸다.
+//! 호스트를 IPv4 주소로 해석하는 모듈(DoH 또는 시스템 DNS). 성공은 응답 TTL(30초~5분), 실패는 30초 동안 부정 캐시한다. 같은 호스트의 동시 질의는 한 번만 보낸다. 광고 도메인 차단 목록(`AdBlocklist`)의 호스트 일치 판정도 맡는다.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rustls::ClientConfig;
 
@@ -305,6 +307,157 @@ fn next_id() -> u16 {
     (n & 0xffff) as u16 | 1
 }
 
+/// 광고·팝업 네트워크 도메인 기본 목록. 공개 필터 목록(EasyList)에 흔히 든 것만 넣었고, 성인 사이트 도메인은 넣지 않았다.
+pub const DEFAULT_AD_DOMAINS: &[&str] = &[
+    "doubleclick.net",
+    "googlesyndication.com",
+    "googletagservices.com",
+    "adnxs.com",
+    "taboola.com",
+    "outbrain.com",
+    "adsrvr.org",
+    "popads.net",
+    "popcash.net",
+    "propellerads.com",
+    "adsterra.com",
+    "revcontent.com",
+    "mgid.com",
+    "zedo.com",
+    "adform.net",
+    "rubiconproject.com",
+    "pubmatic.com",
+    "openx.net",
+    "casalemedia.com",
+    "media.net",
+    "smartadserver.com",
+    "adcolony.com",
+    "moatads.com",
+    "amazon-adsystem.com",
+    "2mdn.net",
+    "adsafeprotected.com",
+    "bidswitch.net",
+    "yieldmo.com",
+    "sharethrough.com",
+    "teads.tv",
+    "adroll.com",
+    "admob.com",
+    "onclickads.net",
+];
+
+/// 사용자 차단 목록을 다시 확인하는 간격.
+const BLOCKLIST_RELOAD: Duration = Duration::from_secs(60);
+
+/// 광고 차단 목록. 기본 목록과 사용자 파일을 합쳐 호스트 이름을 거른다.
+/// 판정할 때마다 마지막 확인 뒤 60초가 지났는지 보고, 지났으면 파일 수정 시각이 바뀌었을 때만 다시 읽는다.
+pub struct AdBlocklist {
+    path: Option<PathBuf>,
+    state: Mutex<BlockState>,
+}
+
+struct BlockState {
+    /// 기본 목록과 사용자 목록을 합친 규칙. 호스트 전체 또는 그 상위 도메인과 비교한다.
+    rules: HashSet<String>,
+    /// 사용자 파일에서 읽은 규칙 수(로그용).
+    user_count: usize,
+    /// 마지막으로 읽었을 때의 파일 수정 시각. 파일이 없었으면 None이다.
+    mtime: Option<SystemTime>,
+    /// 마지막으로 수정 시각을 확인한 때.
+    checked: Instant,
+}
+
+impl AdBlocklist {
+    /// `path`의 사용자 목록과 기본 목록을 읽어 만든다. `path`가 None이거나 파일이 없으면 기본 목록만 쓴다.
+    pub fn new(path: Option<PathBuf>, now: Instant) -> Self {
+        let state = load(path.as_deref(), now);
+        Self {
+            path,
+            state: Mutex::new(state),
+        }
+    }
+
+    /// 로그에 쓰는 요약. 기본 규칙 수와 사용자 규칙 수다.
+    pub fn describe(&self) -> String {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        format!("기본 {}개, 사용자 {}개", DEFAULT_AD_DOMAINS.len(), state.user_count)
+    }
+
+    /// 호스트가 목록에 일치하면 true다. `now`로 마지막 확인 뒤 60초가 지났는지 본다.
+    pub fn is_blocked(&self, host: &str, now: Instant) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if now.saturating_duration_since(state.checked) >= BLOCKLIST_RELOAD {
+            state.checked = now;
+            if let Some(path) = &self.path {
+                if file_mtime(path) != state.mtime {
+                    *state = load(Some(path), now);
+                }
+            }
+        }
+        matches_rules(&state.rules, host)
+    }
+}
+
+/// 파일을 읽어 기본 목록과 합친 상태를 만든다. 파일이 없거나 읽지 못하면 사용자 규칙은 비어 있다.
+fn load(path: Option<&Path>, now: Instant) -> BlockState {
+    let (user, mtime) = match path {
+        Some(p) => (
+            fs::read_to_string(p).map(|t| parse_rules(&t)).unwrap_or_default(),
+            file_mtime(p),
+        ),
+        None => (Vec::new(), None),
+    };
+    let user_count = user.len();
+    let mut rules: HashSet<String> = DEFAULT_AD_DOMAINS.iter().map(|d| d.to_string()).collect();
+    rules.extend(user);
+    BlockState {
+        rules,
+        user_count,
+        mtime,
+        checked: now,
+    }
+}
+
+/// 파일 수정 시각. 파일이 없거나 읽을 수 없으면 None이다.
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// 사용자 목록 텍스트를 규칙으로 바꾼다. 한 줄에 규칙 하나이고, `#` 뒤는 주석이다.
+/// 앞뒤의 `.`은 떼고 소문자로 맞춘다. 가운데 공백이 남는 줄은 버린다.
+pub fn parse_rules(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| {
+            let rule = line.split('#').next().unwrap_or("").trim();
+            let rule = rule.trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
+            (!rule.is_empty() && !rule.contains(char::is_whitespace)).then_some(rule)
+        })
+        .collect()
+}
+
+/// 호스트가 규칙과 같거나 규칙의 하위 도메인이면 true다. `a.example.com`은 `example.com`에 일치하고 `badexample.com`은 일치하지 않는다.
+fn matches_rules(rules: &HashSet<String>, host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let mut rest = host.as_str();
+    loop {
+        if rules.contains(rest) {
+            return true;
+        }
+        match rest.split_once('.') {
+            Some((_, parent)) => rest = parent,
+            None => return false,
+        }
+    }
+}
+
+/// 사용자 차단 목록 경로(`%APPDATA%\SNI Browser\blocklist.txt`). `APPDATA`가 없으면 None이다.
+pub fn user_blocklist_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|appdata| blocklist_path_in(Path::new(&appdata)))
+}
+
+/// `appdata` 아래의 차단 목록 경로. 테스트가 임시 폴더로 바꿔 볼 수 있게 따로 뺐다.
+fn blocklist_path_in(appdata: &Path) -> PathBuf {
+    appdata.join("SNI Browser").join("blocklist.txt")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -446,5 +599,78 @@ mod tests {
         let mut logs = Vec::new();
         let (ips, src) = resolve_all_cached(&cfg, "10.1.2.3", true, &mut logs).unwrap();
         assert_eq!((ips, src), (vec![Ipv4Addr::new(10, 1, 2, 3)], Source::Literal));
+    }
+
+    #[test]
+    fn ad_rule_matches_exact_host_and_subdomains_only() {
+        let rules: HashSet<String> = ["example.com".to_string()].into();
+        assert!(matches_rules(&rules, "example.com"));
+        assert!(matches_rules(&rules, "a.b.example.com"));
+        assert!(matches_rules(&rules, "EXAMPLE.com."));
+        assert!(!matches_rules(&rules, "badexample.com"));
+        assert!(!matches_rules(&rules, "example.com.evil.net"));
+        assert!(!matches_rules(&rules, "com"));
+    }
+
+    #[test]
+    fn default_list_blocks_ad_hosts_but_not_video_hosts() {
+        assert!((20..=40).contains(&DEFAULT_AD_DOMAINS.len()));
+        let now = Instant::now();
+        let list = AdBlocklist::new(None, now);
+        assert!(list.is_blocked("ad.doubleclick.net", now));
+        assert!(list.is_blocked("pagead2.googlesyndication.com", now));
+        assert!(!list.is_blocked("www.youtube.com", now));
+        assert!(!list.is_blocked("rr3---sn-abc.googlevideo.com", now));
+    }
+
+    #[test]
+    fn parse_rules_skips_blank_lines_comments_and_spaced_lines() {
+        let text = "# 헤더 주석\n\nads.example.org  # 줄 끝 주석\n  .Track.Example.NET.\r\nbad host\n#만 주석\n";
+        assert_eq!(parse_rules(text), vec!["ads.example.org", "track.example.net"]);
+    }
+
+    #[test]
+    fn user_blocklist_path_is_under_appdata() {
+        assert_eq!(
+            blocklist_path_in(Path::new(r"C:\tmp\appdata")),
+            Path::new(r"C:\tmp\appdata\SNI Browser\blocklist.txt")
+        );
+    }
+
+    /// 시작 때 파일을 읽고, 60초가 지나고 수정 시각이 바뀐 뒤에만 다시 읽는지, 파일이 사라지면 사용자 규칙을 뺐는지 본다.
+    #[test]
+    fn user_file_is_read_at_start_and_reloaded_after_60s_when_mtime_changes() {
+        let dir = std::env::temp_dir().join(format!("sni-blocklist-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("blocklist.txt");
+        let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        fs::write(&path, "first.example.org\n").unwrap();
+        fs::File::options().write(true).open(&path).unwrap().set_modified(t1).unwrap();
+
+        let t0 = Instant::now();
+        let list = AdBlocklist::new(Some(path.clone()), t0);
+        assert!(list.is_blocked("first.example.org", t0));
+        assert_eq!(list.describe(), format!("기본 {}개, 사용자 1개", DEFAULT_AD_DOMAINS.len()));
+
+        // 내용과 수정 시각을 바꾸되, 30초 뒤에는 아직 다시 읽지 않는다.
+        fs::write(&path, "second.example.org\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(t1 + Duration::from_secs(10))
+            .unwrap();
+        assert!(list.is_blocked("first.example.org", t0 + Duration::from_secs(30)));
+        assert!(!list.is_blocked("second.example.org", t0 + Duration::from_secs(30)));
+
+        // 61초 뒤에는 수정 시각이 바뀌었으므로 다시 읽는다.
+        assert!(!list.is_blocked("first.example.org", t0 + Duration::from_secs(61)));
+        assert!(list.is_blocked("second.example.org", t0 + Duration::from_secs(61)));
+
+        // 파일을 지우면 122초 뒤 사용자 규칙이 빠진다.
+        fs::remove_file(&path).unwrap();
+        assert!(!list.is_blocked("second.example.org", t0 + Duration::from_secs(122)));
+        assert!(list.is_blocked("ad.doubleclick.net", t0 + Duration::from_secs(122)));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

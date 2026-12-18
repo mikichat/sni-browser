@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use rustls::ClientConfig;
 
-use crate::dns::{self, Source};
+use crate::dns::{self, AdBlocklist, Source};
 use crate::tls::{find_sub, first_flight_plan, split_plan};
 
 /// 요청 헤더의 최대 크기.
@@ -33,6 +33,8 @@ static SPLITS: AtomicU64 = AtomicU64::new(0);
 static ERRORS: AtomicU64 = AtomicU64::new(0);
 /// 지금 살아 있는 연결 처리 스레드 수. 테스트가 스레드가 남지 않았는지 확인할 때 쓴다.
 static LIVE: AtomicU64 = AtomicU64::new(0);
+/// 광고 도메인 차단으로 403을 보낸 연결 수. 프로세스 시작 뒤 누적한다.
+static AD_BLOCKS: AtomicU64 = AtomicU64::new(0);
 
 /// 호스트를 IPv4 주소 목록으로 바꾸는 함수. (호스트, DoH 사용 여부, 로그 버퍼) → (주소 목록, 출처).
 type Resolver =
@@ -45,7 +47,7 @@ pub struct ProxyConfig {
     pub use_doh: AtomicBool,
     /// 첫 TLS 레코드(ClientHello)를 호스트 이름 안에서 여러 TLS 레코드로 나눈다.
     pub tls_record_split: AtomicBool,
-    /// 광고·팝업 도메인 목록에 있는 호스트로 가는 연결을 거부한다. 아직 구현 전이라 무시된다.
+    /// 켜져 있으면 광고 차단 목록에 일치하는 호스트로 가는 연결을 업스트림에 잇지 않고 403으로 거부한다.
     pub block_ads: AtomicBool,
 }
 
@@ -61,7 +63,9 @@ pub fn start(
         Arc::new(move |host: &str, use_doh: bool, logs: &mut Vec<String>| {
             dns::resolve_all_cached(&cfg, host, use_doh, logs)
         });
-    start_with_resolver(port, resolver, settings, log)
+    // 사용자 차단 목록은 프록시를 시작할 때 한 번 읽고, 그 뒤에는 판정할 때 60초마다 수정 시각을 본다.
+    let blocks = Arc::new(AdBlocklist::new(dns::user_blocklist_path(), Instant::now()));
+    start_with_resolver(port, resolver, settings, blocks, log)
 }
 
 /// (받은 연결 수, 분할한 연결 수, 오류 수)를 돌려준다. 프로세스 시작 뒤 누적값이다.
@@ -74,11 +78,18 @@ pub fn stats() -> (u64, u64, u64) {
     )
 }
 
-/// `start`와 같지만 해석기를 바꿔 넣을 수 있다. 테스트가 가짜 해석기로 쓴다.
+/// 광고 도메인 차단으로 403을 보낸 연결 수. 프로세스 시작 뒤 누적한다. `stats`와 따로 둔다.
+#[allow(dead_code)]
+pub fn ad_block_count() -> u64 {
+    AD_BLOCKS.load(Ordering::Relaxed)
+}
+
+/// `start`와 같지만 해석기와 차단 목록을 바꿔 넣을 수 있다. 테스트가 가짜 해석기와 임시 목록으로 쓴다.
 fn start_with_resolver(
     port: u16,
     resolver: Arc<Resolver>,
     settings: Arc<ProxyConfig>,
+    blocks: Arc<AdBlocklist>,
     log: Sender<String>,
 ) -> Result<(u16, JoinHandle<()>), String> {
     let listener = TcpListener::bind(("127.0.0.1", port))
@@ -88,12 +99,13 @@ fn start_with_resolver(
         .map_err(|e| format!("프록시 주소 확인 실패: {e}"))?
         .port();
     let _ = log.send(format!("프록시 대기 중 127.0.0.1:{actual}"));
+    let _ = log.send(format!("광고 차단 목록 {}", blocks.describe()));
     let handle = thread::spawn(move || {
         for stream in listener.incoming() {
             match stream {
                 Ok(stream) => {
-                    let (resolver, settings, log) =
-                        (resolver.clone(), settings.clone(), log.clone());
+                    let (resolver, settings, blocks, log) =
+                        (resolver.clone(), settings.clone(), blocks.clone(), log.clone());
                     thread::spawn(move || {
                         let _live = LiveGuard::new();
                         CONNS.fetch_add(1, Ordering::Relaxed);
@@ -106,6 +118,7 @@ fn start_with_resolver(
                             log: &log,
                             resolver: &*resolver,
                             settings: &*settings,
+                            blocks: &*blocks,
                         };
                         handle_client(stream, &ctx);
                     });
@@ -142,6 +155,7 @@ struct Ctx<'a> {
     log: &'a Sender<String>,
     resolver: &'a Resolver,
     settings: &'a ProxyConfig,
+    blocks: &'a AdBlocklist,
 }
 
 impl Ctx<'_> {
@@ -154,6 +168,11 @@ impl Ctx<'_> {
     fn fail(&self, msg: impl std::fmt::Display) {
         ERRORS.fetch_add(1, Ordering::Relaxed);
         self.say(format!("오류 · {msg}"));
+    }
+
+    /// 광고 차단이 켜져 있고 호스트가 목록에 일치하면 true다.
+    fn ad_blocked(&self, host: &str) -> bool {
+        self.settings.block_ads.load(Ordering::Relaxed) && self.blocks.is_blocked(host, Instant::now())
     }
 }
 
@@ -186,6 +205,9 @@ fn tunnel(mut client: TcpStream, target: &str, rest: Vec<u8>, ctx: &Ctx) {
     let Some((host, port)) = parse_authority(target) else {
         return reply(&mut client, ctx, "400 Bad Request", "CONNECT 대상은 host:port 형식이어야 합니다");
     };
+    if ctx.ad_blocked(host) {
+        return deny(&mut client, ctx, host);
+    }
     let (mut upstream, addr, src) = match open_upstream(host, port, ctx) {
         Ok(v) => v,
         Err(e) => return reply(&mut client, ctx, "502 Bad Gateway", &e),
@@ -230,6 +252,9 @@ fn forward_http(mut client: TcpStream, head: &[u8], rest: Vec<u8>, ctx: &Ctx) {
         Ok(v) => v,
         Err(e) => return reply(&mut client, ctx, "400 Bad Request", &e),
     };
+    if ctx.ad_blocked(&host) {
+        return deny(&mut client, ctx, &host);
+    }
     let (mut upstream, addr, src) = match open_upstream(&host, port, ctx) {
         Ok(v) => v,
         Err(e) => return reply(&mut client, ctx, "502 Bad Gateway", &e),
@@ -310,6 +335,18 @@ fn connect_with_timeout(addr: SocketAddr, limit: Duration) -> io::Result<TcpStre
 /// 클라이언트에 오류 응답을 보내고 연결을 닫는다. 같은 내용을 로그에도 남긴다.
 fn reply(client: &mut TcpStream, ctx: &Ctx, status: &str, msg: &str) {
     ctx.fail(format!("{status}: {msg}"));
+    write_status(client, status, msg);
+}
+
+/// 광고 도메인이면 업스트림에 연결하지 않고 403을 보내고 닫는다. 정책에 따른 차단이므로 오류 수는 세지 않는다.
+fn deny(client: &mut TcpStream, ctx: &Ctx, host: &str) {
+    AD_BLOCKS.fetch_add(1, Ordering::Relaxed);
+    ctx.say(format!("광고 도메인 차단: {host}"));
+    write_status(client, "403 Forbidden", "광고 도메인 차단");
+}
+
+/// 상태 줄과 짧은 본문을 보내고 연결을 닫는다. 로그는 남기지 않는다.
+fn write_status(client: &mut TcpStream, status: &str, msg: &str) {
     let body = msg.as_bytes();
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -636,6 +673,36 @@ mod tests {
         })
     }
 
+    /// 사용자 파일 없이 기본 목록만 쓰는 차단 목록.
+    fn no_user_list() -> Arc<AdBlocklist> {
+        Arc::new(AdBlocklist::new(None, Instant::now()))
+    }
+
+    /// 광고 차단 설정. 분할은 켜고 DoH는 끈다.
+    fn blocking_settings(block: bool) -> Arc<ProxyConfig> {
+        Arc::new(ProxyConfig {
+            split_sni: AtomicBool::new(true),
+            use_doh: AtomicBool::new(false),
+            tls_record_split: AtomicBool::new(true),
+            block_ads: AtomicBool::new(block),
+        })
+    }
+
+    /// 호출 횟수를 세는 해석기. `ok`면 127.0.0.1을 주고, 아니면 실패한다.
+    fn counting_resolver(calls: Arc<AtomicU64>, ok: bool) -> Arc<Resolver> {
+        Arc::new(
+            move |host: &str, _doh: bool, logs: &mut Vec<String>| -> Result<(Vec<Ipv4Addr>, Source), String> {
+                calls.fetch_add(1, Ordering::SeqCst);
+                logs.push(format!("테스트 해석 {host}"));
+                if ok {
+                    Ok((vec![Ipv4Addr::LOCALHOST], Source::System))
+                } else {
+                    Err("테스트 해석 실패".into())
+                }
+            },
+        )
+    }
+
     /// 어떤 호스트든 127.0.0.1로 해석하는 테스트용 해석기.
     fn loopback_resolver() -> Arc<Resolver> {
         Arc::new(
@@ -710,7 +777,7 @@ mod tests {
         let (tx, rx) = channel();
         // 레코드 분할을 끈 기존 경로: 첫 조각에 SNI 1바이트, 나머지 64바이트 조각.
         let (proxy_port, _h) =
-            start_with_resolver(low_port(), loopback_resolver(), settings_with(true, false), tx).unwrap();
+            start_with_resolver(low_port(), loopback_resolver(), settings_with(true, false), no_user_list(), tx).unwrap();
 
         let mut c = connect_via(proxy_port, &format!("www.example.test:{up_port}"));
         c.write_all(&hello).unwrap();
@@ -781,7 +848,7 @@ mod tests {
         let upstream = crate::tls::sni_server(listener);
         let (tx, rx) = channel();
         let (proxy_port, _h) =
-            start_with_resolver(low_port(), loopback_resolver(), settings(true), tx).unwrap();
+            start_with_resolver(low_port(), loopback_resolver(), settings(true), no_user_list(), tx).unwrap();
 
         let mut c = connect_via(proxy_port, &format!("www.example.test:{up_port}"));
         c.write_all(&hello).unwrap();
@@ -803,11 +870,13 @@ mod tests {
         );
         let (tx, _rx) = channel::<String>();
         let cfg = settings(false);
+        let blocks = no_user_list();
         let ctx = Ctx {
             tag: "test".into(),
             log: &tx,
             resolver: &*resolver,
             settings: &*cfg,
+            blocks: &blocks,
         };
         let (v4, src4) = candidates("203.0.113.7", 443, &ctx).unwrap();
         assert_eq!(v4, vec![SocketAddr::from((Ipv4Addr::new(203, 0, 113, 7), 443))]);
@@ -859,7 +928,7 @@ mod tests {
         });
         let (tx, _rx) = channel();
         let (proxy_port, _h) =
-            start_with_resolver(low_port(), loopback_resolver(), settings(true), tx).unwrap();
+            start_with_resolver(low_port(), loopback_resolver(), settings(true), no_user_list(), tx).unwrap();
 
         let mut c = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
@@ -907,7 +976,7 @@ mod tests {
 
         let (tx, _rx) = channel();
         let (proxy_port, _h) =
-            start_with_resolver(low_port(), loopback_resolver(), settings(true), tx).unwrap();
+            start_with_resolver(low_port(), loopback_resolver(), settings(true), no_user_list(), tx).unwrap();
 
         let clients: Vec<_> = (0..N)
             .map(|i| {
@@ -940,6 +1009,94 @@ mod tests {
         assert_eq!(after.0 - before.0, N as u64, "연결 수");
         assert_eq!(after.1 - before.1, 0, "분할 수(첫 바이트가 TLS가 아니므로 0이어야 한다)");
         assert_eq!(after.2 - before.2, 0, "오류 수");
+    }
+
+    /// 광고 차단을 켜면 CONNECT를 403으로 막고, 호스트를 해석하지도 않는다. 기본 목록의 하위 도메인으로 확인한다.
+    #[test]
+    fn blocked_connect_gets_403_without_resolving() {
+        let _g = serial();
+        let calls = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = channel();
+        let before = ad_block_count();
+        let (proxy_port, _h) = start_with_resolver(
+            low_port(),
+            counting_resolver(calls.clone(), true),
+            blocking_settings(true),
+            no_user_list(),
+            tx,
+        )
+        .unwrap();
+
+        let mut c = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        write!(c, "CONNECT ad.doubleclick.net:443 HTTP/1.1\r\nHost: ad.doubleclick.net:443\r\n\r\n").unwrap();
+        let mut resp = Vec::new();
+        c.read_to_end(&mut resp).unwrap();
+        let text = String::from_utf8(resp).unwrap();
+        assert!(text.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{text}");
+        assert!(text.ends_with("광고 도메인 차단"), "{text}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "차단한 호스트는 해석하지 않아야 한다");
+
+        let line = wait_log(&rx, "광고 도메인 차단");
+        assert!(line.ends_with("광고 도메인 차단: ad.doubleclick.net"), "{line}");
+        assert!(wait_idle(), "연결 처리 스레드가 남아 있다");
+        assert_eq!(ad_block_count() - before, 1);
+    }
+
+    /// 평문 HTTP 요청도 같은 규칙으로 403을 받고, 업스트림으로 나가지 않는다.
+    #[test]
+    fn blocked_plain_http_gets_403_without_resolving() {
+        let _g = serial();
+        let calls = Arc::new(AtomicU64::new(0));
+        let (tx, _rx) = channel();
+        let (proxy_port, _h) = start_with_resolver(
+            low_port(),
+            counting_resolver(calls.clone(), true),
+            blocking_settings(true),
+            no_user_list(),
+            tx,
+        )
+        .unwrap();
+
+        let mut c = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        write!(
+            c,
+            "GET http://pagead2.googlesyndication.com/ad.js HTTP/1.1\r\nHost: pagead2.googlesyndication.com\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp = Vec::new();
+        c.read_to_end(&mut resp).unwrap();
+        let text = String::from_utf8(resp).unwrap();
+        assert!(text.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{text}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "차단한 호스트는 해석하지 않아야 한다");
+        assert!(wait_idle(), "연결 처리 스레드가 남아 있다");
+    }
+
+    /// 광고 차단을 끄면 같은 호스트도 일반 경로로 해석하러 간다.
+    #[test]
+    fn ad_host_goes_on_to_resolver_when_block_is_off() {
+        let _g = serial();
+        let calls = Arc::new(AtomicU64::new(0));
+        let (tx, _rx) = channel();
+        let (proxy_port, _h) = start_with_resolver(
+            low_port(),
+            counting_resolver(calls.clone(), false),
+            blocking_settings(false),
+            no_user_list(),
+            tx,
+        )
+        .unwrap();
+
+        let mut c = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        write!(c, "CONNECT ad.doubleclick.net:443 HTTP/1.1\r\nHost: ad.doubleclick.net:443\r\n\r\n").unwrap();
+        let mut resp = Vec::new();
+        c.read_to_end(&mut resp).unwrap();
+        // 해석기가 실패하므로 502가 온다. 403이 아닌 것이 핵심이다.
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 502"), "{}", String::from_utf8_lossy(&resp));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(wait_idle(), "연결 처리 스레드가 남아 있다");
     }
 
     /// 실제 네트워크 필요. `cargo test -- --ignored`로 실행한다.
