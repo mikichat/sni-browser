@@ -10,6 +10,7 @@
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -60,15 +61,7 @@ fn flush_tls(conn: &mut ClientConnection, stream: &mut TcpStream) -> Result<usiz
 /// 첫 레코드를 보낼 조각 구간 목록을 만든다. 네트워크를 쓰지 않는 순수 함수다.
 /// `sni`가 있고 `split`이면 서버 이름 시작에서 `SNI_HEAD_BYTES`(이름보다 길면 이름 길이)만큼 첫 조각에 두고,
 /// 나머지는 `CHUNK` 단위로 나눈다. 그 밖의 경우는 한 조각이다. 빈 버퍼는 빈 목록이다.
-/// 한 TLS 레코드(ClientHello)를 호스트 이름 안에서 끊어 여러 TLS 레코드로 다시 쓴다.
-/// `sni`는 `hello` 기준 호스트 이름의 (오프셋, 길이)다. 아직 구현 전이라 입력을 그대로 돌려준다.
-#[allow(dead_code)]
-pub fn fragment_hello_records(hello: &[u8], sni: Option<(usize, usize)>) -> Vec<u8> {
-    let _ = sni;
-    hello.to_vec()
-}
-
-pub fn split_plan(hello: &[u8], sni: Option<(usize, usize)>, split: bool) -> Vec<std::ops::Range<usize>> {
+pub fn split_plan(hello: &[u8], sni: Option<(usize, usize)>, split: bool) -> Vec<Range<usize>> {
     if hello.is_empty() {
         return Vec::new();
     }
@@ -86,8 +79,143 @@ pub fn split_plan(hello: &[u8], sni: Option<(usize, usize)>, split: bool) -> Vec
     plan
 }
 
-/// Sends the first TLS flight. With `split`, the bytes are written in pieces so
-/// the host name is cut across TCP segments.
+/// 호스트 이름이 이 길이 이상이면 이름 중간에도 TLS 레코드 경계를 하나 더 둔다.
+const MID_SPLIT_MIN_NAME: usize = 8;
+/// TLS 레코드 헤더(type 1 + version 2 + length 2)의 크기.
+const REC_HEAD: usize = 5;
+
+/// ClientHello 레코드 하나를 호스트 이름 안에서 끊어 여러 TLS 레코드로 다시 쓴다.
+/// `sni`는 `hello` 기준 호스트 이름의 (오프셋, 길이)다. 이름이 없거나 핸드셰이크 레코드가 아니면 입력을 그대로 돌려준다.
+/// 실제 전송은 `first_flight_plan`이 `_with_cuts`를 쓰므로, 이 함수는 공통 인터페이스로만 남겨 둔다.
+#[allow(dead_code)]
+pub fn fragment_hello_records(hello: &[u8], sni: Option<(usize, usize)>) -> Vec<u8> {
+    fragment_hello_records_with_cuts(hello, sni).0
+}
+
+/// `fragment_hello_records`와 같지만, TCP로 나눌 위치도 함께 돌려준다(오름차순, 0 포함, 중복 없음).
+/// 위치는 출력 바이트 기준이며 각 레코드 시작, 서버 이름 시작, 이름 뒤 `CHUNK` 단위 조각 시작이다.
+/// 레코드 경계는 이름 시작+1 바이트 지점에 두고, 이름이 `MID_SPLIT_MIN_NAME` 이상이면 이름 중간에도 하나 둔다.
+/// 입력 뒤에 레코드가 더 있으면 첫 레코드만 나누고 나머지 바이트는 그대로 붙인다.
+pub fn fragment_hello_records_with_cuts(hello: &[u8], sni: Option<(usize, usize)>) -> (Vec<u8>, Vec<usize>) {
+    let Some((at, len)) = sni else {
+        return unchanged(hello);
+    };
+    // 이름이 첫 레코드 밖에 있거나 한 글자뿐이면 나눌 수 없어 그대로 둔다.
+    if hello.len() < REC_HEAD || hello[0] != 0x16 || len < 2 || at <= REC_HEAD {
+        return unchanged(hello);
+    }
+    let rec_end = REC_HEAD + u16::from_be_bytes([hello[3], hello[4]]) as usize;
+    if rec_end > hello.len() || at + len > rec_end {
+        return unchanged(hello);
+    }
+    let name_end = at + len;
+    // 레코드 본문 경계(입력 기준): 이름 시작+1, (긴 이름이면) 이름 중간, 레코드 끝.
+    let mut bounds = vec![REC_HEAD, at + 1];
+    if len >= MID_SPLIT_MIN_NAME {
+        bounds.push(at + len / 2);
+    }
+    bounds.push(rec_end);
+
+    let mut out = Vec::with_capacity(hello.len() + REC_HEAD * bounds.len());
+    let mut cuts = vec![0];
+    let mut name_end_out = 0;
+    for w in bounds.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let base = out.len();
+        out.extend_from_slice(&[0x16, hello[1], hello[2]]);
+        out.extend_from_slice(&((b - a) as u16).to_be_bytes());
+        out.extend_from_slice(&hello[a..b]);
+        if base > 0 {
+            cuts.push(base);
+        }
+        if a < at && at < b {
+            cuts.push(base + REC_HEAD + (at - a));
+        }
+        if a < name_end && name_end <= b {
+            name_end_out = base + REC_HEAD + (name_end - a);
+        }
+    }
+    out.extend_from_slice(&hello[rec_end..]);
+    // 이름 뒤쪽은 기존 규칙대로 CHUNK 바이트 단위로 TCP를 나눈다.
+    let mut p = name_end_out;
+    while p < out.len() {
+        cuts.push(p);
+        p += CHUNK;
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    (out, cuts)
+}
+
+/// 변환하지 않는 입력: 그대로 한 덩어리이고 TCP 조각 시작은 0 하나다. 빈 입력이면 빈 목록이다.
+fn unchanged(hello: &[u8]) -> (Vec<u8>, Vec<usize>) {
+    let cuts = if hello.is_empty() { Vec::new() } else { vec![0] };
+    (hello.to_vec(), cuts)
+}
+
+/// 조각 시작 위치 목록을 구간 목록으로 바꾼다. 마지막 구간은 `len`에서 끝난다.
+fn cuts_to_ranges(cuts: &[usize], len: usize) -> Vec<Range<usize>> {
+    if len == 0 {
+        return Vec::new();
+    }
+    cuts.iter()
+        .enumerate()
+        .map(|(i, &s)| s..cuts.get(i + 1).copied().unwrap_or(len))
+        .collect()
+}
+
+/// 버퍼에 든 TLS 레코드 수. 헤더 5바이트의 길이 필드로 다음 레코드까지 건너뛴다.
+pub fn count_records(buf: &[u8]) -> usize {
+    let (mut p, mut n) = (0, 0);
+    while p + REC_HEAD <= buf.len() {
+        p += REC_HEAD + u16::from_be_bytes([buf[p + 3], buf[p + 4]]) as usize;
+        n += 1;
+    }
+    n
+}
+
+/// 첫 TLS 레코드를 보낼 계획이다. 네트워크를 쓰지 않는 값이다.
+pub struct FirstFlight {
+    /// 실제로 보낼 바이트(레코드를 나눈 뒤의 것).
+    pub bytes: Vec<u8>,
+    /// `bytes` 안의 TCP 조각 구간. 조각 사이에 쉬어 따로 나가게 한다.
+    pub ranges: Vec<Range<usize>>,
+    /// `bytes`에 든 TLS 레코드 수.
+    pub records: usize,
+    /// 입력에서 찾은 서버 이름의 (오프셋, 길이).
+    pub sni: Option<(usize, usize)>,
+}
+
+/// 첫 레코드를 보낼 계획을 세운다. 네트워크를 쓰지 않는 순수 함수다.
+/// `record_split`이면 레코드를 나눈 뒤 조각을 정한다. 아니면 바이트를 그대로 두고 `split_plan`으로만 조각을 정한다.
+/// `split_sni`가 false면 조각은 하나다. 레코드만 나눴다면 그 바이트를 한 번에 보낸다.
+pub fn first_flight_plan(hello: &[u8], split_sni: bool, record_split: bool) -> FirstFlight {
+    let sni = find_sni(hello);
+    if !record_split {
+        return FirstFlight {
+            bytes: hello.to_vec(),
+            ranges: split_plan(hello, sni, split_sni),
+            records: count_records(hello),
+            sni,
+        };
+    }
+    let (bytes, cuts) = fragment_hello_records_with_cuts(hello, sni);
+    let ranges = if split_sni {
+        cuts_to_ranges(&cuts, bytes.len())
+    } else {
+        cuts_to_ranges(&[0], bytes.len())
+    };
+    FirstFlight {
+        records: count_records(&bytes),
+        ranges,
+        bytes,
+        sni,
+    }
+}
+
+/// Sends the first TLS flight. With `split`, the ClientHello is first re-written as several TLS
+/// records (cut inside the host name), then written in pieces so the host name is also cut across
+/// TCP segments.
 fn send_first_flight(
     conn: &mut ClientConnection,
     stream: &mut TcpStream,
@@ -106,24 +234,24 @@ fn send_first_flight(
     if hello.is_empty() {
         return Ok(());
     }
-    let sni = find_sni(&hello);
-    let plan = split_plan(&hello, sni, split);
-    for (i, piece) in plan.iter().enumerate() {
+    // split이면 레코드를 나누고 TCP 조각도 나눈다. 아니면 한 덩어리로 보낸다.
+    let flight = first_flight_plan(&hello, split, split);
+    for (i, piece) in flight.ranges.iter().enumerate() {
         stream
-            .write_all(&hello[piece.clone()])
+            .write_all(&flight.bytes[piece.clone()])
             .map_err(|e| format!("소켓 쓰기 실패: {e}"))?;
         let _ = stream.flush();
-        if i + 1 < plan.len() {
+        if i + 1 < flight.ranges.len() {
             std::thread::sleep(Duration::from_millis(2));
         }
     }
-    match (split, sni) {
+    match (split, flight.sni) {
         (false, _) => logs.push(format!("ClientHello {}바이트를 한 번에 보냄", hello.len())),
         (true, Some((at, _))) => logs.push(format!(
-            "ClientHello {}바이트를 {}조각으로 나눠 보냄 — 서버 이름은 {at}번 위치, 첫 조각에서 {}바이트만 노출",
+            "ClientHello {}바이트를 TLS 레코드 {}개, TCP 조각 {}개로 나눠 보냄 — 서버 이름은 {at}번 위치",
             hello.len(),
-            plan.len(),
-            plan[0].end.saturating_sub(at)
+            flight.records,
+            flight.ranges.len()
         )),
         (true, None) => logs.push("ClientHello에서 서버 이름을 찾지 못해 나누지 않음".into()),
     }
@@ -509,10 +637,213 @@ fn doh_body(raw: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
+/// 테스트용 TLS 서버. 연결 하나를 받아 rustls가 ClientHello를 끝까지 재조립하고 서버 이름을 읽었는지 본다.
+/// 인증서를 주지 않으므로 핸드셰이크는 끝나지 않는다. 대신 인증서를 고르는 단계에서 받은 서버 이름을 돌려준다.
+#[cfg(test)]
+pub(crate) fn sni_server(listener: std::net::TcpListener) -> std::thread::JoinHandle<Option<String>> {
+    #[derive(Debug)]
+    struct Recorder(Mutex<Option<String>>);
+    impl rustls::server::ResolvesServerCert for Recorder {
+        fn resolve(&self, hello: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = hello.server_name().map(str::to_string);
+            None
+        }
+    }
+    std::thread::spawn(move || {
+        let recorder = Arc::new(Recorder(Mutex::new(None)));
+        let (mut sock, _) = listener.accept().ok()?;
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(10)));
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("기본 TLS 버전")
+            .with_no_client_auth()
+            .with_cert_resolver(recorder.clone());
+        let mut conn = rustls::ServerConnection::new(Arc::new(cfg)).expect("서버 연결");
+        loop {
+            match conn.read_tls(&mut sock) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let failed = conn.process_new_packets().is_err();
+            let _ = conn.write_tls(&mut sock);
+            if failed {
+                break;
+            }
+        }
+        let name = recorder.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        name
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::doh;
+    use std::net::TcpListener;
+
+    /// rustls 클라이언트가 만든 ClientHello 바이트(레코드 하나).
+    fn hello_for(host: &str) -> Vec<u8> {
+        let name = ServerName::try_from(host.to_string()).unwrap();
+        let mut conn = ClientConnection::new(build_config(), name).unwrap();
+        let mut out = Vec::new();
+        while conn.write_tls(&mut out).unwrap() > 0 {}
+        out
+    }
+
+    /// 버퍼를 TLS 레코드 (시작 위치, 본문)으로 나눈다. 길이 필드가 버퍼를 넘으면 패닉한다.
+    fn parse_records(buf: &[u8]) -> Vec<(usize, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut p = 0;
+        while p < buf.len() {
+            let n = u16::from_be_bytes([buf[p + 3], buf[p + 4]]) as usize;
+            assert!(p + 5 + n <= buf.len(), "레코드 길이가 버퍼를 넘는다 위치 {p}");
+            out.push((p, buf[p + 5..p + 5 + n].to_vec()));
+            p += 5 + n;
+        }
+        out
+    }
+
+    #[test]
+    fn record_split_reassembles_original_handshake_body() {
+        let hello = hello_for("www.youtube.com");
+        let (at, len) = find_sni(&hello).unwrap();
+        let (out, _) = fragment_hello_records_with_cuts(&hello, Some((at, len)));
+        let joined: Vec<u8> = parse_records(&out).into_iter().flat_map(|(_, b)| b).collect();
+        let rec_end = 5 + u16::from_be_bytes([hello[3], hello[4]]) as usize;
+        assert_eq!(joined, hello[5..rec_end].to_vec());
+    }
+
+    #[test]
+    fn record_split_length_fields_are_exact() {
+        let hello = hello_for("www.youtube.com");
+        let (at, len) = find_sni(&hello).unwrap();
+        let (out, _) = fragment_hello_records_with_cuts(&hello, Some((at, len)));
+        let mut p = 0;
+        for (start, body) in parse_records(&out) {
+            assert_eq!(start, p);
+            assert_eq!(out[p], 0x16, "레코드 타입");
+            assert_eq!(&out[p + 1..p + 3], &hello[1..3], "레코드 버전");
+            assert_eq!(u16::from_be_bytes([out[p + 3], out[p + 4]]) as usize, body.len(), "길이 필드");
+            assert!(!body.is_empty());
+            p += 5 + body.len();
+        }
+        assert_eq!(p, out.len());
+    }
+
+    #[test]
+    fn record_boundaries_cut_name_after_first_byte_and_in_middle() {
+        let host = "www.youtube.com";
+        let hello = hello_for(host);
+        let (at, len) = find_sni(&hello).unwrap();
+        let (out, cuts) = fragment_hello_records_with_cuts(&hello, Some((at, len)));
+        let records = parse_records(&out);
+        // 레코드 3개: 이름 시작+1, 이름 중간(at + len/2)에서 시작하고, 각 시작 앞에 헤더 5바이트가 있다.
+        let mid = at + len / 2;
+        let starts: Vec<usize> = records.iter().map(|(s, _)| *s).collect();
+        assert_eq!(starts, vec![0, at + 1, mid + 5]);
+        assert_eq!(records[0].1.last(), Some(&hello[at]), "첫 레코드는 이름의 첫 글자까지");
+        // 이름 조각 시작과 레코드 시작이 TCP 경계 목록에 있다.
+        assert!(cuts.contains(&at) && cuts.contains(&(at + 1)) && cuts.contains(&(mid + 5)), "{cuts:?}");
+        assert!(cuts.windows(2).all(|w| w[0] < w[1]), "{cuts:?}");
+        // 이름 뒤 TCP 조각 규칙: 이름이 끝나는 지점에서 CHUNK 단위 조각이 시작한다.
+        if at + len < hello.len() {
+            assert!(cuts.contains(&(at + len + 10)), "{cuts:?}");
+        }
+        // 이름은 출력에 한 덩어리로 남지 않는다.
+        assert_eq!(find_sub(&out, host.as_bytes()), None);
+    }
+
+    #[test]
+    fn short_name_uses_two_records() {
+        let hello = hello_for("a.bc");
+        let (at, len) = find_sni(&hello).unwrap();
+        let (out, _) = fragment_hello_records_with_cuts(&hello, Some((at, len)));
+        let starts: Vec<usize> = parse_records(&out).iter().map(|(s, _)| *s).collect();
+        assert_eq!(starts, vec![0, at + 1]);
+    }
+
+    #[test]
+    fn fragment_leaves_input_alone_without_sni_or_handshake() {
+        let hello = hello_for("www.youtube.com");
+        let (at, len) = find_sni(&hello).unwrap();
+        assert_eq!(fragment_hello_records(&hello, None), hello);
+        let mut app = hello.clone();
+        app[0] = 0x17;
+        assert_eq!(fragment_hello_records(&app, Some((at, len))), app);
+        // 이름이 레코드 밖으로 넘치면 나누지 않는다.
+        assert_eq!(fragment_hello_records(&hello, Some((hello.len(), len))), hello);
+        assert_eq!(fragment_hello_records(&hello, Some((at, hello.len()))), hello);
+        assert!(fragment_hello_records(&[], Some((0, 1))).is_empty());
+        let (o, c) = fragment_hello_records_with_cuts(&hello, None);
+        assert_eq!((o, c), (hello.clone(), vec![0]));
+        assert_eq!(count_records(&hello), 1);
+    }
+
+    #[test]
+    fn trailing_records_after_the_first_are_kept_as_is() {
+        let mut input = hello_for("www.youtube.com");
+        let (at, len) = find_sni(&input).unwrap();
+        let trailing = [0x17, 0x03, 0x03, 0x00, 0x03, 0xaa, 0xbb, 0xcc];
+        input.extend_from_slice(&trailing);
+        let (out, cuts) = fragment_hello_records_with_cuts(&input, Some((at, len)));
+        let records = parse_records(&out);
+        assert_eq!(records.len(), 4, "핸드셰이크 3개와 뒤의 레코드 1개");
+        assert!(out.ends_with(&trailing));
+        assert_eq!(records[3].1, vec![0xaa, 0xbb, 0xcc]);
+        assert!(cuts.iter().all(|&c| c < out.len()), "{cuts:?}");
+    }
+
+    #[test]
+    fn first_flight_plan_ranges_cover_bytes_in_order() {
+        let hello = hello_for("www.youtube.com");
+        for (split, record) in [(true, true), (false, true), (true, false), (false, false)] {
+            let plan = first_flight_plan(&hello, split, record);
+            let mut next = 0;
+            for r in &plan.ranges {
+                assert_eq!(r.start, next, "split {split} record {record}");
+                next = r.end;
+            }
+            assert_eq!(next, plan.bytes.len(), "split {split} record {record}");
+        }
+        let on = first_flight_plan(&hello, true, true);
+        assert_eq!(on.records, 3);
+        assert!(on.ranges.len() >= 4, "{:?}", on.ranges);
+        let off = first_flight_plan(&hello, false, true);
+        assert_eq!(off.records, 3);
+        assert_eq!(off.ranges.len(), 1);
+        let old = first_flight_plan(&hello, true, false);
+        assert_eq!(old.records, 1);
+        assert_eq!(old.bytes, hello);
+    }
+
+    /// 조각을 나눠 보내고 로컬 rustls 서버가 받은 서버 이름을 돌려준다.
+    fn send_pieces_to_sni_server(pieces: &[&[u8]]) -> Option<String> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = sni_server(listener);
+        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.set_nodelay(true).unwrap();
+        for (i, piece) in pieces.iter().enumerate() {
+            c.write_all(piece).unwrap();
+            if i + 1 < pieces.len() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        server.join().unwrap()
+    }
+
+    #[test]
+    fn fragmented_client_hello_is_reassembled_by_rustls_server() {
+        let hello = hello_for("www.youtube.com");
+        // 대조군: 나누지 않은 ClientHello도 같은 서버가 이름을 읽어야 한다.
+        assert_eq!(send_pieces_to_sni_server(&[&hello[..]]).as_deref(), Some("www.youtube.com"));
+        let plan = first_flight_plan(&hello, true, true);
+        let pieces: Vec<&[u8]> = plan.ranges.iter().map(|r| &plan.bytes[r.clone()]).collect();
+        assert_eq!(send_pieces_to_sni_server(&pieces).as_deref(), Some("www.youtube.com"));
+    }
+
 
     fn resp(head: &str, body: &[u8]) -> Vec<u8> {
         let mut v = head.as_bytes().to_vec();
