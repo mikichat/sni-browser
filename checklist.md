@@ -82,6 +82,20 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 - [x] verify.ps1 -BlockedHost 전 단계 통과(테스트 94/0/4, 유튜브 PLAY_OK, 차단 호스트 selftest OK, 프록시 HTTP 302)
 - [x] 설치 프로그램 0.2.0을 deskcrew로 덮어쓰기 설치, 설치본으로 차단 호스트 접속 성공(로그: TLS 레코드 3개, TCP 조각 29~30개) — **완료 기준 통과**
 
-## 라운드 6 이후
+## 라운드 6 — 팝업 차단 (Haiku 워커 5개 + MCode)
+
+배경: 동영상 플레이어 iframe의 재생 버튼이 광고 팝업(window.open)을 열고, 앱이 새 창 요청을 같은 화면에서 열어 영상 페이지가 광고로 바뀐다.
+완료 기준: 새 창 요청 기본 차단, 영상 페이지 유지, 차단 팝업 다시 열기 가능, 설치본 테스트.
+
+- [ ] W1 webview.rs: PopupPolicy 구현, 클릭재킹 탐색 검토, popup_check 예제
+- [ ] W2 main.rs: '팝업 차단' 체크박스, 차단된 팝업 메뉴, settings.json popup_block
+- [ ] W3 installer: 덮어쓰기 설치 때 바탕화면 바로가기 체크 유지
+- [ ] W4 verify.ps1: popup_check 단계
+- [x] W5 README/app/CLAUDE.md, 버전 0.3.0
+- [ ] MCode M1: 라운드 5·6 코드 리뷰(읽기 전용)
+- [ ] MCode M2: 라운드 6 브랜치 병합·빌드·verify·설치 프로그램 빌드
+- [ ] 지휘자: deskcrew 설치 테스트, 동영상 페이지 재생 버튼 동작 확인
+
+## 라운드 7 이후
 
 - [ ] 실사용 테스트에서 나온 문제 수정 (라운드마다 추가)

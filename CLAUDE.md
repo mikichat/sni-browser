@@ -3,7 +3,8 @@
 ## 역할 고정
 
 - **지휘자(Coordinator)**: Opus 5.5 (`claude-opus-5-5`). 이 워크스페이스에서 사용자와 대화하는 메인 세션이 지휘자다.
-- **작업자(Worker)**: Haiku 5.5 (`claude-haiku-5-5`). 모든 실제 작업은 Orca 워커가 수행한다.
+- **작업자(Worker)**: Haiku 5.5 (`claude-haiku-5-5`)와 MCode(`minimax-code`). 모든 실제 작업은 Orca 워커가 수행한다.
+- **토큰 배분**: 작업량(토큰)의 약 60%를 MCode에 배정한다. 워크스페이스에 열린 MCode 터미널이 있으면 `--terminal <핸들>`로 그 창에 맡기고(통합·병합·빌드·리뷰처럼 큰 작업), 새 워커가 필요하면 `--agent minimax-code`로 시작한다. 나머지는 Haiku 5.5 워커가 맡는다.
 
 ## 자동 병렬 오케스트레이션 (필수)
 
