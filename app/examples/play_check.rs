@@ -1,16 +1,19 @@
 // 유튜브 재생 판정 하네스. URL마다 자식 프로세스의 웹뷰로 재생·탐색·버퍼를 측정하고 요약과 마지막 RESULT_JSON을 출력한다.
 //
-// 사용법: play_check <url>... [--urls-file 파일] [--proxy] [--no-split] [--no-doh]
+// 사용법: play_check <url>... [--urls-file 파일] [--proxy] [--no-split] [--no-doh] [--no-tlsrec]
 //                    [--compare] [--seek] [--play-secs N] [--timeout-secs N]
+//         play_check --handshake-only <호스트>
 //   <url>             검사할 주소. 여러 개를 나열할 수 있다.
 //   --urls-file       주소를 한 줄에 하나씩 적은 파일. 빈 줄과 #으로 시작하는 줄은 건너뛴다.
 //   --proxy           앱의 로컬 프록시를 거쳐 연다.
-//   --no-split        프록시의 ClientHello 분할을 끈다(--proxy와 함께 쓴다).
+//   --no-split        프록시의 SNI 분할을 끈다(--proxy와 함께 쓴다).
 //   --no-doh          프록시의 DoH 해석을 끈다(--proxy와 함께 쓴다).
-//   --compare         프록시 분할 켬, 분할 끔, 프록시 없음 순서로 돌려 표로 비교한다(--proxy는 무시).
+//   --no-tlsrec       프록시의 TLS 레코드 분할을 끈다(--proxy와 함께 쓴다).
+//   --compare         분할 켬+레코드 켬, 분할 켬+레코드 끔, 분할 끔, 프록시 없음 순서로 돌려 표로 비교한다(--proxy, --no-* 는 무시).
 //   --seek            재생이 확인되면 길이의 절반으로 옮기고 3초 더 재생되는지 본다(SEEK_OK/SEEK_FAIL).
 //   --play-secs N     currentTime이 N초 이상 늘면 PLAY_OK다(기본 5).
 //   --timeout-secs N  재생 확인 제한 시간(기본 60초). 탐색 확인도 같은 시간을 따로 쓴다.
+//   --handshake-only  웹뷰 없이 프로세스 안의 프록시에 CONNECT해 rustls로 TLS 핸드셰이크만 해 본다. 설정 조합마다 OK/FAIL을 낸다. 페이지 본문은 읽지 않는다.
 //
 // 창 이벤트 루프는 프로세스당 한 번만 만들 수 있어서 URL마다 자식 프로세스(--child --result-file <파일>)를 띄운다.
 
@@ -34,15 +37,19 @@ mod proxy;
 mod webview;
 
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use proxy::ProxyConfig;
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection};
 use webview::{BrowserView, WebEvent};
 
 /// 영상 상태를 읽는 주기.
@@ -94,12 +101,27 @@ struct Cli {
     proxy: bool,
     split: bool,
     doh: bool,
+    /// 프록시의 TLS 레코드 분할. --no-tlsrec로 끈다.
+    record: bool,
     seek: bool,
     compare: bool,
     timeout_secs: u64,
     play_secs: f64,
     child: bool,
     result_file: Option<PathBuf>,
+    /// --handshake-only 대상 호스트. 있으면 재생 판정 대신 핸드셰이크만 본다.
+    handshake_only: Option<String>,
+}
+
+impl Cli {
+    /// 명령줄의 프록시 설정을 모드 하나로 본다.
+    fn mode(&self) -> Mode {
+        Mode {
+            proxy: self.proxy,
+            split: self.split,
+            record: self.record,
+        }
+    }
 }
 
 fn next_value(it: &mut impl Iterator<Item = String>, name: &str) -> Result<String, String> {
@@ -122,12 +144,14 @@ fn parse_args() -> Result<Cli, String> {
         proxy: false,
         split: true,
         doh: true,
+        record: true,
         seek: false,
         compare: false,
         timeout_secs: DEFAULT_TIMEOUT_SECS,
         play_secs: PLAY_DEFAULT_SECS,
         child: false,
         result_file: None,
+        handshake_only: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -135,9 +159,13 @@ fn parse_args() -> Result<Cli, String> {
             "--proxy" => cli.proxy = true,
             "--no-split" => cli.split = false,
             "--no-doh" => cli.doh = false,
+            "--no-tlsrec" => cli.record = false,
             "--seek" => cli.seek = true,
             "--compare" => cli.compare = true,
             "--child" => cli.child = true,
+            "--handshake-only" => {
+                cli.handshake_only = Some(next_value(&mut it, "--handshake-only")?);
+            }
             "--timeout-secs" => {
                 let v = next_value(&mut it, "--timeout-secs")?;
                 cli.timeout_secs = v.parse().map_err(|_| format!("잘못된 초 값: {v}"))?;
@@ -161,7 +189,10 @@ fn parse_args() -> Result<Cli, String> {
             _ => cli.urls.push(arg),
         }
     }
-    if cli.urls.is_empty() {
+    if cli.handshake_only.is_some() && !cli.urls.is_empty() {
+        return Err("--handshake-only는 URL과 함께 쓸 수 없다".into());
+    }
+    if cli.urls.is_empty() && cli.handshake_only.is_none() {
         return Err("URL이 필요하다".into());
     }
     if cli.child && (cli.urls.len() != 1 || cli.result_file.is_none()) {
@@ -570,25 +601,48 @@ fn fmt_num(v: Option<f64>) -> String {
     v.map_or_else(|| "-".to_string(), |x| format!("{x:.2}"))
 }
 
-/// 모드 이름. 프록시 없음, 프록시 분할 켬, 프록시 분할 끔 중 하나다.
-fn mode_id(proxy: bool, split: bool) -> &'static str {
-    match (proxy, split) {
-        (false, _) => "direct",
-        (true, true) => "proxy-split",
-        (true, false) => "proxy-nosplit",
+/// 프록시 설정 조합 하나. proxy는 프록시 경유 여부, split은 SNI 분할, record는 TLS 레코드 분할이다.
+#[derive(Clone, Copy)]
+struct Mode {
+    proxy: bool,
+    split: bool,
+    record: bool,
+}
+
+/// --compare와 --handshake-only가 함께 쓰는 설정 조합 네 개.
+fn compare_modes() -> [Mode; 4] {
+    [
+        Mode { proxy: true, split: true, record: true },
+        Mode { proxy: true, split: true, record: false },
+        Mode { proxy: true, split: false, record: true },
+        Mode { proxy: false, split: false, record: true },
+    ]
+}
+
+/// 모드 식별자(RESULT_JSON의 mode 값). 프록시 없음은 direct다.
+fn mode_id(m: Mode) -> &'static str {
+    match (m.proxy, m.split, m.record) {
+        (false, _, _) => "direct",
+        (true, true, true) => "proxy-split",
+        (true, true, false) => "proxy-split-norec",
+        (true, false, true) => "proxy-nosplit",
+        (true, false, false) => "proxy-nosplit-norec",
     }
 }
 
-fn mode_label(mode: &str, doh: bool) -> String {
-    let base = match mode {
-        "proxy-split" => "프록시 분할 켬",
-        "proxy-nosplit" => "프록시 분할 끔",
-        _ => "프록시 없음",
-    };
-    if mode != "direct" && !doh {
+fn mode_label(m: Mode, doh: bool) -> String {
+    if !m.proxy {
+        return "프록시 없음".to_string();
+    }
+    let base = format!(
+        "프록시 분할 {} · 레코드 분할 {}",
+        on_off(m.split),
+        on_off(m.record)
+    );
+    if !doh {
         format!("{base} · DoH 끔")
     } else {
-        base.to_string()
+        base
     }
 }
 
@@ -607,7 +661,7 @@ fn child_session(cli: &Cli) -> (bool, Fields) {
         let settings = Arc::new(ProxyConfig {
             split_sni: AtomicBool::new(cli.split),
             use_doh: AtomicBool::new(cli.doh),
-            tls_record_split: AtomicBool::new(true),
+            tls_record_split: AtomicBool::new(cli.record),
         });
         let (log_tx, log_rx) = channel::<String>();
         match proxy::start(0, tls::build_config(), settings, log_tx) {
@@ -619,7 +673,7 @@ fn child_session(cli: &Cli) -> (bool, Fields) {
     };
     println!(
         "[설정] 주소 {url} · 모드 {} · 재생 기준 {}초 · 탐색 {} · 제한 {}초",
-        mode_label(mode_id(cli.proxy, cli.split), cli.doh),
+        mode_label(cli.mode(), cli.doh),
         cli.play_secs,
         on_off(cli.seek),
         cli.timeout_secs
@@ -716,7 +770,7 @@ fn run_child(cli: &Cli) -> ! {
 /// 자식 프로세스 한 번의 결과. rec는 키와 JSON 값 문자열 쌍이다.
 struct Run {
     url: String,
-    mode: &'static str,
+    mode: Mode,
     code: i32,
     rec: Vec<(String, String)>,
 }
@@ -811,7 +865,7 @@ fn result_json(groups: &[(String, Vec<Run>)]) -> String {
         .map(|run| {
             let mut pairs = vec![
                 format!("\"url\":{}", jstr(&run.url)),
-                format!("\"mode\":{}", jstr(run.mode)),
+                format!("\"mode\":{}", jstr(mode_id(run.mode))),
                 format!("\"exit\":{}", run.code),
             ];
             pairs.extend(run.rec.iter().map(|(k, v)| format!("\"{k}\":{v}")));
@@ -827,7 +881,7 @@ fn run_child_process(
     work: &Path,
     cli: &Cli,
     url: &str,
-    (proxy, split): (bool, bool),
+    mode: Mode,
     seq: u32,
 ) -> Run {
     let file = work.join(format!("play_check_{}_{seq}.kv", process::id()));
@@ -840,10 +894,13 @@ fn run_child_process(
         .arg(cli.timeout_secs.to_string())
         .arg("--play-secs")
         .arg(cli.play_secs.to_string());
-    if proxy {
+    if mode.proxy {
         cmd.arg("--proxy");
-        if !split {
+        if !mode.split {
             cmd.arg("--no-split");
+        }
+        if !mode.record {
+            cmd.arg("--no-tlsrec");
         }
         if !cli.doh {
             cmd.arg("--no-doh");
@@ -874,7 +931,7 @@ fn run_child_process(
     let _ = fs::remove_file(&file);
     Run {
         url: url.to_string(),
-        mode: mode_id(proxy, split),
+        mode,
         code,
         rec,
     }
@@ -882,13 +939,13 @@ fn run_child_process(
 
 /// 부모 모드. URL과 모드마다 자식 프로세스를 차례로 띄우고 요약·표·RESULT_JSON을 출력한다.
 fn run_parent(cli: &Cli) -> ! {
-    let modes: Vec<(bool, bool)> = if cli.compare {
-        vec![(true, true), (true, false), (false, false)]
+    let modes: Vec<Mode> = if cli.compare {
+        compare_modes().to_vec()
     } else {
-        vec![(cli.proxy, cli.split)]
+        vec![cli.mode()]
     };
-    if !cli.compare && !cli.proxy && (!cli.split || !cli.doh) {
-        eprintln!("[설정] --no-split과 --no-doh는 --proxy와 함께 써야 효과가 있다");
+    if !cli.compare && !cli.proxy && (!cli.split || !cli.doh || !cli.record) {
+        eprintln!("[설정] --no-split, --no-doh, --no-tlsrec는 --proxy와 함께 써야 효과가 있다");
     }
     println!(
         "[설정] 주소 {}개 · 비교 {} · 재생 기준 {}초 · 탐색 {} · 제한 {}초",
@@ -932,16 +989,129 @@ fn run_parent(cli: &Cli) -> ! {
     process::exit(if all_ok { 0 } else { 1 });
 }
 
+/// 핸드셰이크 한 단계의 제한 시간(초). 프록시가 CONNECT 응답과 업스트림 연결을 기다리는 시간을 함께 본다.
+const HANDSHAKE_TIMEOUT_SECS: u64 = 30;
+/// CONNECT 응답 헤더의 최대 길이(바이트).
+const MAX_HEAD_BYTES: usize = 8192;
+
+fn set_timeouts(sock: &TcpStream) {
+    let limit = Some(Duration::from_secs(HANDSHAKE_TIMEOUT_SECS));
+    let _ = sock.set_read_timeout(limit);
+    let _ = sock.set_write_timeout(limit);
+}
+
+/// CONNECT 응답의 헤더 끝(\r\n\r\n)까지 한 바이트씩 읽는다. 뒤따르는 TLS 바이트를 먹지 않으려고 버퍼링하지 않는다.
+fn read_head(sock: &mut TcpStream) -> Result<String, String> {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !buf.ends_with(b"\r\n\r\n") {
+        if buf.len() >= MAX_HEAD_BYTES {
+            return Err("CONNECT 응답 헤더가 너무 길다".into());
+        }
+        let n = sock
+            .read(&mut byte)
+            .map_err(|e| format!("CONNECT 응답 읽기 실패: {e}"))?;
+        if n == 0 {
+            return Err("CONNECT 응답 전에 연결이 닫혔다".into());
+        }
+        buf.push(byte[0]);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// rustls로 핸드셰이크를 끝까지 한다. 성공이면 협상된 TLS 버전을 돌려준다. 본문은 주고받지 않는다.
+fn handshake<T: Read + Write>(host: &str, cfg: &Arc<ClientConfig>, io: &mut T) -> Result<String, String> {
+    let name = ServerName::try_from(host.to_string()).map_err(|e| format!("호스트 이름 오류: {e}"))?;
+    let mut conn = ClientConnection::new(cfg.clone(), name).map_err(|e| format!("TLS 준비 실패: {e}"))?;
+    conn.complete_io(io).map_err(|e| format!("TLS 핸드셰이크 실패: {e}"))?;
+    Ok(conn
+        .protocol_version()
+        .map_or_else(|| "버전 미상".to_string(), |v| format!("{v:?}")))
+}
+
+/// 프록시에 CONNECT해 200을 받은 뒤 터널 위에서 핸드셰이크한다. ClientHello는 한 번에 보내고, 나누는 일은 프록시가 한다.
+fn handshake_via_proxy(host: &str, port: u16, cfg: &Arc<ClientConfig>) -> Result<String, String> {
+    let mut sock =
+        TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("프록시 연결 실패: {e}"))?;
+    set_timeouts(&sock);
+    let req = format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n");
+    sock.write_all(req.as_bytes())
+        .map_err(|e| format!("CONNECT 전송 실패: {e}"))?;
+    let head = read_head(&mut sock)?;
+    let status = head.lines().next().unwrap_or("");
+    if status.split_whitespace().nth(1) != Some("200") {
+        return Err(format!("CONNECT 실패: {status}"));
+    }
+    handshake(host, cfg, &mut sock)
+}
+
+/// 프록시 없이 직접 연결해 핸드셰이크한다. ClientHello를 나누지 않는다.
+fn handshake_direct(host: &str, cfg: &Arc<ClientConfig>) -> Result<String, String> {
+    let mut sock = TcpStream::connect((host, 443)).map_err(|e| format!("연결 실패: {e}"))?;
+    set_timeouts(&sock);
+    handshake(host, cfg, &mut sock)
+}
+
+/// 핸드셰이크 전용 모드. 웹뷰 없이 프로세스 안의 프록시를 띄우고, 설정 조합마다 OK 또는 FAIL을 낸다. 페이지 본문은 읽지 않는다.
+fn run_handshake(host: &str, cli: &Cli) -> ! {
+    let cfg = tls::build_config();
+    let settings = Arc::new(ProxyConfig {
+        split_sni: AtomicBool::new(true),
+        use_doh: AtomicBool::new(cli.doh),
+        tls_record_split: AtomicBool::new(true),
+    });
+    let (log_tx, log_rx) = channel::<String>();
+    let port = match proxy::start(0, cfg.clone(), settings.clone(), log_tx) {
+        Ok((port, _handle)) => port,
+        Err(e) => {
+            eprintln!("프록시 시작 실패: {e}");
+            process::exit(1);
+        }
+    };
+    println!(
+        "[설정] 핸드셰이크 전용 · 호스트 {host} · 프록시 127.0.0.1:{port} · DoH {} · 본문 읽지 않음",
+        on_off(cli.doh)
+    );
+
+    let mut all_ok = true;
+    for mode in compare_modes() {
+        settings.split_sni.store(mode.split, Ordering::Relaxed);
+        settings.tls_record_split.store(mode.record, Ordering::Relaxed);
+        let started = Instant::now();
+        let result = if mode.proxy {
+            handshake_via_proxy(host, port, &cfg)
+        } else {
+            handshake_direct(host, &cfg)
+        };
+        let secs = started.elapsed().as_secs_f64();
+        for line in log_rx.try_iter() {
+            println!("[proxy] {line}");
+        }
+        let label = mode_label(mode, cli.doh);
+        match result {
+            Ok(version) => println!("[핸드셰이크] {label} | OK | {version} | {secs:.2}초"),
+            Err(e) => {
+                all_ok = false;
+                println!("[핸드셰이크] {label} | FAIL | {secs:.2}초 | {e}");
+            }
+        }
+    }
+    process::exit(if all_ok { 0 } else { 1 });
+}
+
 fn main() {
     let cli = match parse_args() {
         Ok(cli) => cli,
         Err(e) => {
             eprintln!(
-                "{e}\n사용법: play_check <url>... [--urls-file 파일] [--proxy] [--no-split] [--no-doh] [--compare] [--seek] [--play-secs N] [--timeout-secs N]"
+                "{e}\n사용법: play_check <url>... [--urls-file 파일] [--proxy] [--no-split] [--no-doh] [--no-tlsrec] [--compare] [--seek] [--play-secs N] [--timeout-secs N]\n        play_check --handshake-only <호스트>"
             );
             process::exit(2);
         }
     };
+    if let Some(host) = cli.handshake_only.as_deref() {
+        run_handshake(host, &cli);
+    }
     if cli.child {
         run_child(&cli);
     }
