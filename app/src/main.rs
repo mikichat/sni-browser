@@ -26,7 +26,7 @@ use eframe::egui;
 use rustls::ClientConfig;
 
 use proxy::ProxyConfig;
-use webview::{BrowserView, Shortcut, UiEvent, WebEvent};
+use webview::{BrowserView, PopupPolicy, Shortcut, UiEvent, WebEvent};
 
 const FONT_PATH: &str = r"C:\Windows\Fonts\malgun.ttf";
 
@@ -41,6 +41,9 @@ const LOG_LIMIT: usize = 400;
 
 /// 명령줄에 주소가 없을 때 여는 주소.
 const HOME_URL: &str = "https://www.youtube.com/";
+
+/// 툴바 팝업 메뉴에 보여 주는 최근 차단 주소 수.
+const BLOCKED_LIMIT: usize = 10;
 
 /// 설정 파일이 없거나 창 크기 값이 잘못되었을 때 쓰는 창 크기(논리 픽셀).
 const DEFAULT_WINDOW: [f32; 2] = [1120.0, 760.0];
@@ -95,10 +98,11 @@ fn main() -> eframe::Result<()> {
     let (saved, load_note) = match load_settings() {
         Ok(s) => {
             let note = format!(
-                "설정 불러옴: SNI 쪼개기 {}, 암호화 DNS {}, TLS 레코드 분할 {}, 창 {}×{}",
+                "설정 불러옴: SNI 쪼개기 {}, 암호화 DNS {}, TLS 레코드 분할 {}, 팝업 차단 {}, 창 {}×{}",
                 onoff(s.split_sni),
                 onoff(s.use_doh),
                 onoff(s.tls_record_split),
+                onoff(s.popup_block),
                 s.window[0],
                 s.window[1]
             );
@@ -174,6 +178,8 @@ struct Settings {
     split_sni: bool,
     use_doh: bool,
     tls_record_split: bool,
+    /// 새 창 요청(팝업)을 열지 않고 기록만 남길지. 설정 파일에 키가 없으면 켬이다.
+    popup_block: bool,
     /// 마지막으로 연 창의 안쪽 크기. 전체 화면일 때는 갱신하지 않는다.
     window: [f32; 2],
 }
@@ -184,6 +190,7 @@ impl Default for Settings {
             split_sni: true,
             use_doh: true,
             tls_record_split: true,
+            popup_block: true,
             window: DEFAULT_WINDOW,
         }
     }
@@ -195,6 +202,24 @@ fn onoff(on: bool) -> &'static str {
         "켬"
     } else {
         "끔"
+    }
+}
+
+/// 팝업 차단 설정을 웹뷰의 새 창 처리 정책으로 바꾼다.
+fn popup_policy(block: bool) -> PopupPolicy {
+    if block {
+        PopupPolicy::Block
+    } else {
+        PopupPolicy::SameView
+    }
+}
+
+/// 차단된 주소 목록에 `url`을 넣고, 가장 오래된 것부터 버려 `BLOCKED_LIMIT`개만 남긴다.
+fn keep_recent(list: &mut Vec<String>, url: String) {
+    list.push(url);
+    if list.len() > BLOCKED_LIMIT {
+        let extra = list.len() - BLOCKED_LIMIT;
+        list.drain(0..extra);
     }
 }
 
@@ -223,8 +248,8 @@ fn save_settings(s: &Settings) -> Result<(), String> {
 /// 설정 값을 JSON 텍스트로 만든다. 값이 bool과 숫자뿐이라 직접 쓴다.
 fn format_settings(s: &Settings) -> String {
     format!(
-        "{{\n  \"split_sni\": {},\n  \"use_doh\": {},\n  \"tls_record_split\": {},\n  \"window_width\": {},\n  \"window_height\": {}\n}}\n",
-        s.split_sni, s.use_doh, s.tls_record_split, s.window[0], s.window[1]
+        "{{\n  \"split_sni\": {},\n  \"use_doh\": {},\n  \"tls_record_split\": {},\n  \"popup_block\": {},\n  \"window_width\": {},\n  \"window_height\": {}\n}}\n",
+        s.split_sni, s.use_doh, s.tls_record_split, s.popup_block, s.window[0], s.window[1]
     )
 }
 
@@ -251,6 +276,7 @@ fn parse_settings(text: &str) -> Settings {
         split_sni: flag("split_sni", d.split_sni),
         use_doh: flag("use_doh", d.use_doh),
         tls_record_split: flag("tls_record_split", d.tls_record_split),
+        popup_block: flag("popup_block", d.popup_block),
         window: [size("window_width", d.window[0]), size("window_height", d.window[1])],
     }
 }
@@ -305,6 +331,12 @@ struct App {
     settings: Arc<ProxyConfig>,
     // 마지막으로 연 창의 안쪽 크기. 전체 화면이 아닐 때 갱신하고 종료할 때 저장한다.
     window: [f32; 2],
+    // 팝업 차단 체크박스 값. 설정 파일에 저장하고 웹뷰 정책에 반영한다.
+    popup_block: bool,
+    // 현재 페이지에서 차단된 새 창 요청 수. 페이지 주소가 바뀌면 0이 된다.
+    blocked_count: usize,
+    // 차단된 주소 최근 BLOCKED_LIMIT개. 툴바 메뉴에 보여 준다.
+    blocked_recent: Vec<String>,
     proxy_port: Option<u16>,
     view: Option<BrowserView>,
     // 프록시나 웹뷰 생성 실패 문구. 있으면 본문 자리에 보여 준다.
@@ -346,6 +378,9 @@ impl App {
             log_open: true,
             settings,
             window: saved.window,
+            popup_block: saved.popup_block,
+            blocked_count: 0,
+            blocked_recent: Vec::new(),
             proxy_port,
             view: None,
             view_error,
@@ -367,6 +402,18 @@ impl App {
         }
     }
 
+    /// 웹뷰가 차단한 새 창 요청을 기록 패널에 남기고 차단 목록에 넣는다.
+    fn drain_blocked_popups(&mut self) {
+        let Some(view) = &self.view else {
+            return;
+        };
+        for url in view.poll_blocked_popups() {
+            self.logs.push(format!("팝업 차단: {url}"));
+            self.blocked_count += 1;
+            keep_recent(&mut self.blocked_recent, url);
+        }
+    }
+
     /// 웹뷰 이벤트를 처리한다. 주소창에 입력 중이면 주소는 바꾸지 않는다.
     fn drain_web_events(&mut self, ctx: &egui::Context) {
         let Some(view) = &self.view else {
@@ -375,6 +422,9 @@ impl App {
         for event in view.poll_events() {
             match event {
                 WebEvent::UrlChanged(url) => {
+                    // 최상위 주소가 바뀌면 이전 페이지에서 차단된 팝업 기록을 비운다.
+                    self.blocked_count = 0;
+                    self.blocked_recent.clear();
                     if !self.addr_focused {
                         self.addr = url;
                     }
@@ -496,12 +546,24 @@ impl App {
         }
     }
 
+    /// 팝업 차단 체크박스가 바뀌었을 때 웹뷰 정책을 바꾸고 설정 파일에 저장한다.
+    fn on_popup_block_changed(&mut self) {
+        if let Some(view) = &self.view {
+            view.set_popup_policy(popup_policy(self.popup_block));
+        }
+        self.logs.push(format!("팝업 차단 설정: {}", onoff(self.popup_block)));
+        if let Err(e) = save_settings(&self.current_settings()) {
+            self.logs.push(format!("설정 저장 실패: {e}"));
+        }
+    }
+
     /// 지금 값을 설정 항목으로 모은다.
     fn current_settings(&self) -> Settings {
         Settings {
             split_sni: self.settings.split_sni.load(Ordering::Relaxed),
             use_doh: self.settings.use_doh.load(Ordering::Relaxed),
             tls_record_split: self.settings.tls_record_split.load(Ordering::Relaxed),
+            popup_block: self.popup_block,
             window: self.window,
         }
     }
@@ -532,6 +594,8 @@ impl eframe::App for App {
         if let Some(sc) = ctx.input(egui_shortcut) {
             self.apply_shortcut(ctx, sc);
         }
+        // 차단 기록을 먼저 받은 뒤 주소 변경을 처리해야, 같은 프레임에서 이전 페이지의 기록이 비워진다.
+        self.drain_blocked_popups();
         self.drain_web_events(ctx);
         self.drain_ui_events(ctx);
 
@@ -663,6 +727,28 @@ impl eframe::App for App {
                         self.settings.tls_record_split.store(record, Ordering::Relaxed);
                         self.on_setting_changed("TLS 레코드 분할", record);
                     }
+                    let r = ui
+                        .checkbox(&mut self.popup_block, "팝업 차단")
+                        .on_hover_text("새 창·광고 팝업을 열지 않고 기록에 남깁니다.");
+                    if r.changed() {
+                        self.on_popup_block_changed();
+                    }
+                    if self.blocked_count > 0 {
+                        let mut open: Option<String> = None;
+                        ui.menu_button(format!("차단된 팝업 {}", self.blocked_count), |ui| {
+                            for url in &self.blocked_recent {
+                                let label: String = url.chars().take(80).collect();
+                                if ui.button(label).on_hover_text(url).clicked() {
+                                    open = Some(url.clone());
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        // 차단 주소는 같은 웹뷰에서 연다. 이동하면 목록이 비워진다.
+                        if let Some(url) = open {
+                            self.web_cmd(|v| v.navigate(&url));
+                        }
+                    }
                 });
                 ui.add_space(4.0);
             });
@@ -702,6 +788,8 @@ impl eframe::App for App {
                     match BrowserView::new(&*frame, &self.start_url, self.proxy_port, rect, ppp) {
                         Ok(view) => {
                             view.set_repaint_context(ctx.clone());
+                            // 저장된 팝업 정책을 웹뷰를 만든 직후 적용한다.
+                            view.set_popup_policy(popup_policy(self.popup_block));
                             self.view = Some(view);
                         }
                         Err(e) => self.view_error = Some(e),
@@ -981,9 +1069,32 @@ mod tests {
             split_sni: false,
             use_doh: true,
             tls_record_split: false,
+            popup_block: false,
             window: [900.5, 640.0],
         };
-        assert_eq!(parse_settings(&format_settings(&s)), s);
+        let text = format_settings(&s);
+        assert!(text.contains("\"popup_block\": false"));
+        assert_eq!(parse_settings(&text), s);
+    }
+
+    #[test]
+    fn settings_without_popup_key_block_by_default() {
+        // 키가 없는 예전 설정 파일은 팝업 차단을 켠 상태로 읽는다.
+        let old = "{\"split_sni\": true, \"use_doh\": true, \"tls_record_split\": true, \"window_width\": 1120, \"window_height\": 760}";
+        assert!(parse_settings(old).popup_block);
+        let off = "{\"popup_block\": false}";
+        assert!(!parse_settings(off).popup_block);
+    }
+
+    #[test]
+    fn recent_blocked_keeps_last_ten() {
+        let mut list = Vec::new();
+        for i in 0..12 {
+            keep_recent(&mut list, format!("https://ad/{i}"));
+        }
+        assert_eq!(list.len(), BLOCKED_LIMIT);
+        assert_eq!(list.first().map(String::as_str), Some("https://ad/2"));
+        assert_eq!(list.last().map(String::as_str), Some("https://ad/11"));
     }
 
     #[test]
@@ -994,6 +1105,7 @@ mod tests {
         // 잘못된 값과 없는 키는 각각 기본값을 쓴다.
         assert!(s.use_doh);
         assert!(s.tls_record_split);
+        assert!(s.popup_block);
         // 너무 작은 너비는 버리고 기본 너비를 쓴다.
         assert_eq!(s.window, [DEFAULT_WINDOW[0], 600.0]);
     }
