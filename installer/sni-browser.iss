@@ -29,6 +29,8 @@ ShowLanguageDialog=yes
 LanguageDetectionMethod=none
 CloseApplications=yes
 RestartApplications=no
+; 덮어쓰기 설치 때 이전 설치의 작업 선택(바탕화면 바로가기 포함)을 기본값으로 쓴다
+UsePreviousTasks=yes
 
 [Languages]
 Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
@@ -53,7 +55,8 @@ korean.SniRemoveData=SNI 브라우저의 웹 데이터(%LOCALAPPDATA%\UnicornHtt
 english.SniRemoveData=Delete the SNI Browser web data (%LOCALAPPDATA%\UnicornHttpsBrowser, including cookies and sign-in data)?
 
 [Tasks]
-Name: "desktopicon"; Description: "{cm:SniDesktopIcon}"; GroupDescription: "{cm:SniAdditionalIcons}"; Flags: checkedonce
+; Flags를 두지 않으면 기본으로 체크된다. checkedonce는 이전 버전이 있으면 체크를 끄므로 쓰지 않는다. 덮어쓰기 설치는 UsePreviousTasks가 이전 선택을 따른다
+Name: "desktopicon"; Description: "{cm:SniDesktopIcon}"; GroupDescription: "{cm:SniAdditionalIcons}"
 
 [Files]
 Source: "{#ExePath}"; DestDir: "{app}"; DestName: "sni-browser.exe"; Flags: ignoreversion
