@@ -1,16 +1,20 @@
-# SNI Browser 0.11.3
+# SNI Browser 0.12.0
 
 Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 그리고, 네트워크 연결은 앱 안에서 도는 로컬 프록시(127.0.0.1)가 맡는다. 프록시는 TLS ClientHello의 SNI를 나눠 보내고, 이름은 DNS over HTTPS(DoH)로 해석한다.
 
-이 릴리스는 동영상 페이지에 다시 나타난 video형 레이어 광고를 놓치던 문제를 고치고, 내장 광고 도메인 목록에 공개 필터 목록(EasyList)에 흔한 팝업·레이어 광고 네트워크 서버 도메인 20개를 더한다.
+이 릴리스는 새 버전을 찾으면 설치 파일을 미리 내려받아 SHA256으로 검증하고, 메뉴에서 누르면 세션을 저장한 뒤 무인 설치와 재실행까지 하는 자동 업데이트를 더한다. 0.11.3의 광고 도메인 목록 보강과 video형 레이어 광고 수정도 들어 있다.
 
 ## 새 기능
 
+- **자동 업데이트**: 새 버전을 찾으면 설치 파일(`sni-browser-<버전>-setup.exe`)을 백그라운드에서 내려받아 GitHub 릴리스 자산의 `digest`에 적힌 SHA256과 비교한다. 검증이 끝나면 ⋯ 메뉴 맨 위에 "업데이트 0.x.y 설치하고 다시 시작" 항목이 나온다. 누르면 세션을 저장하고 설치 프로그램을 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1`로 실행한 뒤 앱을 닫고, 설치 프로그램이 설치 뒤 앱을 다시 실행한다. 해시가 없거나 자산 이름이 태그 버전과 다르면 자동 설치하지 않고 릴리스 페이지를 연다.
+- **무인 설치 재실행**: 설치 프로그램이 `/RELAUNCH=1`을 받으면 `/VERYSILENT` 설치에서도 설치가 끝난 뒤 앱을 다시 실행한다. 무인 설치에서는 실행 중인 `sni-browser.exe`가 끝나기를 500ms 간격으로 최대 15초 기다리고, 그래도 실행 중이면 오류를 내고 설치를 멈춘다. 대화형 설치는 기존처럼 마침 화면의 "지금 실행" 체크 항목을 쓴다.
+- **테스트용 환경변수**: `SNI_UPDATE_TEST_CURRENT`(예: `0.1.0`)를 주면 현재 버전을 그 값으로 보고 하루 1회 간격을 무시하고 확인한다. 해시·호스트·크기 검사는 그대로 한다.
+- **업데이트 확인 설정**: "업데이트 확인" 설정(`check_updates`, 기본 켜짐)을 끄면 조회와 내려받기를 하지 않는다. 확인·다운로드 요청이 보내는 정보는 User-Agent(`SNIBrowser/<버전>`)뿐이다.
+
+## 0.11.3 변경 사항
+
 - **광고 도메인 목록 보강**: 내장 목록(`DEFAULT_AD_DOMAINS`)에 팝업·레이어 광고 네트워크 서버 도메인 20개를 더해 33개에서 53개가 됐다. `magsrv.com`, `popmyads.com`, `clickadu.com`, `hilltopads.net`, `adcash.com`, `ad-maven.com`, `adsupply.com`, `clickaine.com`, `realsrv.com`, `exdynsrv.com`, `exoclick.com`, `tsyndicate.com`, `adskeeper.com`, `pushnami.com`, `bidvertiser.com`, `zemanta.com`, `adyoulike.com`, `ligatus.com`, `adtechus.com`, `lijit.com`이 들어갔다. 성인 사이트 자체 도메인은 넣지 않았고, 내장 목록은 기존처럼 "광고 도메인 차단" 설정이 켜졌을 때만 적용된다.
-
-## 수정
-
-- **video형 레이어 광고**: 동영상 페이지 오른쪽 아래에 고정 위치로 뜨는 레이어 광고가 다시 보이던 문제를 고쳤다. 레이어 판정이 `srcdoc`·`about:blank` iframe을 필수로 요구해 iframe 없이 `video`와 닫기 버튼 이미지로만 된 고정 위치 레이어 광고를 놓치던 것을 보강했다.
+- **video형 레이어 광고**: 동영상 페이지 오른쪽 아래에 고정 위치로 뜨는 레이어 광고가 다시 보이던 문제를 고쳤다. iframe 없이 `video`와 닫기 버튼 이미지로만 된 고정 위치 레이어 광고도 놓치지 않게 보강했다.
 
 ## 주요 기능
 
@@ -28,7 +32,7 @@ Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 
 
 ## 설치 방법
 
-1. `sni-browser-0.11.3-setup.exe`를 실행한다.
+1. `sni-browser-0.12.0-setup.exe`를 실행한다.
 2. 설치 언어를 고른다. 기본은 한국어이고 English도 고를 수 있다.
 3. 설치 위치는 `%LOCALAPPDATA%\Programs\SNI Browser`다. 기본 설치는 현재 사용자만 쓰므로 관리자 권한이 필요 없다.
 4. 바탕 화면 바로가기를 만들지 고른다. 기본값은 체크되어 있다. 시작 메뉴에도 바로가기가 생긴다.
@@ -44,7 +48,7 @@ Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 
 
 - Windows 10 또는 11, 64비트(x64)
 - Microsoft WebView2 런타임. Windows 11과 최신 Windows 10에는 보통 이미 설치되어 있다. 설치 중에 런타임이 없으면 다운로드 페이지를 열지 묻는다.
-- 인터넷 연결. DoH 질의는 각 서버의 443 포트로 나간다. 업데이트 확인을 켜 두면 하루 1회 GitHub API로 조회한다.
+- 인터넷 연결. DoH 질의는 각 서버의 443 포트로 나간다. 업데이트 확인을 켜 두면 하루 1회 GitHub API로 조회하고, 새 버전이 있으면 GitHub 릴리스 자산에서 설치 파일을 내려받는다.
 
 ## 제거 방법
 
@@ -55,20 +59,20 @@ Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 
 
 ## SHA256 확인
 
-받은 설치 파일의 SHA256 값이 아래 값과 릴리스 자산 목록에 적힌 값과 같은지 확인한다. 값이 다르면 설치하지 않는다.
+받은 설치 파일의 SHA256 값이 아래 값과 릴리스 자산 목록에 적힌 값과 같은지 확인한다. 값이 다르면 설치하지 않는다. 릴리스 자산에는 `sni-browser-0.12.0-setup.exe`와 같은 해시를 적은 `sni-browser-0.12.0-setup.exe.sha256`을 함께 올린다.
 
-- `sni-browser-0.11.3-setup.exe` SHA256: `44d88b42bc8099fb3cf7681b9d9a8b861d8dabfd70b27733045d4921469fe0ae`
+- `sni-browser-0.12.0-setup.exe` SHA256:
 
 PowerShell에서 다음을 실행한다.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\sni-browser-0.11.3-setup.exe
+Get-FileHash -Algorithm SHA256 .\sni-browser-0.12.0-setup.exe
 ```
 
 명령 프롬프트에서는 다음을 실행한다.
 
 ```bat
-certutil -hashfile sni-browser-0.11.3-setup.exe SHA256
+certutil -hashfile sni-browser-0.12.0-setup.exe SHA256
 ```
 
 ## 라이선스

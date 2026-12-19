@@ -1,6 +1,6 @@
 ﻿; SNI Browser Windows 설치 프로그램 스크립트: 언어 선택, WebView2 확인, 바로가기, 제거 시 데이터 질문
 #ifndef AppVersion
-  #define AppVersion "0.11.3"
+  #define AppVersion "0.12.0"
 #endif
 #ifndef ExePath
   #define ExePath "..\app\target\release\unicorn-https-browser.exe"
@@ -73,6 +73,8 @@ korean.SniRemoveDataPaths=삭제 대상은 %APPDATA%\SNI Browser(설정, 차단 
 english.SniRemoveDataPaths=This deletes %APPDATA%\SNI Browser (settings, block list, history) and %LOCALAPPDATA%\UnicornHttpsBrowser (web data, cookies, sign-in data). Choose No to keep both folders.
 korean.SniRunningClose=SNI 브라우저가 실행 중입니다. 창을 닫은 뒤 다시 시도를 누르세요. 설치를 멈추려면 취소를 누르세요.
 english.SniRunningClose=SNI Browser is running. Close its window and click Retry. Click Cancel to stop the installation.
+korean.SniStillRunning=SNI 브라우저가 아직 실행 중이라 설치를 계속할 수 없다. 창을 모두 닫은 뒤 다시 시도한다.
+english.SniStillRunning=SNI Browser is still running, so Setup cannot continue. Close all its windows and try again.
 korean.SniLogsShortcut=SNI Browser 기록 폴더 열기
 english.SniLogsShortcut=Open SNI Browser log folder
 
@@ -97,7 +99,10 @@ Name: "{group}\{cm:SniLogsShortcut}"; Filename: "{userappdata}\SNI Browser\logs"
 Name: "{autodesktop}\{cm:SniAppShortcut}"; Filename: "{app}\sni-browser.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\sni-browser.exe"; Description: "{cm:SniLaunchNow}"; Flags: nowait postinstall skipifsilent
+; 대화형 설치는 기존처럼 마침 화면의 "지금 실행" 체크 항목으로 실행한다. /RELAUNCH=1이면 겹치지 않게 건너뛴다
+Filename: "{app}\sni-browser.exe"; Description: "{cm:SniLaunchNow}"; Flags: nowait postinstall skipifsilent; Check: not ShouldRelaunch
+; 무인 업그레이드는 /RELAUNCH=1일 때 설치가 끝난 뒤 앱을 다시 실행한다. skipifsilent와 postinstall을 두지 않는다
+Filename: "{app}\sni-browser.exe"; Flags: nowait; Check: ShouldRelaunch
 
 [Code]
 const
@@ -167,6 +172,37 @@ begin
     while Result and IsSniRunning() do
       if MsgBox(CustomMessage('SniRunningClose'), mbError, MB_RETRYCANCEL) = IDCANCEL then
         Result := False;
+end;
+
+// 앱이 설치 프로그램을 무인으로 띄우면서 /RELAUNCH=1을 넘긴다. 이 값이 1이면 설치가 끝난 뒤 앱을 다시 실행한다
+function ShouldRelaunch(): Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;
+
+// 무인 설치에서는 앱이 설치 프로그램을 띄운 직후 아직 종료 중일 수 있어 500ms 간격으로 최대 15초 기다린다
+function WaitForSniExit(): Boolean;
+var
+  Elapsed: Integer;
+  Running: Boolean;
+begin
+  Elapsed := 0;
+  Running := IsSniRunning();
+  while Running and (Elapsed < 15000) do
+  begin
+    Sleep(500);
+    Elapsed := Elapsed + 500;
+    Running := IsSniRunning();
+  end;
+  Result := not Running;
+end;
+
+// 대화형 설치는 기존 NextButtonClick 안내를 그대로 쓰고, 무인 설치만 앱 종료를 기다렸다가 계속할 수 없으면 오류 문자열을 돌려 멈춘다
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  if WizardSilent() and (not WaitForSniExit()) then
+    Result := CustomMessage('SniStillRunning');
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
