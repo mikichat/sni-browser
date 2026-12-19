@@ -1,18 +1,16 @@
-# SNI Browser 0.11.2
+# SNI Browser 0.11.3
 
 Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 그리고, 네트워크 연결은 앱 안에서 도는 로컬 프록시(127.0.0.1)가 맡는다. 프록시는 TLS ClientHello의 SNI를 나눠 보내고, 이름은 DNS over HTTPS(DoH)로 해석한다.
 
-이 릴리스는 0.11.1에서 탭 우클릭 메뉴가 열리지 않던 회귀와 같은 자리 스위치 클릭이 무시되던 문제를 고친다. 입력 회귀를 자동으로 검사하는 `input_check`와 입력·오버레이 진단 기록을 더했다.
+이 릴리스는 동영상 페이지에 다시 나타난 video형 레이어 광고를 놓치던 문제를 고치고, 내장 광고 도메인 목록에 공개 필터 목록(EasyList)에 흔한 팝업·레이어 광고 네트워크 서버 도메인 20개를 더한다.
 
 ## 새 기능
 
-- **입력 회귀 자동 검사**: `input_check`를 추가했다. 앱에 배경 클릭을 보내 입력 기록이 남는지, 탭 우클릭 메뉴가 열린 채 유지되는지 확인하며 `verify.ps1`에서 실행한다.
-- **진단 기록**: 환경변수 `SNI_INPUT_TRACE=1`을 켜면 기록 파일(`%APPDATA%\SNI Browser\logs\sni-browser.log`)에 포인터 입력과 오버레이 열림·닫힘을 남긴다.
+- **광고 도메인 목록 보강**: 내장 목록(`DEFAULT_AD_DOMAINS`)에 팝업·레이어 광고 네트워크 서버 도메인 20개를 더해 33개에서 53개가 됐다. `magsrv.com`, `popmyads.com`, `clickadu.com`, `hilltopads.net`, `adcash.com`, `ad-maven.com`, `adsupply.com`, `clickaine.com`, `realsrv.com`, `exdynsrv.com`, `exoclick.com`, `tsyndicate.com`, `adskeeper.com`, `pushnami.com`, `bidvertiser.com`, `zemanta.com`, `adyoulike.com`, `ligatus.com`, `adtechus.com`, `lijit.com`이 들어갔다. 성인 사이트 자체 도메인은 넣지 않았고, 내장 목록은 기존처럼 "광고 도메인 차단" 설정이 켜졌을 때만 적용된다.
 
 ## 수정
 
-- **탭 우클릭 메뉴가 열리지 않던 문제**: 0.11.1의 "바깥 클릭으로 오버레이 닫기"가 같은 프레임에 들어온 누름·뗌에서 방금 연 메뉴까지 닫았다. 이제 프레임을 시작할 때 이미 열려 있던 오버레이만 바깥 클릭으로 닫고, 메뉴 영역 안의 클릭은 닫지 않는다.
-- **같은 자리 스위치 클릭이 무시되던 문제**: 우회 칩 패널 오른쪽 가장자리의 스크롤 영역 막대 띠가 클릭을 가로챘다. 오버레이 스크롤 영역의 스크롤바를 항상 숨기고(휠 스크롤은 그대로 동작), 0.11.1의 창 메시지 가로채기와 빠진 클릭 보충을 걷어냈다.
+- **video형 레이어 광고**: 동영상 페이지 오른쪽 아래에 고정 위치로 뜨는 레이어 광고가 다시 보이던 문제를 고쳤다. 레이어 판정이 `srcdoc`·`about:blank` iframe을 필수로 요구해 iframe 없이 `video`와 닫기 버튼 이미지로만 된 고정 위치 레이어 광고를 놓치던 것을 보강했다.
 
 ## 주요 기능
 
@@ -30,7 +28,7 @@ Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 
 
 ## 설치 방법
 
-1. `sni-browser-0.11.2-setup.exe`를 실행한다.
+1. `sni-browser-0.11.3-setup.exe`를 실행한다.
 2. 설치 언어를 고른다. 기본은 한국어이고 English도 고를 수 있다.
 3. 설치 위치는 `%LOCALAPPDATA%\Programs\SNI Browser`다. 기본 설치는 현재 사용자만 쓰므로 관리자 권한이 필요 없다.
 4. 바탕 화면 바로가기를 만들지 고른다. 기본값은 체크되어 있다. 시작 메뉴에도 바로가기가 생긴다.
@@ -59,18 +57,18 @@ Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 
 
 받은 설치 파일의 SHA256 값이 아래 값과 릴리스 자산 목록에 적힌 값과 같은지 확인한다. 값이 다르면 설치하지 않는다.
 
-- `sni-browser-0.11.2-setup.exe` SHA256: `86f7c8e96b59e7c106d707ee7aa81950081743bca18d60d8bf25bf184e81762e`
+- `sni-browser-0.11.3-setup.exe` SHA256:
 
 PowerShell에서 다음을 실행한다.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\sni-browser-0.11.2-setup.exe
+Get-FileHash -Algorithm SHA256 .\sni-browser-0.11.3-setup.exe
 ```
 
 명령 프롬프트에서는 다음을 실행한다.
 
 ```bat
-certutil -hashfile sni-browser-0.11.2-setup.exe SHA256
+certutil -hashfile sni-browser-0.11.3-setup.exe SHA256
 ```
 
 ## 라이선스

@@ -4,6 +4,21 @@
 
 0.1.0부터 0.7.2까지는 공개 릴리스 없이 개발했다. 공개 GitHub 릴리스는 0.8.0이 처음이다.
 
+## [0.11.3] - 2026-12-19
+
+### 추가됨
+
+- 내장 광고 도메인 목록(`DEFAULT_AD_DOMAINS`)에 공개 필터 목록(EasyList)에 흔한 팝업·레이어 광고 네트워크 서버 도메인 20개를 더했다(33개 → 53개). `magsrv.com`을 포함한다. 팝업·팝언더(`magsrv.com`, `popmyads.com`, `clickadu.com`, `hilltopads.net`, `adcash.com`, `ad-maven.com`, `adsupply.com`, `clickaine.com`, `realsrv.com`, `exdynsrv.com`, `exoclick.com`, `tsyndicate.com`)와 레이어·네이티브·푸시·디스플레이(`adskeeper.com`, `pushnami.com`, `bidvertiser.com`, `zemanta.com`, `adyoulike.com`, `ligatus.com`, `adtechus.com`, `lijit.com`)로 나눠 주석으로 분류했다. 성인 사이트 자체 도메인은 넣지 않았고, 내장 목록은 기존처럼 "광고 도메인 차단" 설정이 켜졌을 때만 적용된다.
+
+### 수정됨
+
+- 동영상 페이지 오른쪽 아래에 고정 위치로 뜨는 레이어 광고가 다시 보이던 문제를 고쳤다. 레이어 판정이 `srcdoc`·`about:blank` iframe을 필수로 요구해 iframe 없이 `video`와 닫기 버튼 이미지로만 된 고정 위치 레이어 광고를 놓치던 것을 보강했다.
+
+### 변경됨
+
+- 버전을 0.11.3으로 올렸다(`app/Cargo.toml`, `app/Cargo.lock`, `installer/sni-browser.iss`).
+- README의 광고 도메인 차단 절과 알려진 한계에 적은 내장 목록 개수를 53개로 고쳤다.
+
 ## [0.11.2] - 2026-12-19
 
 ### 추가됨
