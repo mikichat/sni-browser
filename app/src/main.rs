@@ -633,6 +633,23 @@ fn apply_update_progress(state: &mut UpdateState, received: u64, total: Option<u
     }
 }
 
+/// 확인 결과로 "업데이트 확인" 줄 오른쪽 글자를 정한다. 새 버전이면 맨 위 업데이트 항목이 대신 알리므로 None이다.
+fn manual_check_note(result: &Result<update::Release, String>, current: &str) -> Option<String> {
+    match result {
+        Ok(release) if update::is_newer(current, release.version) => None,
+        Ok(_) => Some("최신 버전".to_string()),
+        Err(_) => Some("확인 실패".to_string()),
+    }
+}
+
+/// "업데이트 확인" 줄 오른쪽 글자. 최근 결과가 없으면 현재 버전을 보인다.
+fn update_check_row_right(note: Option<&str>, current: &str) -> String {
+    match note {
+        Some(n) => format!("{n} · {current}"),
+        None => format!("현재 {current}"),
+    }
+}
+
 /// 업데이트 확인 간격을 검사해야 하면 true다. 테스트용 기준 버전이 설정돼 있으면 간격을 무시한다.
 fn update_check_is_due(last_unix: u64, now: u64, test_override: bool) -> bool {
     test_override || update::should_check(last_unix, now)
@@ -1651,6 +1668,10 @@ struct App {
     update_state: UpdateState,
     // 테스트 기준 버전(SNI_UPDATE_TEST_CURRENT)이 있을 때 이번 실행에서 이미 확인을 시작했는지.
     update_test_checked: bool,
+    // ⋯ 메뉴 "업데이트 확인"을 눌러 시작한 확인이면 true. 결과를 메뉴 오른쪽 글자와 기록 패널에 보인다.
+    update_check_manual: bool,
+    // "업데이트 확인" 줄 오른쪽에 보일 최근 결과(확인 중, 최신 버전, 확인 실패). None이면 현재 버전을 보인다.
+    update_check_note: Option<String>,
     // 탭별 파비콘 텍스처와 그 텍스처가 속한 호스트. 탭 줄에 넘긴다.
     favicon_textures: HashMap<TabId, egui::TextureHandle>,
     favicon_hosts: HashMap<TabId, String>,
@@ -1843,6 +1864,8 @@ impl App {
             download_rx: None,
             update_state: UpdateState::None,
             update_test_checked: false,
+            update_check_manual: false,
+            update_check_note: None,
             favicon_textures: HashMap::new(),
             favicon_hosts: HashMap::new(),
             favicon_pending: HashMap::new(),
@@ -3064,6 +3087,31 @@ impl App {
             self.last_update_check = now;
             self.save_current_settings();
         }
+        self.spawn_update_check(ctx, port);
+    }
+
+    /// ⋯ 메뉴의 "업데이트 확인"을 누르면 하루 간격과 관계없이 바로 최신 릴리스를 조회한다.
+    /// 이미 확인·내려받기 중이거나 새 버전을 찾아 둔 상태면 아무것도 하지 않는다.
+    fn start_manual_update_check(&mut self, ctx: &egui::Context) {
+        if self.update_rx.is_some() || self.download_rx.is_some() || self.update_state.shows_update() {
+            return;
+        }
+        let Some(port) = self.proxy_port else {
+            self.update_check_note = Some("확인 실패".to_string());
+            self.push_log("업데이트 확인 실패: 로컬 프록시 없음".to_string());
+            return;
+        };
+        if !update::test_override_active() {
+            self.last_update_check = history::now_unix();
+            self.save_current_settings();
+        }
+        self.update_check_manual = true;
+        self.update_check_note = Some("확인 중…".to_string());
+        self.spawn_update_check(ctx, port);
+    }
+
+    /// 백그라운드 스레드에서 GitHub 최신 릴리스를 조회하고 결과를 update_rx로 보낸다.
+    fn spawn_update_check(&mut self, ctx: &egui::Context, port: u16) {
         let (tx, rx) = channel::<UpdateMsg>();
         self.update_rx = Some(rx);
         let ctx = ctx.clone();
@@ -3090,24 +3138,43 @@ impl App {
         };
         self.update_rx = None;
         let current = update::current_version();
+        // 직접 누른 확인은 결과를 기록 패널에도 보인다. 자동 확인은 기록 파일에만 남긴다.
+        let manual = std::mem::take(&mut self.update_check_manual);
+        self.update_check_note = manual_check_note(&result, &current);
+        if manual {
+            let line = match &result {
+                Ok(release) if update::is_newer(&current, release.version) => {
+                    format!("업데이트 확인: 새 버전 {} (현재 {})", release.tag, current)
+                }
+                Ok(release) => format!("업데이트 확인: 최신 버전입니다 ({}, 현재 {})", release.tag, current),
+                Err(e) => format!("업데이트 확인 실패: {e}"),
+            };
+            self.push_log(line);
+        }
         match result {
             Ok(release) => {
                 if update::is_newer(&current, release.version) {
-                    self.logfile_only(&format!(
+                    if !manual {
+                        self.logfile_only(&format!(
                         "업데이트 확인: 새 버전 {} (현재 {})",
                         release.tag, current
                     ));
+                    }
                     self.apply_release_for_update(ctx, release);
                 } else {
                     self.update_state = UpdateState::None;
-                    self.logfile_only(&format!(
+                    if !manual {
+                        self.logfile_only(&format!(
                         "업데이트 확인: 최신 {} (현재 {})",
                         release.tag, current
                     ));
+                    }
                 }
             }
             Err(e) => {
-                self.logfile_only(&format!("업데이트 확인 실패: {e}"));
+                if !manual {
+                    self.logfile_only(&format!("업데이트 확인 실패: {e}"));
+                }
             }
         }
     }
@@ -4332,7 +4399,8 @@ impl App {
 
         // 새 버전이 있으면 메뉴 맨 위에 업데이트 항목을 둔다. 받는 중이면 비활성,
         // 준비됨이면 설치하고 다시 시작, 실패하거나 해시가 없으면 릴리스 페이지 열기다.
-        if self.check_updates {
+        // 자동 확인을 꺼 두었어도 "업데이트 확인"으로 직접 찾은 새 버전은 보인다.
+        if self.check_updates || self.update_state.shows_update() {
             if let Some(item) = update_menu_item(&self.update_state) {
                 match item.action {
                     UpdateAction::None => menu_row_disabled(ui, &item.label),
@@ -4427,6 +4495,17 @@ impl App {
         if menu_row(ui, "기록 폴더 열기", None).clicked() {
             open_logs = true;
         }
+        let mut check_update = false;
+        let current_version = update::current_version();
+        let check_right = update_check_row_right(self.update_check_note.as_deref(), &current_version);
+        if self.update_rx.is_some() || self.download_rx.is_some() {
+            menu_row_disabled(ui, &format!("업데이트 확인 · {check_right}"));
+        } else if menu_row(ui, "업데이트 확인", Some(&check_right))
+            .on_hover_text("GitHub 최신 릴리스를 지금 확인합니다")
+            .clicked()
+        {
+            check_update = true;
+        }
 
         if let Some(path) = install_update {
             let ctx = ui.ctx().clone();
@@ -4473,6 +4552,10 @@ impl App {
         } else if open_logs {
             self.open_logs_folder();
             self.close_overlays();
+        } else if check_update {
+            // 메뉴는 열어 둔 채 결과를 오른쪽 글자로 보여 준다.
+            let ctx = ui.ctx().clone();
+            self.start_manual_update_check(&ctx);
         } else if clear_history {
             self.clear_history();
         } else if let Some(url) = open_history_url {
@@ -6289,6 +6372,26 @@ mod tests {
     #[test]
     fn update_menu_item_hidden_without_release() {
         assert_eq!(update_menu_item(&UpdateState::None), None);
+    }
+
+    #[test]
+    fn update_check_row_right_shows_note_or_current_version() {
+        assert_eq!(update_check_row_right(None, "0.12.2"), "현재 0.12.2");
+        assert_eq!(update_check_row_right(Some("최신 버전"), "0.12.2"), "최신 버전 · 0.12.2");
+    }
+
+    #[test]
+    fn manual_check_note_reflects_result() {
+        let rel = |v: (u32, u32, u32)| update::Release {
+            tag: format!("v{}.{}.{}", v.0, v.1, v.2),
+            version: v,
+            html_url: "https://github.com/x/y/releases/tag/v".to_string(),
+            setup_url: None,
+            setup_sha256: None,
+        };
+        assert_eq!(manual_check_note(&Ok(rel((0, 12, 3))), "0.12.2"), None);
+        assert_eq!(manual_check_note(&Ok(rel((0, 12, 2))), "0.12.2").as_deref(), Some("최신 버전"));
+        assert_eq!(manual_check_note(&Err("x".to_string()), "0.12.2").as_deref(), Some("확인 실패"));
     }
 
     #[test]
