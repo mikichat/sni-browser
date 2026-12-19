@@ -302,7 +302,7 @@ powershell -ExecutionPolicy Bypass -File scripts/package.ps1
 powershell -ExecutionPolicy Bypass -File scripts/build-installer.ps1
 ```
 
-- `<버전>`은 `app/Cargo.toml`의 `version`이다. 지금은 `0.7.2`이다.
+- `<버전>`은 `app/Cargo.toml`의 `version`이다. 지금은 `0.8.0`이다.
 - zip에는 exe와 README.md가 들어간다. LICENSE 파일이 있으면 같이 넣는다.
 - 릴리스 프로필은 `opt-level = 3`, thin LTO, `codegen-units = 1`, 심볼 제거를 쓴다.
 - Windows 빌드에서는 `app/build.rs`가 exe에 아이콘과 버전 정보(제품 이름 SNI Browser)를 넣는다.
