@@ -245,6 +245,11 @@ fn main() -> eframe::Result<()> {
         .with_inner_size(saved.window)
         .with_min_inner_size([720.0, 480.0])
         .with_title(APP_NAME);
+    // 창 제목 표시줄·작업 표시줄 아이콘. 지정하지 않으면 eframe 기본 "e" 아이콘이 나온다.
+    match eframe::icon_data::from_png_bytes(include_bytes!("../assets/app_icon.png")) {
+        Ok(icon) => viewport = viewport.with_icon(std::sync::Arc::new(icon)),
+        Err(e) => eprintln!("창 아이콘을 읽지 못했다: {e}"),
+    }
 
     // 스크린샷 모드에서만 포커스를 뺏지 않고 창을 맨 아래에 둔다. 일반 실행은 보통 창이다.
     if screenshot.is_some() {

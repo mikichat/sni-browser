@@ -53,7 +53,7 @@ Windows용 Rust 데스크톱 브라우저다. 본문은 WebView2 자식 웹뷰(w
 - `src/doh.rs`: DNS 질의 생성(`build_query`)과 A 레코드 파싱(`parse_answers`)을 맡는다.
 - `src/html.rs`: 진단용 제목과 본문 추출, charset 판별(`charset_from`, encoding_rs)을 맡는다. 웹뷰 경로에서는 쓰지 않는다.
 - `build.rs`: Windows 타깃일 때만 exe에 `assets/app.ico`와 버전 정보(ProductName, FileDescription "SNI Browser")를 넣는다.
-- `assets/`: `app.ico`(exe 아이콘)와 아이콘 생성 스크립트 `make_icon.py`.
+- `assets/`: `app.ico`(exe·설치 프로그램 아이콘), `app_icon.png`(창 제목 표시줄·작업 표시줄 아이콘, `main.rs`가 `with_icon`으로 넣는다)와 둘을 만드는 생성 스크립트 `make_icon.py`(툴바 색의 갈라진 지구).
 - `examples/play_check.rs`: 유튜브 재생 판정 하네스다(`PLAY_OK`, `SEEK_OK`, `--compare` 표, `--popup-policy`, `--click`, `--click-until-play`/`PLAY_AFTER_CLICKS=<N>`, `--handshake-only`, iframe `VideoStatus` 판정). 창 이벤트 루프는 프로세스당 한 번만 만들 수 있어서 URL과 모드마다 자식 프로세스를 띄운다.
 - `examples/popup_check.rs`: 팝업 정책·재생 시나리오 판정 하네스다(`POPUP_CHECK_OK`/`POPUP_CHECK_FAIL`/`FAKEOPEN_PENDING`). 페이지를 127.0.0.1 로컬 HTTP 서버로 제공해 확인한다.
 - `examples/overlay_check.rs`: 가림막·레이어 광고 제거 판정 하네스다(`OVERLAY_CHECK_OK`/`OVERLAY_CHECK_FAIL`). 로컬 HTTP 페이지만 쓴다.

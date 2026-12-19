@@ -1,15 +1,19 @@
-# 뿔 달린 자물쇠 아이콘을 도형으로 그려 app.ico(256/48/32/16)를 만드는 생성 스크립트
+# 툴바 색에 맞춘 "갈라진 지구" 아이콘을 도형으로 그려 app.ico와 창 아이콘 PNG를 만드는 생성 스크립트
 from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-OUT = Path(__file__).resolve().parent / "app.ico"
+HERE = Path(__file__).resolve().parent
+OUT_ICO = HERE / "app.ico"
+OUT_PNG = HERE / "app_icon.png"  # 창 제목 표시줄·작업 표시줄 아이콘(main.rs가 include_bytes로 넣는다)
 CANVAS = 1024  # 크게 그린 뒤 줄여서 가장자리를 부드럽게 만든다
-SIZES = [(256, 256), (48, 48), (32, 32), (16, 16)]
+SIZES = [(256, 256), (64, 64), (48, 48), (32, 32), (24, 24), (16, 16)]
 
-BLUE = (37, 99, 235, 255)
-WHITE = (255, 255, 255, 255)
-GOLD = (251, 191, 36, 255)
+# theme.rs 색 토큰과 같은 값이다
+CHROME = (32, 37, 45, 255)  # #20252D
+LINE = (54, 61, 72, 255)  # #363D48
+TEXT = (220, 227, 234, 255)  # #DCE3EA
+SIGNAL = (240, 178, 58, 255)  # #F0B23A
 
 
 def px(v: float) -> int:
@@ -24,26 +28,23 @@ def box(x0: float, y0: float, x1: float, y1: float) -> list[int]:
 def draw_master() -> Image.Image:
     img = Image.new("RGBA", (CANVAS, CANVAS), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    # 배경 둥근 사각형
-    d.rounded_rectangle(box(0, 0, 1, 1), radius=px(0.22), fill=BLUE)
-    # 뿔: 밑변이 고리 윗선 아래에 있어 고리에서 솟은 것처럼 보인다
-    d.polygon([(px(0.5), px(0.04)), (px(0.43), px(0.25)), (px(0.57), px(0.25))], fill=GOLD)
-    # 고리: 위쪽 반원과 양쪽 다리
-    d.arc(box(0.335, 0.255, 0.665, 0.585), start=180, end=360, fill=WHITE, width=px(0.07))
-    d.rectangle(box(0.30, 0.42, 0.37, 0.56), fill=WHITE)
-    d.rectangle(box(0.63, 0.42, 0.70, 0.56), fill=WHITE)
-    # 몸통
-    d.rounded_rectangle(box(0.26, 0.48, 0.74, 0.86), radius=px(0.06), fill=WHITE)
-    # 열쇠구멍: 원과 아래쪽 슬롯
-    d.ellipse(box(0.45, 0.58, 0.55, 0.68), fill=BLUE)
-    d.rectangle(box(0.475, 0.63, 0.525, 0.76), fill=BLUE)
+    # 배경: 툴바와 같은 어두운 둥근 사각형과 얇은 테두리
+    d.rounded_rectangle(box(0, 0, 1, 1), radius=px(0.22), fill=LINE)
+    d.rounded_rectangle(box(0.02, 0.02, 0.98, 0.98), radius=px(0.20), fill=CHROME)
+    # 지구 고리(앰버)와 적도·경선(밝은 회색)
+    d.ellipse(box(0.18, 0.18, 0.82, 0.82), outline=SIGNAL, width=px(0.085))
+    d.line([(px(0.24), px(0.5)), (px(0.76), px(0.5))], fill=TEXT, width=px(0.06))
+    d.ellipse(box(0.38, 0.22, 0.62, 0.78), outline=TEXT, width=px(0.055))
+    # 갈라짐: 왼쪽 아래에서 오른쪽 위로 배경색 틈을 내 SNI 분할을 나타낸다
+    d.line([(px(0.10), px(0.90)), (px(0.90), px(0.10))], fill=CHROME, width=px(0.10))
     return img
 
 
 def main() -> None:
     master = draw_master()
-    master.save(OUT, format="ICO", sizes=SIZES)
-    print(f"생성 완료: {OUT}")
+    master.save(OUT_ICO, format="ICO", sizes=SIZES)
+    master.resize((256, 256), Image.LANCZOS).save(OUT_PNG, format="PNG")
+    print(f"생성 완료: {OUT_ICO}, {OUT_PNG}")
 
 
 if __name__ == "__main__":
