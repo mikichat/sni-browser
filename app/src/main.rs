@@ -769,6 +769,21 @@ fn close_egui_context_menu(ctx: &egui::Context) {
     egui::menu::BarState::default().store(ctx, egui::Id::new("__egui::context_menu"));
 }
 
+/// 열려 있는 egui 컨텍스트 메뉴의 화면 사각형. 메뉴 안을 누른 클릭은 바깥 클릭으로 닫지 않기 위해 쓴다.
+fn context_menu_rect(ctx: &egui::Context) -> Option<egui::Rect> {
+    let state = egui::menu::BarState::load(ctx, egui::Id::new("__egui::context_menu"));
+    state.as_ref().map(|root| root.menu_state.read().rect)
+}
+
+/// 오버레이 안쪽 세로 스크롤 영역. 스크롤바를 항상 숨겨, 호버 때 오른쪽으로 넓어지는 스크롤바 띠가
+/// 오른쪽 끝의 스위치·버튼·행 클릭을 가로채지 않게 한다. 스크롤바가 안 보여도 휠 스크롤은 그대로 된다.
+fn overlay_scroll_area(max_height: f32) -> egui::ScrollArea {
+    egui::ScrollArea::vertical()
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .max_height(max_height)
+        .auto_shrink([false, true])
+}
+
 /// 스크린샷용 창 크기 문자열(`720x480` 또는 `720X480`)을 읽는다. 값은 200~10000 범위여야 한다.
 fn parse_shot_size(text: &str) -> Option<[f32; 2]> {
     let lower = text.trim().to_ascii_lowercase();
@@ -1190,178 +1205,52 @@ fn window_state_detail(state: WindowState, elapsed_secs: f32) -> String {
 
 /// Win32로 이 프로세스의 최상위 창 상태(최소화·보임)를 읽고 직접 복원한다.
 /// egui 0.29의 `ViewportInfo`에는 visible 항목이 없어 창 보임 여부는 여기서 확인한다.
-/// 창 프로시저가 받은 마우스 버튼 메시지를 기록했다가 egui 입력에 보충한다.
-/// winit은 직전과 같은 좌표의 WM_MOUSEMOVE를 거르고, 실제 커서가 창 밖에 있으면 WM_MOUSELEAVE(CursorLeft)로
-/// egui-winit의 포인터 위치가 지워진다. 배경 클릭처럼 커서를 움직이지 않고 같은 픽셀을 다시 누르면
-/// winit이 CursorMoved를 내지 않아 egui-winit이 PointerButton을 버린다. 그래서 창 메시지에서 버튼 위치를
-/// 직접 읽어 두고, egui-winit이 버렸거나 낡은 위치로 넣은 PointerButton만 실제 위치로 보충한다.
-#[cfg_attr(not(windows), allow(dead_code))]
-mod mouse_clicks {
-    use std::sync::Mutex;
+/// SNI_INPUT_TRACE=1일 때 raw_input_hook이 본 포인터 입력을 기록 파일에 "입력: <종류> x,y" 줄로 남긴다.
+/// 종류는 left-down, left-up, right-down, right-up, middle-down, middle-up, wheel, move다.
+fn input_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("SNI_INPUT_TRACE").is_ok_and(|v| v.trim() == "1"))
+}
 
-    use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput};
-
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    struct RawClick {
-        x: i16,
-        y: i16,
-        /// 0=왼쪽, 1=오른쪽, 2=가운데
-        button: u8,
-        pressed: bool,
+/// egui 포인터 버튼 이벤트의 진단용 종류 이름. X 버튼 등 나머지는 None이다.
+fn pointer_button_kind(button: egui::PointerButton, pressed: bool) -> Option<&'static str> {
+    match (button, pressed) {
+        (egui::PointerButton::Primary, true) => Some("left-down"),
+        (egui::PointerButton::Primary, false) => Some("left-up"),
+        (egui::PointerButton::Secondary, true) => Some("right-down"),
+        (egui::PointerButton::Secondary, false) => Some("right-up"),
+        (egui::PointerButton::Middle, true) => Some("middle-down"),
+        (egui::PointerButton::Middle, false) => Some("middle-up"),
+        _ => None,
     }
+}
 
-    static CLICKS: Mutex<Vec<RawClick>> = Mutex::new(Vec::new());
-
-    /// 창 프로시저가 받은 WM_LBUTTONDOWN/UP, WM_RBUTTONDOWN/UP, WM_MBUTTONDOWN/UP을 기록한다.
-    /// lparam의 낮은 16비트가 x, 높은 16비트가 y인 클라이언트 좌표(물리 픽셀)다.
-    #[cfg(windows)]
-    pub fn record_message(msg: u32, lparam: isize) {
-        let (button, pressed) = match msg {
-            0x0201 => (0u8, true),
-            0x0202 => (0u8, false),
-            0x0204 => (1, true),
-            0x0205 => (1, false),
-            0x0207 => (2, true),
-            0x0208 => (2, false),
-            _ => return,
-        };
-        let x = (lparam & 0xFFFF) as u16 as i16;
-        let y = ((lparam >> 16) & 0xFFFF) as u16 as i16;
-        if let Ok(mut queue) = CLICKS.lock() {
-            queue.push(RawClick { x, y, button, pressed });
-        }
-    }
-
-    fn pointer_button(code: u8) -> PointerButton {
-        match code {
-            0 => PointerButton::Primary,
-            1 => PointerButton::Secondary,
-            _ => PointerButton::Middle,
-        }
-    }
-
-    fn button_code(button: PointerButton) -> Option<u8> {
-        match button {
-            PointerButton::Primary => Some(0),
-            PointerButton::Secondary => Some(1),
-            PointerButton::Middle => Some(2),
-            _ => None,
-        }
-    }
-
-    /// 창 메시지로 기록한 클릭을 이번 프레임의 egui 이벤트와 맞춰 고친다.
-    /// 기록과 egui 이벤트는 같은 순서이므로, 이벤트에 없는 기록은 그 자리에 PointerMoved와 PointerButton을 보충하고,
-    /// 이벤트가 낡은 위치를 쓰면 실제 위치로 바꾼다. 위치가 같은 정상 클릭은 그대로 둔다.
-    fn merge_clicks(recorded: &[RawClick], ppp: f32, old: Vec<Event>, modifiers: Modifiers) -> Vec<Event> {
-        let pos_of = |c: &RawClick| Pos2::new(c.x as f32 / ppp, c.y as f32 / ppp);
-        let mut out: Vec<Event> = Vec::with_capacity(old.len() + recorded.len() * 2);
-        let mut next = 0usize;
-        for event in old {
-            let Event::PointerButton { pos, button, pressed, modifiers: m } = event else {
-                out.push(event);
-                continue;
-            };
-            let Some(code) = button_code(button) else {
-                out.push(Event::PointerButton { pos, button, pressed, modifiers: m });
-                continue;
-            };
-            // 이 이벤트와 같은 버튼·눌림이 나올 때까지, 이벤트에 없는 기록만 먼저 보충한다.
-            while next < recorded.len() && (recorded[next].button != code || recorded[next].pressed != pressed) {
-                let c = recorded[next];
-                let target = pos_of(&c);
-                out.push(Event::PointerMoved(target));
-                out.push(Event::PointerButton { pos: target, button: pointer_button(c.button), pressed: c.pressed, modifiers });
-                next += 1;
+/// 이번 프레임에 egui가 받은 포인터 이벤트를 "입력: <종류> x,y" 줄로 만든다.
+/// 좌표는 논리 픽셀을 반올림한 정수다. 휠 이벤트에는 좌표가 없으므로 `last`에 남은 마지막 포인터 위치를 쓴다.
+fn input_trace_lines(events: &[egui::Event], last: &mut Option<egui::Pos2>) -> Vec<String> {
+    let mut lines = Vec::new();
+    let push = |lines: &mut Vec<String>, kind: &str, pos: egui::Pos2| {
+        lines.push(format!("입력: {kind} {},{}", pos.x.round() as i32, pos.y.round() as i32));
+    };
+    for event in events {
+        match event {
+            egui::Event::PointerMoved(pos) => {
+                *last = Some(*pos);
+                push(&mut lines, "move", *pos);
             }
-            if next < recorded.len() {
-                let target = pos_of(&recorded[next]);
-                next += 1;
-                if (pos - target).length() > 0.75 {
-                    out.push(Event::PointerMoved(target));
+            egui::Event::PointerButton { pos, button, pressed, .. } => {
+                *last = Some(*pos);
+                if let Some(kind) = pointer_button_kind(*button, *pressed) {
+                    push(&mut lines, kind, *pos);
                 }
-                // 정상 마우스 클릭이면 이미 같은 위치이므로 위치만 다시 써도 결과가 같다.
-                out.push(Event::PointerButton { pos: target, button, pressed, modifiers: m });
-            } else {
-                out.push(Event::PointerButton { pos, button, pressed, modifiers: m });
             }
-        }
-        while next < recorded.len() {
-            let c = recorded[next];
-            let target = pos_of(&c);
-            out.push(Event::PointerMoved(target));
-            out.push(Event::PointerButton { pos: target, button: pointer_button(c.button), pressed: c.pressed, modifiers });
-            next += 1;
-        }
-        out
-    }
-
-    /// raw_input_hook에서 부른다. 창 메시지로 기록된 클릭을 egui 이벤트에 반영한다.
-    pub fn inject_missing_clicks(ctx: &Context, raw_input: &mut RawInput) {
-        let recorded: Vec<RawClick> = match CLICKS.lock() {
-            Ok(mut queue) => queue.drain(..).collect(),
-            Err(_) => return,
-        };
-        if recorded.is_empty() {
-            return;
-        }
-        let old = std::mem::take(&mut raw_input.events);
-        raw_input.events = merge_clicks(&recorded, ctx.pixels_per_point(), old, raw_input.modifiers);
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        fn click(x: i16, y: i16, button: u8, pressed: bool) -> RawClick {
-            RawClick { x, y, button, pressed }
-        }
-
-        fn pointer(pos: Pos2, button: PointerButton, pressed: bool) -> Event {
-            Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }
-        }
-
-        #[test]
-        fn merge_adds_clicks_that_egui_winit_dropped() {
-            // egui-winit이 아무 PointerButton도 넣지 못한 경우(포인터 위치가 지워짐) 기록에서 누름·뗌을 보충한다.
-            let recorded = [click(300, 70, 0, true), click(300, 70, 0, false)];
-            let out = merge_clicks(&recorded, 1.0, vec![Event::PointerGone], Modifiers::NONE);
-            assert_eq!(out.len(), 5);
-            assert_eq!(out[0], Event::PointerGone);
-            assert_eq!(out[1], Event::PointerMoved(Pos2::new(300.0, 70.0)));
-            assert_eq!(out[2], pointer(Pos2::new(300.0, 70.0), PointerButton::Primary, true));
-            assert_eq!(out[3], Event::PointerMoved(Pos2::new(300.0, 70.0)));
-            assert_eq!(out[4], pointer(Pos2::new(300.0, 70.0), PointerButton::Primary, false));
-        }
-
-        #[test]
-        fn merge_keeps_normal_clicks_unchanged() {
-            // 실제 마우스처럼 egui-winit이 이미 같은 위치로 넣은 클릭은 그대로 둔다(보충하지 않는다).
-            let recorded = [click(300, 70, 0, true)];
-            let old = vec![pointer(Pos2::new(300.0, 70.0), PointerButton::Primary, true)];
-            let out = merge_clicks(&recorded, 1.0, old.clone(), Modifiers::NONE);
-            assert_eq!(out, old);
-        }
-
-        #[test]
-        fn merge_replaces_stale_position() {
-            // egui-winit이 예전에 본 다른 위치로 넣은 클릭은 창 메시지의 실제 위치로 바로잡는다.
-            let recorded = [click(300, 70, 0, true)];
-            let old = vec![pointer(Pos2::new(120.0, 20.0), PointerButton::Primary, true)];
-            let out = merge_clicks(&recorded, 1.0, old, Modifiers::NONE);
-            assert_eq!(out.len(), 2);
-            assert_eq!(out[0], Event::PointerMoved(Pos2::new(300.0, 70.0)));
-            assert_eq!(out[1], pointer(Pos2::new(300.0, 70.0), PointerButton::Primary, true));
-        }
-
-        #[test]
-        fn merge_converts_physical_pixels_and_right_button() {
-            // ppp=1.5이면 물리 픽셀을 논리 좌표로 나누고, 오른쪽 버튼도 같은 규칙으로 보충한다.
-            let recorded = [click(300, 150, 1, false)];
-            let out = merge_clicks(&recorded, 1.5, vec![], Modifiers::NONE);
-            assert_eq!(out[0], Event::PointerMoved(Pos2::new(200.0, 100.0)));
-            assert_eq!(out[1], pointer(Pos2::new(200.0, 100.0), PointerButton::Secondary, false));
+            egui::Event::MouseWheel { .. } => {
+                push(&mut lines, "wheel", last.unwrap_or(egui::Pos2::ZERO));
+            }
+            _ => {}
         }
     }
+    lines
 }
 #[cfg(windows)]
 mod win32_window {
@@ -1371,9 +1260,6 @@ mod win32_window {
 
     const SW_SHOW: i32 = 5;
     const SW_RESTORE: i32 = 9;
-
-    type SubclassProc =
-        unsafe extern "system" fn(Hwnd, u32, usize, isize, usize, usize) -> isize;
 
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -1385,35 +1271,6 @@ mod win32_window {
         fn IsIconic(hwnd: Hwnd) -> i32;
         fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
         fn SetForegroundWindow(hwnd: Hwnd) -> i32;
-    }
-
-    #[link(name = "comctl32")]
-    unsafe extern "system" {
-        fn SetWindowSubclass(hwnd: Hwnd, proc: SubclassProc, id: usize, refdata: usize) -> i32;
-        fn DefSubclassProc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
-    }
-
-    /// 메인 창에 들어온 마우스 버튼 메시지의 위치를 기록하고 원래 창 프로시저로 넘긴다.
-    unsafe extern "system" fn mouse_subclass(
-        hwnd: Hwnd,
-        msg: u32,
-        wparam: usize,
-        lparam: isize,
-        _id: usize,
-        _refdata: usize,
-    ) -> isize {
-        crate::mouse_clicks::record_message(msg, lparam);
-        // SAFETY: SetWindowSubclass로 건 체인을 그대로 이어 원래 winit 창 프로시저가 처리하게 한다.
-        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
-    }
-
-    /// 메인 창에 마우스 버튼 메시지 기록용 서브클래스를 붙인다. 같은 창에 한 번만 부른다.
-    pub fn install_mouse_capture(hwnd: Hwnd) {
-        const SUBCLASS_ID: usize = 0x534E_4931;
-        // SAFETY: hwnd는 이 프로세스 메인 창의 유효한 핸들이고 콜백은 프로세스가 끝날 때까지 살아 있다.
-        unsafe {
-            SetWindowSubclass(hwnd, mouse_subclass, SUBCLASS_ID, 0);
-        }
     }
 
     struct Finder<'a> {
@@ -1663,8 +1520,8 @@ struct App {
     last_window_state: Option<WindowState>,
     // 이 프로세스의 최상위 창 핸들. 창 보임 여부를 Win32로 확인할 때 쓴다.
     main_hwnd: Option<usize>,
-    // 메인 창에 마우스 버튼 메시지 기록용 서브클래스를 붙였는지.
-    mouse_capture_hooked: bool,
+    // SNI_INPUT_TRACE 진단에서 마지막으로 본 포인터 위치(논리 픽셀). 휠 입력 줄의 좌표에 쓴다.
+    last_pointer_pos: Option<egui::Pos2>,
     // 앱이 만들어진 시각. 창 상태 기록에 시작 뒤 경과 시간을 붙인다.
     started_at: Instant,
 }
@@ -1823,7 +1680,7 @@ impl App {
             startup_restored: false,
             last_window_state: None,
             main_hwnd: None,
-            mouse_capture_hooked: false,
+            last_pointer_pos: None,
             started_at: Instant::now(),
         };
         if let Some(file) = &app.logfile {
@@ -2271,13 +2128,6 @@ impl App {
                 self.main_hwnd = found.map(|h| h as usize);
                 found
             });
-            // 같은 픽셀을 다시 누르는 배경 클릭도 egui가 받도록 창 메시지 기록을 한 번 붙인다.
-            if let Some(h) = hwnd {
-                if !self.mouse_capture_hooked {
-                    win32_window::install_mouse_capture(h);
-                    self.mouse_capture_hooked = true;
-                }
-            }
             match hwnd {
                 Some(h) => (win32_window::is_iconic(h), win32_window::is_visible(h)),
                 None => (false, true),
@@ -3485,6 +3335,8 @@ impl App {
     }
 
     /// 열린 오버레이(우회 패널, 더보기 메뉴, 북마크 목록, 자동완성)를 그리고 이번 프레임 패널 사각형을 돌려준다.
+    /// 안쪽 ScrollArea는 스크롤바를 항상 숨긴다. 호버하면 오른쪽으로 넓어지는 스크롤바 띠가 오른쪽 끝의 스위치·버튼·행 클릭을
+    /// 가로채기 때문이다. 스크롤바가 안 보여도 휠 스크롤은 그대로 된다.
     fn draw_overlays(&mut self, ctx: &egui::Context, screen: egui::Rect) -> Vec<egui::Rect> {
         let mut rects = Vec::new();
         if self.fullscreen {
@@ -3503,10 +3355,7 @@ impl App {
                         .inner_margin(egui::Margin::same(11.0))
                         .show(ui, |ui| {
                             ui.set_width(PANEL_W - 22.0);
-                            egui::ScrollArea::vertical()
-                                .max_height(max_h)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| self.bypass_panel_ui(ui));
+                            overlay_scroll_area(max_h).show(ui, |ui| self.bypass_panel_ui(ui));
                         });
                 });
             rects.push(area.response.rect);
@@ -3522,10 +3371,7 @@ impl App {
                         .inner_margin(egui::Margin::same(6.0))
                         .show(ui, |ui| {
                             ui.set_width(MENU_W - 14.0);
-                            egui::ScrollArea::vertical()
-                                .max_height(max_h)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| self.more_menu_ui(ui));
+                            overlay_scroll_area(max_h).show(ui, |ui| self.more_menu_ui(ui));
                         });
                 });
             rects.push(area.response.rect);
@@ -3541,10 +3387,7 @@ impl App {
                         .inner_margin(egui::Margin::same(11.0))
                         .show(ui, |ui| {
                             ui.set_width(BOOKMARKS_W - 22.0);
-                            egui::ScrollArea::vertical()
-                                .max_height(max_h)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| self.bookmarks_panel_ui(ui));
+                            overlay_scroll_area(max_h).show(ui, |ui| self.bookmarks_panel_ui(ui));
                         });
                 });
             rects.push(area.response.rect);
@@ -3566,10 +3409,7 @@ impl App {
                         .inner_margin(egui::Margin::same(6.0))
                         .show(ui, |ui| {
                             ui.set_width(w - 14.0);
-                            egui::ScrollArea::vertical()
-                                .max_height(sug_h)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| self.suggestions_ui(ui));
+                            overlay_scroll_area(sug_h).show(ui, |ui| self.suggestions_ui(ui));
                         });
                 });
             rects.push(area.response.rect);
@@ -4585,8 +4425,14 @@ impl eframe::App for App {
     /// 프레임의 입력 이벤트를 egui가 읽기 전에 실행된다. 웹뷰 밖을 누르면 키보드 포커스를 부모 창으로 돌린다.
     /// 웹뷰 영역 클릭은 웹뷰가 받으므로 건드리지 않는다.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        // egui-winit이 버린 같은 픽셀 배경 클릭을 창 메시지 기록으로 보충한다.
-        mouse_clicks::inject_missing_clicks(_ctx, raw_input);
+        // SNI_INPUT_TRACE=1이면 이번 프레임에 egui로 들어온 포인터 입력을 기록 파일에만 남긴다.
+        if input_trace_enabled() {
+            let mut last = self.last_pointer_pos;
+            for line in input_trace_lines(&raw_input.events, &mut last) {
+                self.logfile_only(&line);
+            }
+            self.last_pointer_pos = last;
+        }
         let outside_press = raw_input.events.iter().any(|e| {
             matches!(e, egui::Event::PointerButton { pos, pressed: true, .. } if !self.web_rect.contains(*pos))
         });
@@ -4605,6 +4451,8 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.drain_logs();
+        // 프레임을 그리기 전에 이미 열려 있던 오버레이. 같은 프레임에 누름·뗌이 들어와 방금 연 메뉴는 바깥 클릭으로 닫지 않는다.
+        let overlay_was_open = self.overlay_open() || widgets::any_overlay_open(ctx);
         self.watch_window_state(ctx);
         // 백그라운드 업데이트 확인 결과를 반영하고, 조건이 되면 새 확인을 시작한다.
         self.poll_update_check();
@@ -4747,6 +4595,8 @@ impl eframe::App for App {
             let overlay_rects = self.draw_overlays(ctx, screen);
             // 오버레이와 열기 버튼 바깥을 누르면 모두 닫는다. 콤보 드롭다운이 열려 있으면 그 클릭은 콤보가 처리한다.
             // 오버레이가 열려 있는 동안에는 웹뷰를 숨기므로, 페이지 영역을 누른 클릭도 egui로 들어와 여기서 닫힌다.
+            // 프레임 시작에 열려 있던 오버레이가 있고, 누른 곳이 패널·열기 버튼·컨텍스트 메뉴 안이 아니면 닫는다.
+            // 같은 프레임에 누름·뗌이 함께 들어온 우클릭으로 방금 열린 탭 메뉴는 여기서 닫지 않는다.
             if ctx.input(|i| i.pointer.any_pressed()) && !ctx.memory(|m| m.any_popup_open()) {
                 if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
                     let triggers = [
@@ -4756,8 +4606,9 @@ impl eframe::App for App {
                         self.download_rect,
                     ];
                     let inside = overlay_rects.iter().any(|r| r.contains(pos))
-                        || triggers.iter().any(|r| r.is_positive() && r.contains(pos));
-                    if !inside && (self.overlay_open() || ctx.is_context_menu_open()) {
+                        || triggers.iter().any(|r| r.is_positive() && r.contains(pos))
+                        || context_menu_rect(ctx).is_some_and(|r| r.contains(pos));
+                    if overlay_was_open && !inside {
                         self.close_all_overlays(ctx);
                     }
                 }
@@ -5469,7 +5320,154 @@ mod tests {
         assert!(!ctx.is_context_menu_open());
     }
 
-    /// (주소, 제목) 쌍 목록을 만든다.
+    #[test]
+    fn context_menu_rect_reports_open_menu_area() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("__egui::context_menu");
+        assert_eq!(context_menu_rect(&ctx), None);
+        let mut state = egui::menu::BarState::load(&ctx, id);
+        let root = egui::menu::MenuRoot::new(egui::pos2(10.0, 20.0), egui::Id::new("tab"));
+        root.menu_state.write().rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(160.0, 120.0));
+        **state = Some(root);
+        state.store(&ctx, id);
+        // 메뉴 안 좌표(누른 클릭)는 메뉴 사각형 안이고, 바깥 좌표는 아니다.
+        let rect = context_menu_rect(&ctx).expect("열린 메뉴 사각형");
+        assert!(rect.contains(egui::pos2(40.0, 40.0)));
+        assert!(!rect.contains(egui::pos2(300.0, 300.0)));
+    }
+
+    #[test]
+    fn input_trace_lines_name_each_pointer_event() {
+        let pos = |x, y| egui::pos2(x, y);
+        let button = |button, pressed, p| egui::Event::PointerButton {
+            pos: p,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let events = vec![
+            egui::Event::PointerMoved(pos(300.4, 70.6)),
+            button(egui::PointerButton::Primary, true, pos(300.4, 70.6)),
+            button(egui::PointerButton::Primary, false, pos(300.4, 70.6)),
+            button(egui::PointerButton::Secondary, true, pos(100.0, 20.0)),
+            button(egui::PointerButton::Secondary, false, pos(100.0, 20.0)),
+            button(egui::PointerButton::Middle, true, pos(120.0, 21.0)),
+            button(egui::PointerButton::Middle, false, pos(120.0, 21.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, -1.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+            button(egui::PointerButton::Extra1, true, pos(1.0, 2.0)),
+        ];
+        let mut last = None;
+        let lines = input_trace_lines(&events, &mut last);
+        assert_eq!(
+            lines,
+            vec![
+                "입력: move 300,71",
+                "입력: left-down 300,71",
+                "입력: left-up 300,71",
+                "입력: right-down 100,20",
+                "입력: right-up 100,20",
+                "입력: middle-down 120,21",
+                "입력: middle-up 120,21",
+                // 휠 줄에는 직전에 본 포인터 위치를 쓴다.
+                "입력: wheel 120,21",
+            ]
+        );
+        // X 버튼은 종류 목록에 없으므로 줄을 만들지 않지만 마지막 포인터 위치는 갱신한다.
+        assert_eq!(last, Some(pos(1.0, 2.0)));
+    }
+
+    mod overlay_scroll_regression {
+        use super::*;
+        use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
+
+        fn press(pos: Pos2, pressed: bool) -> Event {
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+        }
+
+        /// 우회 패널과 같은 구조(Area → 팝업 틀 → overlay_scroll_area → 여러 행 + 오른쪽 끝 스위치)를 한 프레임 그린다.
+        fn panel_frame(ctx: &Context, time: f64, events: Vec<Event>, on: &mut bool) -> (Rect, Vec2) {
+            let mut switch_rect = Rect::NOTHING;
+            let mut offset = Vec2::ZERO;
+            let input = RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::Area::new(egui::Id::new("overlay_scroll_test"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(Pos2::new(10.0, 10.0))
+                    .show(ctx, |ui| {
+                        egui::Frame::popup(ui.style())
+                            .inner_margin(egui::Margin::same(11.0))
+                            .show(ui, |ui| {
+                                ui.set_width(300.0);
+                                let out = overlay_scroll_area(120.0).show(ui, |ui| {
+                                    for row in 0..12 {
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.label(format!("항목 {row}"));
+                                                ui.label("설명");
+                                            });
+                                            if row == 0 {
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    switch_rect = widgets::toggle_switch(ui, on).rect;
+                                                });
+                                            }
+                                        });
+                                    }
+                                });
+                                offset = out.state.offset;
+                            });
+                    });
+            });
+            (switch_rect, offset)
+        }
+
+        #[test]
+        fn right_edge_switch_clicks_twice_and_wheel_still_scrolls() {
+            let ctx = Context::default();
+            let mut on = false;
+            panel_frame(&ctx, 0.0, vec![], &mut on);
+            let (rect, _) = panel_frame(&ctx, 0.05, vec![], &mut on);
+            // 스위치 오른쪽 끝 2px. 0.11.1의 스크롤바 띠가 보이던 때에는 이 자리를 띠가 가로채 두 번째 클릭이 먹히지 않았다.
+            let edge = Pos2::new(rect.right() - 2.0, rect.center().y);
+            panel_frame(&ctx, 0.1, vec![Event::PointerMoved(edge)], &mut on);
+            panel_frame(&ctx, 0.2, vec![press(edge, true)], &mut on);
+            panel_frame(&ctx, 0.25, vec![press(edge, false)], &mut on);
+            assert!(on, "오른쪽 끝 첫 클릭에서 켜져야 한다");
+            panel_frame(&ctx, 0.4, vec![Event::PointerMoved(edge)], &mut on);
+            panel_frame(&ctx, 0.5, vec![press(edge, true)], &mut on);
+            panel_frame(&ctx, 0.55, vec![press(edge, false)], &mut on);
+            assert!(!on, "오른쪽 끝 같은 픽셀 두 번째 클릭에서 꺼져야 한다");
+
+            // 패널 위에서 휠을 굴리면 스크롤바가 안 보여도 내용이 내려가야 한다.
+            let over_panel = Pos2::new(100.0, 100.0);
+            let mut offset_y = 0.0;
+            for step in 0..20 {
+                let t = 1.0 + step as f64 * 0.05;
+                let events = vec![
+                    Event::PointerMoved(over_panel),
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: Vec2::new(0.0, -1.0),
+                        modifiers: Modifiers::NONE,
+                    },
+                ];
+                let (_, off) = panel_frame(&ctx, t, events, &mut on);
+                offset_y = off.y;
+                if offset_y > 0.0 {
+                    break;
+                }
+            }
+            assert!(offset_y > 0.0, "휠 스크롤로 내용이 내려가야 한다 (offset {offset_y})");
+        }
+    }    /// (주소, 제목) 쌍 목록을 만든다.
     fn hits(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs.iter().map(|(u, t)| (u.to_string(), t.to_string())).collect()
     }
