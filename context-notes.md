@@ -214,3 +214,5 @@
 - 완전 무인 자동 설치 대신 "자동 다운로드 + 사용자가 누르면 설치하고 다시 시작"으로 했다. 사용 중인 탭을 갑자기 닫지 않기 위해서다.
 - 다운로드 호스트는 github.com과 GitHub 자산 호스트로 제한하고, 로컬 프록시 경유라도 rustls 인증서 검증은 그대로 둔다.
 - 실제 흐름 검증은 `SNI_UPDATE_TEST_CURRENT=0.1.0`으로 현재 버전을 낮춰 공개된 최신 릴리스로 업데이트되는지 본다.
+- 실행 확인(2026-12-20): 0.12.0을 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1`로 설치하면 실행 중인 앱은 Restart Manager(`CloseApplications=yes`)가 닫고, 설치 뒤 `[Run]`의 `ShouldRelaunch` 항목으로 다시 실행되며 세션이 복원된다. `SNI_UPDATE_TEST_CURRENT=0.1.0`으로 띄우면 v0.11.2를 내려받아 "준비됨 (SHA256 확인)"을 남기고, 메뉴 "업데이트 0.11.2 설치하고 다시 시작"을 누르면 세션 저장 → 설치 프로그램 실행 → 창 닫기 → 0.11.2 설치까지 이어졌다(0.11.2 설치 프로그램에는 재실행 항목이 없어 다시 뜨지 않는 것이 정상).
+- Git Bash에서 설치 프로그램에 `/VERYSILENT` 같은 인자를 넘기면 경로로 바뀌어 무시된다. `MSYS_NO_PATHCONV=1`을 붙여야 한다.
