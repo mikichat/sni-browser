@@ -37,7 +37,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use rustls::ClientConfig;
@@ -99,6 +99,48 @@ const SETTINGS_SAVE_DELAY_MS: u64 = 300;
 
 /// 백그라운드 업데이트 확인 스레드가 보내는 결과.
 type UpdateMsg = Result<update::Release, String>;
+
+/// 업데이트 설치 파일 내려받기 스레드가 보내는 메시지.
+enum DownloadMsg {
+    /// 받은 바이트와 전체 바이트(Content-Length가 없으면 None).
+    Progress { received: u64, total: Option<u64> },
+    /// 검증된 설치 파일 경로 또는 실패 사유.
+    Done(Result<PathBuf, String>),
+}
+
+/// 업데이트 진행 상태.
+#[derive(Debug, Clone, PartialEq)]
+enum UpdateState {
+    /// 새 버전이 없거나 업데이트 확인이 꺼진 상태.
+    None,
+    /// 새 버전을 찾아 설치 파일을 내려받는 중.
+    Downloading {
+        release: update::Release,
+        received: u64,
+        total: Option<u64>,
+    },
+    /// 설치 파일 내려받기와 SHA256 확인이 끝난 상태.
+    Ready { release: update::Release, path: PathBuf },
+    /// 설치 파일을 받지 못했거나 해시가 없어 자동 설치를 하지 않는 상태.
+    Failed { release: update::Release, reason: String },
+}
+
+impl UpdateState {
+    /// 상태가 가리키는 릴리스. None 상태면 None이다.
+    fn release(&self) -> Option<&update::Release> {
+        match self {
+            UpdateState::None => None,
+            UpdateState::Downloading { release, .. }
+            | UpdateState::Ready { release, .. }
+            | UpdateState::Failed { release, .. } => Some(release),
+        }
+    }
+
+    /// 메뉴 항목과 ⋯ 버튼의 점을 보여 줘야 하면 true다.
+    fn shows_update(&self) -> bool {
+        !matches!(self, UpdateState::None)
+    }
+}
 
 /// 백그라운드 파비콘 받기 스레드가 보내는 결과. 16×16 RGBA 픽셀이거나 실패 사유다.
 struct FaviconMsg {
@@ -446,9 +488,149 @@ fn screenshot_shot_delay_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// 태그에서 앞의 v/V와 앞뒤 공백을 떼고 버전 글자만 남긴다.
+fn update_version_text(tag: &str) -> &str {
+    tag.trim().trim_start_matches(['v', 'V'])
+}
+
 /// ⋯ 메뉴 맨 위 업데이트 항목의 이름. 태그 앞의 v/V를 떼고 "업데이트 0.x.y 받기"로 쓴다.
 fn update_menu_label(tag: &str) -> String {
-    format!("업데이트 {} 받기", tag.trim().trim_start_matches(['v', 'V']))
+    format!("업데이트 {} 받기", update_version_text(tag))
+}
+
+/// 더보기 메뉴 맨 위 업데이트 항목을 눌렀을 때 할 일.
+#[derive(Debug, Clone, PartialEq)]
+enum UpdateAction {
+    /// 받는 중이라 누를 수 없다.
+    None,
+    /// 준비된 설치 파일을 실행하고 앱을 다시 시작한다.
+    Install(PathBuf),
+    /// 릴리스 페이지를 새 탭으로 연다.
+    OpenPage(String),
+}
+
+/// 더보기 메뉴 맨 위에 둘 업데이트 항목.
+#[derive(Debug, Clone, PartialEq)]
+struct UpdateMenuItem {
+    label: String,
+    hover: String,
+    action: UpdateAction,
+}
+
+/// 업데이트 상태에 맞는 메뉴 항목을 만든다. 표시할 릴리스가 없으면 None이다.
+/// 받는 중이면 진행률을 붙인 비활성 항목, 준비됨이면 설치하고 다시 시작, 실패나 해시 없음이면 받기 항목이다.
+fn update_menu_item(state: &UpdateState) -> Option<UpdateMenuItem> {
+    match state {
+        UpdateState::None => None,
+        UpdateState::Downloading { release, received, total } => {
+            let version = update_version_text(&release.tag);
+            let label = match update_percent(*received, *total) {
+                Some(pct) => format!("업데이트 {version} 받는 중 {pct}%"),
+                None => format!("업데이트 {version} 받는 중"),
+            };
+            Some(UpdateMenuItem {
+                label,
+                hover: "설치 파일을 내려받는 중입니다".to_string(),
+                action: UpdateAction::None,
+            })
+        }
+        UpdateState::Ready { release, path } => Some(UpdateMenuItem {
+            label: format!(
+                "업데이트 {} 설치하고 다시 시작",
+                update_version_text(&release.tag)
+            ),
+            hover: "세션을 저장하고 설치 프로그램을 실행한 뒤 앱을 다시 시작합니다".to_string(),
+            action: UpdateAction::Install(path.clone()),
+        }),
+        UpdateState::Failed { release, reason } => {
+            let hover = if reason.is_empty() {
+                "릴리스 페이지를 새 탭으로 엽니다".to_string()
+            } else {
+                format!("내려받지 못했습니다({reason}). 릴리스 페이지를 새 탭으로 엽니다")
+            };
+            Some(UpdateMenuItem {
+                label: update_menu_label(&release.tag),
+                hover,
+                action: UpdateAction::OpenPage(release.html_url.clone()),
+            })
+        }
+    }
+}
+
+/// 받은 바이트와 전체 바이트로 진행률(0~100)을 계산한다. 전체를 모르거나 0이면 None이다.
+/// 받은 양이 전체를 넘으면 100으로 멈춘다.
+fn update_percent(received: u64, total: Option<u64>) -> Option<u8> {
+    let total = total?;
+    if total == 0 {
+        return None;
+    }
+    let clamped = received.min(total);
+    Some(((clamped as u128 * 100) / total as u128) as u8)
+}
+
+/// 진행 메시지를 1% 또는 0.5초 단위로 줄이는 필터.
+struct ProgressThrottle {
+    last_sent: Option<Instant>,
+    last_percent: Option<u8>,
+}
+
+impl ProgressThrottle {
+    /// 아직 아무것도 보내지 않은 필터를 만든다.
+    fn new() -> Self {
+        Self { last_sent: None, last_percent: None }
+    }
+
+    /// 첫 값이거나, 마지막 전송에서 1% 이상 늘었거나, 0.5초가 지났으면 보낸다.
+    /// 보내기로 하면 기준 시각과 퍼센트를 이번 값으로 갱신한다.
+    fn should_send(&mut self, received: u64, total: Option<u64>, now: Instant) -> bool {
+        let percent = update_percent(received, total);
+        let time_due = self
+            .last_sent
+            .map_or(true, |t| now.saturating_duration_since(t) >= Duration::from_millis(500));
+        let percent_changed = match (percent, self.last_percent) {
+            (Some(now_pct), Some(last)) => now_pct.saturating_sub(last) >= 1,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if time_due || percent_changed {
+            self.last_sent = Some(now);
+            self.last_percent = percent;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// 새 버전을 확인한 직후의 상태. 설치 주소와 SHA256 해시가 둘 다 있으면 받는 중으로,
+/// 없으면 자동 설치하지 않고 릴리스 페이지 열기 상태로 둔다.
+fn initial_update_state(release: update::Release) -> UpdateState {
+    if release.setup_url.is_some() && release.setup_sha256.is_some() {
+        UpdateState::Downloading { release, received: 0, total: None }
+    } else {
+        UpdateState::Failed { release, reason: "SHA256 정보 없음".to_string() }
+    }
+}
+
+/// 내려받기 결과를 다음 상태로 바꾼다. 성공이면 준비됨, 실패면 실패 상태다.
+fn update_state_after_download(release: update::Release, result: Result<PathBuf, String>) -> UpdateState {
+    match result {
+        Ok(path) => UpdateState::Ready { release, path },
+        Err(reason) => UpdateState::Failed { release, reason },
+    }
+}
+
+/// 받는 중 상태에 진행 값을 반영한다. 다른 상태면 그대로 둔다.
+fn apply_update_progress(state: &mut UpdateState, received: u64, total: Option<u64>) {
+    if let UpdateState::Downloading { received: r, total: t, .. } = state {
+        *r = received;
+        *t = total;
+    }
+}
+
+/// 업데이트 확인 간격을 검사해야 하면 true다. 테스트용 기준 버전이 설정돼 있으면 간격을 무시한다.
+fn update_check_is_due(last_unix: u64, now: u64, test_override: bool) -> bool {
+    test_override || update::should_check(last_unix, now)
 }
 
 /// 16×16 RGBA 픽셀로 egui 파비콘 텍스처를 만든다. 크기가 맞지 않으면 None이다.
@@ -850,6 +1032,19 @@ fn menu_row(ui: &mut egui::Ui, label: &str, right: Option<&str>) -> egui::Respon
         );
     }
     response
+}
+
+/// 누를 수 없는 메뉴 한 줄(높이 32). 글자를 흐리게 그려 비활성 모양으로 보여 준다.
+fn menu_row_disabled(ui: &mut egui::Ui, label: &str) {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::hover());
+    ui.painter().text(
+        egui::pos2(rect.left() + 10.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.0),
+        color::DIM,
+    );
 }
 
 /// 메뉴 안의 하위 목록 한 줄(높이 26). 들여 쓰고 글자를 조금 작게 그린다.
@@ -1445,8 +1640,12 @@ struct App {
     settings_save_due: Option<Instant>,
     // 백그라운드 업데이트 확인 스레드의 결과 수신기. 확인 중이 아니면 None이다.
     update_rx: Option<Receiver<UpdateMsg>>,
-    // 새 버전이 있으면 그 릴리스. ⋯ 버튼의 점과 메뉴 맨 위 항목에 쓴다.
-    update_available: Option<update::Release>,
+    // 업데이트 설치 파일 내려받기 스레드의 메시지 수신기. 내려받는 중이 아니면 None이다.
+    download_rx: Option<Receiver<DownloadMsg>>,
+    // 업데이트 진행 상태. ⋯ 버튼의 점과 메뉴 맨 위 항목에 쓴다.
+    update_state: UpdateState,
+    // 테스트 기준 버전(SNI_UPDATE_TEST_CURRENT)이 있을 때 이번 실행에서 이미 확인을 시작했는지.
+    update_test_checked: bool,
     // 탭별 파비콘 텍스처와 그 텍스처가 속한 호스트. 탭 줄에 넘긴다.
     favicon_textures: HashMap<TabId, egui::TextureHandle>,
     favicon_hosts: HashMap<TabId, String>,
@@ -1636,7 +1835,9 @@ impl App {
             last_update_check: saved.last_update_check,
             settings_save_due: None,
             update_rx: None,
-            update_available: None,
+            download_rx: None,
+            update_state: UpdateState::None,
+            update_test_checked: false,
             favicon_textures: HashMap::new(),
             favicon_hosts: HashMap::new(),
             favicon_pending: HashMap::new(),
@@ -2828,8 +3029,13 @@ impl App {
 
     /// 업데이트 확인 때가 되면 백그라운드 스레드에서 최신 릴리스를 조회한다.
     /// 시작 30초가 지났고, 설정 check_updates가 켜져 있고, 마지막 확인에서 하루가 지났을 때만 한 번 시작한다.
+    /// SNI_UPDATE_TEST_CURRENT로 기준 버전을 바꾼 테스트 중에는 하루 간격을 무시하되 마지막 확인 시각은 저장하지 않는다.
     fn maybe_start_update_check(&mut self, ctx: &egui::Context) {
-        if !self.check_updates || self.update_rx.is_some() || self.update_available.is_some() {
+        if !self.check_updates
+            || self.update_rx.is_some()
+            || self.download_rx.is_some()
+            || self.update_state.shows_update()
+        {
             return;
         }
         if self.started_at.elapsed() < std::time::Duration::from_secs(UPDATE_CHECK_DELAY_SECS) {
@@ -2838,12 +3044,21 @@ impl App {
         let Some(port) = self.proxy_port else {
             return;
         };
+        let test_override = update::test_override_active();
         let now = history::now_unix();
-        if !update::should_check(self.last_update_check, now) {
+        if !update_check_is_due(self.last_update_check, now, test_override) {
             return;
         }
-        self.last_update_check = now;
-        self.save_current_settings();
+        if test_override {
+            // 간격은 무시하되 같은 실행에서 확인을 반복하지는 않는다. 마지막 확인 시각도 저장하지 않는다.
+            if self.update_test_checked {
+                return;
+            }
+            self.update_test_checked = true;
+        } else {
+            self.last_update_check = now;
+            self.save_current_settings();
+        }
         let (tx, rx) = channel::<UpdateMsg>();
         self.update_rx = Some(rx);
         let ctx = ctx.clone();
@@ -2858,8 +3073,9 @@ impl App {
     }
 
     /// 백그라운드 업데이트 확인 결과를 반영한다. 새 버전이면 ⋯ 버튼의 점과 메뉴 항목이 생기고,
+    /// 설치 주소와 SHA256 해시가 둘 다 있으면 바로 설치 파일 내려받기를 시작한다.
     /// 최신이거나 실패하면 아무것도 보이지 않는다. 실패는 기록 파일에만 남긴다.
-    fn poll_update_check(&mut self) {
+    fn poll_update_check(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.update_rx else {
             return;
         };
@@ -2868,17 +3084,17 @@ impl App {
             Err(_) => return,
         };
         self.update_rx = None;
-        let current = env!("CARGO_PKG_VERSION");
+        let current = update::current_version();
         match result {
             Ok(release) => {
-                if update::is_newer(current, release.version) {
+                if update::is_newer(&current, release.version) {
                     self.logfile_only(&format!(
                         "업데이트 확인: 새 버전 {} (현재 {})",
                         release.tag, current
                     ));
-                    self.update_available = Some(release);
+                    self.apply_release_for_update(ctx, release);
                 } else {
-                    self.update_available = None;
+                    self.update_state = UpdateState::None;
                     self.logfile_only(&format!(
                         "업데이트 확인: 최신 {} (현재 {})",
                         release.tag, current
@@ -2887,6 +3103,114 @@ impl App {
             }
             Err(e) => {
                 self.logfile_only(&format!("업데이트 확인 실패: {e}"));
+            }
+        }
+    }
+
+    /// 새 버전을 확인한 뒤의 상태 전이. 설치 주소와 SHA256 해시가 둘 다 있으면
+    /// 백그라운드 스레드에서 설치 파일을 내려받고, 없으면 자동 설치하지 않고 릴리스 페이지 열기로 둔다.
+    fn apply_release_for_update(&mut self, ctx: &egui::Context, release: update::Release) {
+        let Some(port) = self.proxy_port else {
+            self.update_state = UpdateState::Failed {
+                release,
+                reason: "로컬 프록시 없음".to_string(),
+            };
+            return;
+        };
+        let can_download = release.setup_url.is_some() && release.setup_sha256.is_some();
+        self.update_state = initial_update_state(release.clone());
+        if !can_download {
+            return;
+        }
+        self.push_log(format!(
+            "업데이트 {} 내려받기 시작",
+            update_version_text(&release.tag)
+        ));
+        let (tx, rx) = channel::<DownloadMsg>();
+        self.download_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let progress_ctx = ctx.clone();
+            let mut throttle = ProgressThrottle::new();
+            let result = update::download_setup(port, &release, &mut |received, total| {
+                if throttle.should_send(received, total, Instant::now()) {
+                    let _ = progress_tx.send(DownloadMsg::Progress { received, total });
+                    progress_ctx.request_repaint();
+                }
+            });
+            let _ = tx.send(DownloadMsg::Done(result));
+            ctx.request_repaint();
+        });
+    }
+
+    /// 내려받기 스레드가 보낸 진행과 결과를 반영한다. 결과가 오면 메뉴 항목과 기록을 바꾼다.
+    fn poll_update_download(&mut self) {
+        if self.download_rx.is_none() {
+            return;
+        }
+        let mut progress: Option<(u64, Option<u64>)> = None;
+        let mut done: Option<Result<PathBuf, String>> = None;
+        if let Some(rx) = &self.download_rx {
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    DownloadMsg::Progress { received, total } => progress = Some((received, total)),
+                    DownloadMsg::Done(result) => {
+                        done = Some(result);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((received, total)) = progress {
+            apply_update_progress(&mut self.update_state, received, total);
+        }
+        let Some(result) = done else {
+            return;
+        };
+        self.download_rx = None;
+        let release = match std::mem::replace(&mut self.update_state, UpdateState::None) {
+            UpdateState::Downloading { release, .. } => release,
+            other => {
+                self.update_state = other;
+                return;
+            }
+        };
+        let version = update_version_text(&release.tag).to_string();
+        let message = match &result {
+            Ok(_) => format!("업데이트 {version} 준비됨 (SHA256 확인)"),
+            Err(e) => format!("업데이트 내려받기 실패: {e}"),
+        };
+        self.update_state = update_state_after_download(release, result);
+        self.push_log(message);
+    }
+
+    /// 준비된 설치 파일을 실행한다. 세션과 대기 중인 설정 저장을 바로 쓰고, 설치 프로그램을
+    /// 분리 실행한 뒤 창을 닫는다. 실행에 실패하면 기록을 남기고 릴리스 페이지를 새 탭으로 연다.
+    fn install_update(&mut self, ctx: &egui::Context, path: &std::path::Path) {
+        let Some(release) = self.update_state.release().cloned() else {
+            return;
+        };
+        // 누르는 사이에 기준 버전이 바뀌었을 수 있으므로 더 새로운 버전인지 한 번 더 확인한다.
+        if !update::is_newer(&update::current_version(), release.version) {
+            self.push_log("업데이트 설치 건너뜀: 이미 최신 버전입니다");
+            self.update_state = UpdateState::None;
+            return;
+        }
+        self.save_session_now(false);
+        if self.settings_save_due.is_some() {
+            self.flush_settings();
+        }
+        match update::launch_installer(path) {
+            Ok(()) => {
+                self.push_log("업데이트 설치 프로그램 실행");
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(e) => {
+                self.push_log(format!("업데이트 설치 프로그램 실행 실패: {e}"));
+                self.open_tab(&release.html_url, false, true);
+                self.push_log(format!("업데이트 페이지 열기: {}", release.html_url));
+                self.close_overlays();
             }
         }
     }
@@ -3100,7 +3424,7 @@ impl App {
                     let more = theme::icon_button(ui, Icon::More, "더보기 메뉴", true);
                     self.more_rect = more.rect;
                     // 새 버전이 있으면 ⋯ 버튼 오른쪽 위에 SIGNAL 점을 찍는다.
-                    if self.check_updates && self.update_available.is_some() {
+                    if self.check_updates && self.update_state.shows_update() {
                         ui.painter().circle_filled(
                             egui::pos2(more.rect.right() - 8.0, more.rect.top() + 8.0),
                             3.0,
@@ -3845,7 +4169,10 @@ impl App {
         if let Some(on) = new_check_updates {
             self.check_updates = on;
             if !on {
-                self.update_available = None;
+                // 끄면 진행 중인 확인과 내려받기 결과를 버리고 상태를 비운다.
+                self.update_rx = None;
+                self.download_rx = None;
+                self.update_state = UpdateState::None;
             }
             self.push_log(format!(
                 "업데이트 확인: {}. {}",
@@ -3996,16 +4323,30 @@ impl App {
         let mut open_dl_path: Option<PathBuf> = None;
         let mut set_engine: Option<SearchEngine> = None;
         let mut open_update: Option<String> = None;
+        let mut install_update: Option<PathBuf> = None;
 
-        // 새 버전이 있으면 메뉴 맨 위에 "업데이트 0.x.y 받기" 항목을 둔다. 누르면 릴리스 페이지를 새 탭으로 연다.
+        // 새 버전이 있으면 메뉴 맨 위에 업데이트 항목을 둔다. 받는 중이면 비활성,
+        // 준비됨이면 설치하고 다시 시작, 실패하거나 해시가 없으면 릴리스 페이지 열기다.
         if self.check_updates {
-            if let Some(release) = &self.update_available {
-                let label = update_menu_label(&release.tag);
-                if menu_row(ui, &label, None)
-                    .on_hover_text("릴리스 페이지를 새 탭으로 엽니다")
-                    .clicked()
-                {
-                    open_update = Some(release.html_url.clone());
+            if let Some(item) = update_menu_item(&self.update_state) {
+                match item.action {
+                    UpdateAction::None => menu_row_disabled(ui, &item.label),
+                    UpdateAction::Install(path) => {
+                        if menu_row(ui, &item.label, None)
+                            .on_hover_text(item.hover.as_str())
+                            .clicked()
+                        {
+                            install_update = Some(path);
+                        }
+                    }
+                    UpdateAction::OpenPage(url) => {
+                        if menu_row(ui, &item.label, None)
+                            .on_hover_text(item.hover.as_str())
+                            .clicked()
+                        {
+                            open_update = Some(url);
+                        }
+                    }
                 }
                 ui.separator();
             }
@@ -4082,7 +4423,10 @@ impl App {
             open_logs = true;
         }
 
-        if let Some(url) = open_update {
+        if let Some(path) = install_update {
+            let ctx = ui.ctx().clone();
+            self.install_update(&ctx, &path);
+        } else if let Some(url) = open_update {
             self.open_tab(&url, false, true);
             self.push_log(format!("업데이트 페이지 열기: {url}"));
             self.close_overlays();
@@ -4519,8 +4863,9 @@ impl eframe::App for App {
         // 프레임을 그리기 전에 이미 열려 있던 오버레이. 같은 프레임에 누름·뗌이 들어와 방금 연 메뉴는 바깥 클릭으로 닫지 않는다.
         let overlay_was_open = self.overlay_open() || widgets::any_overlay_open(ctx);
         self.watch_window_state(ctx);
-        // 백그라운드 업데이트 확인 결과를 반영하고, 조건이 되면 새 확인을 시작한다.
-        self.poll_update_check();
+        // 백그라운드 업데이트 확인·내려받기 결과를 반영하고, 조건이 되면 새 확인을 시작한다.
+        self.poll_update_check(ctx);
+        self.poll_update_download();
         self.maybe_start_update_check(ctx);
         // 예약한 설정 저장이 때가 되면 지금 한다. 아직이면 그 시각에 다시 그리게 한다.
         if let Some(due) = self.settings_save_due {
@@ -5876,6 +6221,187 @@ mod tests {
         assert_eq!(update_menu_label(" V1.0.0 "), "업데이트 1.0.0 받기");
     }
 
+    /// 테스트용 릴리스. setup이 true면 설치 주소와 64자 SHA256 해시를 채운다.
+    fn test_release(version: (u32, u32, u32), setup: bool) -> update::Release {
+        let text = format!("{}.{}.{}", version.0, version.1, version.2);
+        update::Release {
+            tag: format!("v{text}"),
+            version,
+            html_url: format!("https://github.com/mikichat/sni-browser/releases/tag/v{text}"),
+            setup_url: setup.then(|| {
+                format!("https://github.com/mikichat/sni-browser/releases/download/v{text}/sni-browser-{text}-setup.exe")
+            }),
+            setup_sha256: setup.then(|| "ab".repeat(32)),
+        }
+    }
+
+    #[test]
+    fn update_menu_item_downloading_shows_progress_and_is_disabled() {
+        let state = UpdateState::Downloading {
+            release: test_release((0, 12, 0), true),
+            received: 250,
+            total: Some(1000),
+        };
+        let item = update_menu_item(&state).expect("받는 중 항목");
+        assert_eq!(item.label, "업데이트 0.12.0 받는 중 25%");
+        assert_eq!(item.action, UpdateAction::None);
+
+        let unknown_total = UpdateState::Downloading {
+            release: test_release((0, 12, 0), true),
+            received: 250,
+            total: None,
+        };
+        let item = update_menu_item(&unknown_total).expect("받는 중 항목");
+        assert_eq!(item.label, "업데이트 0.12.0 받는 중");
+        assert_eq!(item.action, UpdateAction::None);
+    }
+
+    #[test]
+    fn update_menu_item_ready_offers_install_and_restart() {
+        let path = PathBuf::from("C:/x/sni-browser-0.12.0-setup.exe");
+        let state = UpdateState::Ready {
+            release: test_release((0, 12, 0), true),
+            path: path.clone(),
+        };
+        let item = update_menu_item(&state).expect("설치 항목");
+        assert_eq!(item.label, "업데이트 0.12.0 설치하고 다시 시작");
+        assert_eq!(item.action, UpdateAction::Install(path));
+    }
+
+    #[test]
+    fn update_menu_item_failed_returns_to_release_page() {
+        let release = test_release((0, 12, 0), false);
+        let state = UpdateState::Failed {
+            release: release.clone(),
+            reason: "SHA256 정보 없음".to_string(),
+        };
+        let item = update_menu_item(&state).expect("받기 항목");
+        assert_eq!(item.label, "업데이트 0.12.0 받기");
+        assert_eq!(item.action, UpdateAction::OpenPage(release.html_url.clone()));
+        assert!(item.hover.contains("SHA256 정보 없음"), "{}", item.hover);
+    }
+
+    #[test]
+    fn update_menu_item_hidden_without_release() {
+        assert_eq!(update_menu_item(&UpdateState::None), None);
+    }
+
+    #[test]
+    fn update_percent_handles_ranges_and_missing_total() {
+        assert_eq!(update_percent(0, Some(1000)), Some(0));
+        assert_eq!(update_percent(500, Some(1000)), Some(50));
+        assert_eq!(update_percent(1000, Some(1000)), Some(100));
+        assert_eq!(update_percent(1500, Some(1000)), Some(100));
+        assert_eq!(update_percent(500, None), None);
+        assert_eq!(update_percent(0, Some(0)), None);
+        assert_eq!(update_percent(u64::MAX, Some(u64::MAX)), Some(100));
+    }
+
+    #[test]
+    fn progress_throttle_sends_first_then_one_percent_or_half_second() {
+        let start = Instant::now();
+        let mut throttle = ProgressThrottle::new();
+        assert!(throttle.should_send(0, Some(1000), start));
+        // 같은 퍼센트에 시간도 지나지 않으면 보내지 않는다.
+        assert!(!throttle.should_send(4, Some(1000), start + Duration::from_millis(100)));
+        // 1% 이상 늘면 바로 보낸다.
+        assert!(throttle.should_send(10, Some(1000), start + Duration::from_millis(120)));
+        assert!(!throttle.should_send(15, Some(1000), start + Duration::from_millis(200)));
+        // 퍼센트가 그대로여도 0.5초가 지나면 보낸다.
+        assert!(throttle.should_send(15, Some(1000), start + Duration::from_millis(620)));
+    }
+
+    #[test]
+    fn progress_throttle_without_total_uses_time_only() {
+        let start = Instant::now();
+        let mut throttle = ProgressThrottle::new();
+        assert!(throttle.should_send(100, None, start));
+        assert!(!throttle.should_send(200, None, start + Duration::from_millis(300)));
+        assert!(throttle.should_send(200, None, start + Duration::from_millis(500)));
+        // 전체를 알게 되면 퍼센트가 새로 생기므로 바로 보낸다.
+        assert!(throttle.should_send(200, Some(500), start + Duration::from_millis(520)));
+    }
+
+    #[test]
+    fn initial_state_downloads_only_with_url_and_hash() {
+        let release = test_release((0, 12, 0), true);
+        match initial_update_state(release.clone()) {
+            UpdateState::Downloading { release: r, received, total } => {
+                assert_eq!(r, release);
+                assert_eq!(received, 0);
+                assert_eq!(total, None);
+            }
+            other => panic!("받는 중이어야 한다: {other:?}"),
+        }
+        let no_hash = update::Release {
+            setup_sha256: None,
+            ..test_release((0, 12, 0), true)
+        };
+        assert!(matches!(
+            initial_update_state(no_hash),
+            UpdateState::Failed { .. }
+        ));
+        let no_url = update::Release {
+            setup_url: None,
+            ..test_release((0, 12, 0), true)
+        };
+        assert!(matches!(
+            initial_update_state(no_url),
+            UpdateState::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn update_state_transitions_follow_download_result() {
+        let release = test_release((0, 12, 0), true);
+        let mut state = initial_update_state(release.clone());
+        assert!(state.shows_update());
+        assert_eq!(state.release(), Some(&release));
+        apply_update_progress(&mut state, 400, Some(1000));
+        assert_eq!(
+            state,
+            UpdateState::Downloading {
+                release: release.clone(),
+                received: 400,
+                total: Some(1000),
+            }
+        );
+        let ready = update_state_after_download(
+            release.clone(),
+            Ok(PathBuf::from("C:/x/sni-browser-0.12.0-setup.exe")),
+        );
+        assert_eq!(
+            ready,
+            UpdateState::Ready {
+                release: release.clone(),
+                path: PathBuf::from("C:/x/sni-browser-0.12.0-setup.exe"),
+            }
+        );
+        // 준비된 뒤에 늦게 온 진행 메시지는 상태를 바꾸지 않는다.
+        let mut late = ready.clone();
+        apply_update_progress(&mut late, 999, Some(1000));
+        assert_eq!(late, ready);
+        let failed = update_state_after_download(release.clone(), Err("해시 불일치".to_string()));
+        assert_eq!(
+            failed,
+            UpdateState::Failed {
+                release,
+                reason: "해시 불일치".to_string(),
+            }
+        );
+        assert!(!UpdateState::None.shows_update());
+        assert_eq!(UpdateState::None.release(), None);
+    }
+
+    #[test]
+    fn update_check_interval_is_skipped_only_for_test_override() {
+        // 테스트 기준 버전이 없으면 하루 간격을 그대로 지킨다.
+        assert!(update_check_is_due(0, 1_800_000_000, false));
+        assert!(!update_check_is_due(1_000, 1_000 + 10, false));
+        assert!(update_check_is_due(1_000, 1_000 + 24 * 60 * 60, false));
+        // 테스트 기준 버전이 있으면 방금 확인했어도 다시 확인한다.
+        assert!(update_check_is_due(1_000, 1_010, true));
+    }
     #[test]
     fn check_updates_defaults_to_on_and_round_trips() {
         assert!(Settings::default().check_updates);
