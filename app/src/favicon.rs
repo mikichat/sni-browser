@@ -37,11 +37,16 @@ const PNG_SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 /// 최상위 문서에서 파비콘 주소를 골라 `{"type":"favicon","href":...}`로 앱에 보내는 스크립트를 돌려준다.
 /// 16~32px 아이콘을 우선하고 SVG는 건너뛴다. 아이콘이 없으면 `origin/favicon.ico`를 보낸다.
+/// 처음 한 번 보고한 뒤에는 head의 link 변화(MutationObserver)와 pushState·replaceState·popstate 뒤 300ms마다 다시 고르고, 주소가 바뀐 때만 보낸다.
+/// 탭마다 여러 번 실행해도 감시는 한 번만 붙는다(`window.__sniFaviconCheck`).
 pub fn favicon_script() -> &'static str {
     r#"(function () {
   'use strict';
   if (window.top !== window) return;
   if (location.protocol !== 'http:' && location.protocol !== 'https:') return;
+  if (window.__sniFaviconCheck) { window.__sniFaviconCheck(); return; }
+  var last = '';
+  var timer = 0;
   function sizeScore(el, rels) {
     if (rels.indexOf('apple-touch-icon') >= 0 || rels.indexOf('apple-touch-icon-precomposed') >= 0) return 1;
     var sizes = (el.getAttribute('sizes') || '').toLowerCase().split(/\s+/);
@@ -71,14 +76,40 @@ pub fn favicon_script() -> &'static str {
     }
     return best || (location.origin + '/favicon.ico');
   }
-  function send() {
+  function check() {
     if (!window.ipc || !window.ipc.postMessage) return;
-    window.ipc.postMessage(JSON.stringify({ type: 'favicon', href: pick() }));
+    var href = pick();
+    if (href === last) return;
+    last = href;
+    window.ipc.postMessage(JSON.stringify({ type: 'favicon', href: href }));
   }
+  function later() {
+    clearTimeout(timer);
+    timer = setTimeout(check, 300);
+  }
+  function start() {
+    if (window.MutationObserver && document.head) {
+      new MutationObserver(check).observe(document.head, {
+        childList: true, subtree: true, attributes: true, attributeFilter: ['href', 'rel', 'sizes']
+      });
+    }
+    ['pushState', 'replaceState'].forEach(function (name) {
+      var orig = history[name];
+      if (typeof orig !== 'function') return;
+      history[name] = function () {
+        var result = orig.apply(this, arguments);
+        later();
+        return result;
+      };
+    });
+    window.addEventListener('popstate', later);
+    check();
+  }
+  window.__sniFaviconCheck = check;
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', send, { once: true });
+    document.addEventListener('DOMContentLoaded', start, { once: true });
   } else {
-    send();
+    start();
   }
 })();"#
 }
@@ -326,7 +357,8 @@ fn decode_ico(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     })
 }
 
-/// ICO 안의 32비트 BMP(DIB) 항목을 디코드한다. 알파가 모두 0이면 AND 마스크(1=투명)로 투명도를 정한다.
+/// ICO 안의 BMP(DIB) 항목을 디코드한다. 32비트는 자기 알파를 쓰고, 4·8비트는 헤더 뒤 팔레트(BGRA)의 색을 쓴다.
+/// 4·8비트이거나 32비트 알파가 모두 0이면 AND 마스크(1=투명)로 투명도를 정한다. 마스크가 없으면 불투명이다.
 fn decode_dib(d: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let header = u32_le(d, 0)? as usize;
     let width = i32_le(d, 4)?;
@@ -334,28 +366,51 @@ fn decode_dib(d: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let height2 = i32_le(d, 8)?;
     let bpp = u16_le(d, 14)?;
     let compression = u32_le(d, 16)?;
-    if header < 40 || bpp != 32 || compression != 0 || width <= 0 || height2 <= 0 || height2 % 2 != 0 {
+    if header < 40 || compression != 0 || width <= 0 || height2 <= 0 || height2 % 2 != 0 {
         return None;
     }
     let (w, h) = (width as usize, (height2 / 2) as usize);
     if w > 256 || h > 256 {
         return None;
     }
-    let xor_stride = w * 4;
+    // 팔레트는 헤더 바로 뒤에 온다. biClrUsed(오프셋 32)가 0이면 2^bpp개다.
+    let (palette, data_at): (&[u8], usize) = match bpp {
+        32 => (&[], header),
+        4 | 8 => {
+            let max = 1usize << bpp;
+            let used = u32_le(d, 32)? as usize;
+            let n = if used == 0 { max } else { used };
+            if n > max {
+                return None;
+            }
+            let end = header.checked_add(n * 4)?;
+            (d.get(header..end)?, end)
+        }
+        _ => return None,
+    };
+    let xor_stride = (w * bpp as usize).div_ceil(32) * 4;
     let and_stride = w.div_ceil(32) * 4;
-    let xor = d.get(header..header + xor_stride * h)?;
-    let and = d.get(header + xor_stride * h..header + xor_stride * h + and_stride * h);
+    let xor = d.get(data_at..data_at + xor_stride * h)?;
+    let and_at = data_at + xor_stride * h;
+    let and = d.get(and_at..and_at + and_stride * h);
     let mut rgba = vec![0u8; w * h * 4];
     for y in 0..h {
         // BMP는 아래 행부터 저장한다.
-        let src = (h - 1 - y) * xor_stride;
+        let row = &xor[(h - 1 - y) * xor_stride..(h - y) * xor_stride];
         for x in 0..w {
-            let s = src + x * 4;
             let dst = (y * w + x) * 4;
-            rgba[dst..dst + 4].copy_from_slice(&[xor[s + 2], xor[s + 1], xor[s], xor[s + 3]]);
+            if bpp == 32 {
+                let s = x * 4;
+                rgba[dst..dst + 4].copy_from_slice(&[row[s + 2], row[s + 1], row[s], row[s + 3]]);
+            } else {
+                // 8비트는 바이트 하나가 색 번호, 4비트는 한 바이트에 왼쪽 픽셀이 위 4비트다.
+                let raw = if bpp == 8 { row[x] } else { (row[x / 2] >> (4 * (1 - x % 2))) & 0x0f };
+                let c = palette.get(raw as usize * 4..raw as usize * 4 + 4)?;
+                rgba[dst..dst + 4].copy_from_slice(&[c[2], c[1], c[0], 255]);
+            }
         }
     }
-    if rgba.chunks_exact(4).all(|p| p[3] == 0) {
+    if bpp != 32 || rgba.chunks_exact(4).all(|p| p[3] == 0) {
         for y in 0..h {
             for x in 0..w {
                 let transparent = and.is_some_and(|a| ((a[(h - 1 - y) * and_stride + x / 8] >> (7 - x % 8)) & 1) == 1);
@@ -673,8 +728,10 @@ fn header_value(head: &str, name: &str) -> Option<String> {
     })
 }
 
-/// 리다이렉트 위치를 절대 주소로 바꾼다. 절대 주소, `//`로 시작, `/`로 시작하는 경로만 다룬다.
+/// 리다이렉트 위치를 절대 주소로 바꾼다. 절대 주소, `//`로 시작하는 주소, `/`로 시작하는 경로,
+/// 상대 경로(`../a.png`), 쿼리만 있는 위치(`?v=2`)를 다룬다. 조각(`#`)은 요청에 보내지 않도록 버린다.
 fn resolve_location(current: &str, loc: &str) -> Result<String, String> {
+    let loc = loc.split('#').next().unwrap_or("").trim();
     if loc.starts_with("http://") || loc.starts_with("https://") {
         return Ok(loc.to_string());
     }
@@ -682,11 +739,55 @@ fn resolve_location(current: &str, loc: &str) -> Result<String, String> {
     if let Some(tail) = loc.strip_prefix("//") {
         return Ok(format!("{scheme}://{tail}"));
     }
-    if loc.starts_with('/') {
-        let host = rest.split('/').next().unwrap_or(rest);
-        return Ok(format!("{scheme}://{host}{loc}"));
+    let (authority, cur) = split_authority(rest);
+    let cur_path = match cur.split('?').next().unwrap_or("") {
+        "" => "/",
+        p => p,
+    };
+    let (loc_path, loc_query) = match loc.find('?') {
+        Some(i) => (&loc[..i], &loc[i..]),
+        None => (loc, ""),
+    };
+    let path = if loc_path.is_empty() {
+        cur_path.to_string()
+    } else if loc_path.starts_with('/') {
+        loc_path.to_string()
+    } else {
+        // 상대 경로는 현재 주소의 폴더(마지막 `/`까지)에 붙인다.
+        let dir_end = cur_path.rfind('/').map_or(0, |i| i + 1);
+        format!("{}{loc_path}", &cur_path[..dir_end])
+    };
+    Ok(format!("{scheme}://{authority}{}{loc_query}", remove_dot_segments(&path)))
+}
+
+/// `호스트[:포트]` 뒤의 나머지를 나눈다. 나머지는 `/`, `?`, `#` 중 하나로 시작하거나 비어 있다.
+fn split_authority(rest: &str) -> (&str, &str) {
+    match rest.find(['/', '?', '#']) {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
     }
-    Err("상대 경로 리다이렉트는 지원하지 않습니다".into())
+}
+
+/// 경로의 `.`과 `..` 조각을 없앤다. `path`는 `/`로 시작하고 쿼리를 포함하지 않는다.
+fn remove_dot_segments(path: &str) -> String {
+    let parts: Vec<&str> = path.split('/').skip(1).collect();
+    let last = parts.len().saturating_sub(1);
+    let mut out: Vec<&str> = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        match *part {
+            "." | ".." => {
+                if *part == ".." {
+                    out.pop();
+                }
+                // 마지막 조각이 `.`이나 `..`이면 폴더를 가리키도록 빈 조각을 남긴다.
+                if i == last {
+                    out.push("");
+                }
+            }
+            p => out.push(p),
+        }
+    }
+    format!("/{}", out.join("/"))
 }
 
 /// 파비콘 요청에 쓰는 TLS 설정이다. 한 번만 만든다.
@@ -809,7 +910,7 @@ mod tests {
         0x20, 0x00, 0x28, 0x01, 0x00, 0x00, 0x26, 0x00, 0x00, 0x00, 0x10, 0x10,
         0x00, 0x00, 0x01, 0x00, 0x20, 0x00, 0x4f, 0x00, 0x00, 0x00, 0x4e, 0x01,
         0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x20, 0x00,
-        0x00, 0x00, 0x01, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -1022,7 +1123,7 @@ mod tests {
 
     #[test]
     fn ico_skips_unsupported_entry_and_uses_next() {
-        // 첫 항목은 8비트 BMP라 지원하지 않는다. 같은 크기의 다음 PNG 항목을 써야 한다.
+        // 첫 항목은 24비트 BMP라 지원하지 않는다(4·8비트만 팔레트로 읽는다). 같은 크기의 다음 PNG 항목을 써야 한다.
         let (_, _, px) = decode_to_rgba(ICO_8BIT_THEN_PNG).unwrap();
         assert!(px.chunks_exact(4).all(|p| p == [0, 255, 0, 255]));
     }
@@ -1031,6 +1132,129 @@ mod tests {
     fn ico_rejects_truncated_file_and_zero_entries() {
         assert!(decode_to_rgba(ICO_TRUNC).is_none());
         assert!(decode_to_rgba(&[0, 0, 1, 0, 0, 0]).is_none());
+    }
+
+    /// 4·8비트 BMP 항목(ICO 안의 DIB)을 만든다. `pal`은 BGRA 색, `rows`는 위 행부터 행마다 색 번호,
+    /// `and`는 위 행부터 행마다 1이면 투명이다. `clr_used`는 헤더의 biClrUsed 값이다.
+    fn indexed_dib(bpp: u16, pal: &[[u8; 4]], clr_used: u32, rows: &[Vec<u8>], and: &[Vec<u8>]) -> Vec<u8> {
+        let (h, w) = (rows.len(), rows[0].len());
+        let mut out = Vec::new();
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&(w as i32).to_le_bytes());
+        out.extend_from_slice(&((h * 2) as i32).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&bpp.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        out.extend_from_slice(&[0u8; 12]); // biSizeImage, biXPelsPerMeter, biYPelsPerMeter
+        out.extend_from_slice(&clr_used.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+        for c in pal {
+            out.extend_from_slice(c);
+        }
+        let stride = (w * bpp as usize).div_ceil(32) * 4;
+        for row in rows.iter().rev() {
+            let mut line = vec![0u8; stride];
+            for (x, &v) in row.iter().enumerate() {
+                if bpp == 8 {
+                    line[x] = v;
+                } else {
+                    line[x / 2] |= v << (4 * (1 - x % 2));
+                }
+            }
+            out.extend_from_slice(&line);
+        }
+        let and_stride = w.div_ceil(32) * 4;
+        for row in and.iter().rev() {
+            let mut line = vec![0u8; and_stride];
+            for (x, &t) in row.iter().enumerate() {
+                if t != 0 {
+                    line[x / 8] |= 0x80 >> (x % 8);
+                }
+            }
+            out.extend_from_slice(&line);
+        }
+        out
+    }
+
+    /// DIB 항목 하나를 담은 16×16 ICO 파일을 만든다.
+    fn ico_with_dib(dib: &[u8]) -> Vec<u8> {
+        let mut out = vec![0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 0, 0];
+        out.extend_from_slice(&(dib.len() as u32).to_le_bytes());
+        out.extend_from_slice(&22u32.to_le_bytes());
+        out.extend_from_slice(dib);
+        out
+    }
+
+    /// 16×16 불투명 마스크다(모든 픽셀이 보임).
+    fn opaque_mask() -> Vec<Vec<u8>> {
+        vec![vec![0u8; 16]; 16]
+    }
+
+    #[test]
+    fn ico_4bit_bmp_maps_nibbles_and_row_order() {
+        // 색 번호 (x + y) % 4를 위 행부터 쓴다. 한 바이트에 두 픽셀이 들어가고 행은 아래부터 저장된다.
+        let pal = [[0, 0, 255, 0], [0, 255, 0, 0], [255, 0, 0, 0], [255, 255, 255, 0]];
+        let rows: Vec<Vec<u8>> = (0..16).map(|y| (0..16).map(|x| ((x + y) % 4) as u8).collect()).collect();
+        let (w, h, px) = decode_to_rgba(&ico_with_dib(&indexed_dib(4, &pal, 4, &rows, &opaque_mask()))).unwrap();
+        assert_eq!((w, h), (16, 16));
+        for y in 0..16 {
+            for x in 0..16 {
+                let want = pal[(x + y) % 4];
+                let i = (y * 16 + x) * 4;
+                assert_eq!(px[i..i + 4], [want[2], want[1], want[0], 255], "({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn ico_8bit_bmp_uses_palette_and_and_mask() {
+        // 모두 빨강(색 번호 0)이고, 위 행 x=5만 AND 마스크로 투명이다.
+        let pal = [[0, 0, 255, 0], [0, 255, 0, 0]];
+        let rows = vec![vec![0u8; 16]; 16];
+        let mut and = opaque_mask();
+        and[0][5] = 1;
+        let (_, _, px) = decode_to_rgba(&ico_with_dib(&indexed_dib(8, &pal, 2, &rows, &and))).unwrap();
+        assert_eq!(px[0..4], [255, 0, 0, 255]);
+        assert_eq!(px[5 * 4..5 * 4 + 4], [255, 0, 0, 0]);
+        assert_eq!(px[6 * 4..6 * 4 + 4], [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn ico_8bit_bmp_maps_every_index_to_its_palette_color() {
+        let pal = [[0, 0, 255, 0], [0, 255, 0, 0], [255, 0, 0, 0]];
+        let rows: Vec<Vec<u8>> = (0..16).map(|y| (0..16).map(|x| ((x + y) % 3) as u8).collect()).collect();
+        let (_, _, px) = decode_to_rgba(&ico_with_dib(&indexed_dib(8, &pal, 3, &rows, &opaque_mask()))).unwrap();
+        for y in 0..16 {
+            for x in 0..16 {
+                let want = pal[(x + y) % 3];
+                let i = (y * 16 + x) * 4;
+                assert_eq!(px[i..i + 4], [want[2], want[1], want[0], 255], "({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn ico_4bit_with_zero_clr_used_reads_sixteen_entries() {
+        // biClrUsed가 0이면 2^4 = 16개 팔레트 항목을 읽는다. 색 번호 15는 빨강 240이다.
+        let pal: Vec<[u8; 4]> = (0..16u8).map(|i| [0, 0, i * 16, 0]).collect();
+        let rows = vec![vec![15u8; 16]; 16];
+        let (_, _, px) = decode_to_rgba(&ico_with_dib(&indexed_dib(4, &pal, 0, &rows, &opaque_mask()))).unwrap();
+        assert!(px.chunks_exact(4).all(|p| p == [240, 0, 0, 255]));
+    }
+
+    #[test]
+    fn ico_indexed_pixel_outside_palette_rejects_entry() {
+        let pal = [[0, 0, 255, 0], [0, 255, 0, 0]];
+        let rows = vec![vec![2u8; 16]; 16];
+        assert!(decode_to_rgba(&ico_with_dib(&indexed_dib(8, &pal, 2, &rows, &opaque_mask()))).is_none());
+    }
+
+    #[test]
+    fn ico_4bit_palette_over_sixteen_entries_is_rejected() {
+        // 4비트는 최대 16개 팔레트다. 17개를 적은 항목은 거절한다.
+        let pal: Vec<[u8; 4]> = vec![[0, 0, 0, 0]; 17];
+        let rows = vec![vec![0u8; 16]; 16];
+        assert!(decode_to_rgba(&ico_with_dib(&indexed_dib(4, &pal, 17, &rows, &opaque_mask()))).is_none());
     }
 
     // ---- 캐시 ----
@@ -1190,6 +1414,19 @@ mod tests {
         assert!(s.contains("/favicon.ico"));
     }
 
+    #[test]
+    fn favicon_script_watches_head_and_history_and_reports_only_changes() {
+        let s = favicon_script();
+        assert!(s.contains("new MutationObserver(check).observe(document.head"));
+        assert!(s.contains("attributeFilter: ['href', 'rel', 'sizes']"));
+        assert!(s.contains("['pushState', 'replaceState']"));
+        assert!(s.contains("window.addEventListener('popstate', later)"));
+        assert!(s.contains("timer = setTimeout(check, 300)"));
+        assert!(s.contains("if (href === last) return;"));
+        // 여러 번 실행해도 감시를 한 번만 붙이도록 전역 표식을 쓴다.
+        assert!(s.contains("if (window.__sniFaviconCheck) { window.__sniFaviconCheck(); return; }"));
+    }
+
     // ---- 불러오기 (가짜 프록시) ----
 
     #[test]
@@ -1225,6 +1462,49 @@ mod tests {
         let big = vec![7u8; 65 * 1024];
         let (port, _lines) = fake_proxy(1, move |_| ok_body(&big));
         assert!(fetch("http://icons.test/favicon.ico", port).is_err());
+    }
+
+    /// 리다이렉트 응답 한 개다. `to`는 Location 값 그대로다.
+    fn redirect_to(to: &str) -> Vec<u8> {
+        format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n").into_bytes()
+    }
+
+    #[test]
+    fn fetch_follows_relative_redirect_against_current_folder() {
+        let (port, lines) = fake_proxy(2, |line| {
+            if line.contains("/a/b/favicon.ico") {
+                redirect_to("../real.png")
+            } else {
+                ok_body(b"REAL")
+            }
+        });
+        assert_eq!(fetch("http://icons.test/a/b/favicon.ico", port).unwrap(), b"REAL");
+        assert_eq!(lines.recv().unwrap(), "GET http://icons.test/a/b/favicon.ico HTTP/1.1");
+        assert_eq!(lines.recv().unwrap(), "GET http://icons.test/a/real.png HTTP/1.1");
+    }
+
+    #[test]
+    fn fetch_follows_at_most_three_redirects() {
+        // hop0 → hop1 → hop2 → hop3은 리다이렉트 3번이라 통과한다.
+        let (port, _lines) = fake_proxy(4, |line| {
+            if line.contains("/hop0.ico") {
+                redirect_to("hop1.ico")
+            } else if line.contains("/hop1.ico") {
+                redirect_to("hop2.ico")
+            } else if line.contains("/hop2.ico") {
+                redirect_to("hop3.ico")
+            } else {
+                ok_body(b"HOP")
+            }
+        });
+        assert_eq!(fetch("http://icons.test/hop0.ico", port).unwrap(), b"HOP");
+    }
+
+    #[test]
+    fn fetch_gives_up_on_fourth_redirect() {
+        let (port, _lines) = fake_proxy(4, |_| redirect_to("/again.ico"));
+        let err = fetch("http://icons.test/a.ico", port).unwrap_err();
+        assert!(err.contains("리다이렉트가 너무 많습니다"), "{err}");
     }
 
     #[test]
@@ -1290,6 +1570,20 @@ mod tests {
         );
         assert_eq!(resolve_location("https://a.test/x/y.ico", "/z.png").unwrap(), "https://a.test/z.png");
         assert_eq!(resolve_location("https://a.test/x", "//cdn.test/z.png").unwrap(), "https://cdn.test/z.png");
-        assert!(resolve_location("https://a.test/x", "z.png").is_err());
+    }
+
+    #[test]
+    fn resolve_location_handles_relative_paths_queries_and_dot_segments() {
+        let cur = "https://a.test/x/y/icon.ico";
+        assert_eq!(resolve_location(cur, "z.png").unwrap(), "https://a.test/x/y/z.png");
+        assert_eq!(resolve_location(cur, "../z.png").unwrap(), "https://a.test/x/z.png");
+        assert_eq!(resolve_location(cur, "./a/../b.png").unwrap(), "https://a.test/x/y/b.png");
+        assert_eq!(resolve_location(cur, "?v=2").unwrap(), "https://a.test/x/y/icon.ico?v=2");
+        assert_eq!(resolve_location(cur, "z.png?v=2#frag").unwrap(), "https://a.test/x/y/z.png?v=2");
+        assert_eq!(resolve_location("https://a.test", "z.png").unwrap(), "https://a.test/z.png");
+        assert_eq!(
+            resolve_location("https://a.test:8443/x?q=1", "../../../z.png").unwrap(),
+            "https://a.test:8443/z.png"
+        );
     }
 }
