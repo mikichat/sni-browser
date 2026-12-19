@@ -1,12 +1,14 @@
 //! 방문 기록 저장과 주소창 자동완성 후보 계산 (라운드 10에서 구현)
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::bookmarks::normalize_url;
 
 /// 기록의 기본 상한 개수다. `prune`에 넘겨 쓴다.
 pub const DEFAULT_MAX_ENTRIES: usize = 5000;
@@ -37,7 +39,7 @@ pub fn now_unix() -> u64 {
 
 impl History {
     /// `path`의 기록을 읽는다. 파일이 없거나 읽지 못하면 빈 기록을 준다.
-    /// 손상된 줄은 건너뛰고, 같은 주소가 여러 줄이면 하나로 합친다.
+    /// 손상된 줄은 건너뛰고, 비교 키(`normalize_url`)가 같은 줄은 하나로 합친다. 예전 파일에 `https://a.com/`과 `https://a.com`이 따로 있어도 한 항목이 된다.
     pub fn load(path: impl AsRef<Path>) -> History {
         let mut history = History {
             path: path.as_ref().to_path_buf(),
@@ -59,11 +61,11 @@ impl History {
             let Some(visit) = parse_line(line) else {
                 continue;
             };
-            let existing = index.get(&visit.url).copied();
-            match existing {
+            let key = normalize_url(&visit.url);
+            match index.get(&key).copied() {
                 Some(i) => merge_into(&mut history.entries[i], visit),
                 None => {
-                    index.insert(visit.url.clone(), history.entries.len());
+                    index.insert(key, history.entries.len());
                     history.entries.push(visit);
                 }
             }
@@ -89,17 +91,19 @@ impl History {
         fs::rename(&tmp, &self.path)
     }
 
-    /// 방문 한 번을 기록한다. 같은 주소면 방문 수를 올리고 최근 시각을 바꾼다.
-    /// 제목은 비어 있지 않을 때만 바꾼다. `about:`·`data:` 주소와 빈 주소는 기록하지 않는다.
+    /// 방문 한 번을 기록한다. 비교 키가 같은 주소면 방문 수를 올리고 최근 시각을 바꾼다.
+    /// 주소 형태는 가장 최근에 연 것으로 바꾼다. 제목은 비어 있지 않을 때만 바꾼다. `about:`·`data:` 주소와 빈 주소는 기록하지 않는다.
     pub fn record(&mut self, url: &str, title: &str, now_unix: u64) {
         let url = url.trim();
         if !is_recordable(url) {
             return;
         }
         let title = clean_title(title);
-        match self.entries.iter().position(|v| v.url == url) {
+        let key = normalize_url(url);
+        match self.entries.iter().position(|v| normalize_url(&v.url) == key) {
             Some(i) => {
                 let v = &mut self.entries[i];
+                v.url = url.to_string();
                 v.visits = v.visits.saturating_add(1);
                 v.last_unix = now_unix;
                 if !title.is_empty() {
@@ -115,13 +119,14 @@ impl History {
         }
     }
 
-    /// 기록된 주소의 제목을 바꾼다. 빈 제목이거나 기록에 없는 주소이면 아무것도 하지 않는다.
+    /// 기록된 주소(비교 키 기준)의 제목을 바꾼다. 빈 제목이거나 기록에 없는 주소이면 아무것도 하지 않는다.
     pub fn set_title(&mut self, url: &str, title: &str) {
         let title = clean_title(title);
         if title.is_empty() {
             return;
         }
-        if let Some(v) = self.entries.iter_mut().find(|v| v.url == url.trim()) {
+        let key = normalize_url(url);
+        if let Some(v) = self.entries.iter_mut().find(|v| normalize_url(&v.url) == key) {
             v.title = title;
         }
     }
@@ -134,6 +139,7 @@ impl History {
     /// `now_unix`를 기준으로 자동완성 후보를 고른다.
     /// 스킴(`http://`, `https://`)을 뺀 입력이 호스트 앞부분(`www.`을 뺀 호스트도 포함)과 맞는 항목이 먼저 온다.
     /// 그다음은 제목이나 주소에 부분 일치하는 항목이다. 같은 등급 안에서는 점수 높은 순, 같으면 최근 방문 순이다.
+    /// 비교 키가 같은 항목은 가장 앞선 하나만 남긴다.
     pub fn suggest_at(&self, input: &str, limit: usize, now_unix: u64) -> Vec<&Visit> {
         let needle = normalize_needle(input);
         if needle.is_empty() || limit == 0 {
@@ -150,7 +156,12 @@ impl History {
                 .then_with(|| b.2.last_unix.cmp(&a.2.last_unix))
                 .then_with(|| a.2.url.cmp(&b.2.url))
         });
-        hits.into_iter().take(limit).map(|(_, _, v)| v).collect()
+        let mut seen = HashSet::new();
+        hits.into_iter()
+            .filter(|(_, _, v)| seen.insert(normalize_url(&v.url)))
+            .take(limit)
+            .map(|(_, _, v)| v)
+            .collect()
     }
 
     /// 기록을 모두 지운다. 파일은 `save`를 불러야 바뀐다.
@@ -180,9 +191,16 @@ impl History {
     }
 }
 
-/// 기록할 수 있는 주소인지 본다. 빈 주소, 제어 문자가 있는 주소, `about:`·`data:` 주소는 제외한다.
+/// 두 주소가 같은 페이지를 가리키는지 본다. 비교 키(`normalize_url`)가 같으면 같다고 본다.
+/// 끝 슬래시, 스킴·호스트 대소문자, `#` 프래그먼트, 기본 포트는 무시하고, 쿼리는 다르게 본다. 비교 키가 빈 주소끼리는 같다고 보지 않는다.
+pub fn same_page(a: &str, b: &str) -> bool {
+    let key = normalize_url(a);
+    !key.is_empty() && key == normalize_url(b)
+}
+
+/// 기록할 수 있는 주소인지 본다. 빈 주소, 제어 문자가 있는 주소, `about:`·`data:` 주소, 비교 키가 빈 주소(`#only` 등)는 제외한다.
 fn is_recordable(url: &str) -> bool {
-    if url.is_empty() || url.chars().any(char::is_control) {
+    if url.is_empty() || url.chars().any(char::is_control) || normalize_url(url).is_empty() {
         return false;
     }
     let lower = url.to_ascii_lowercase();
@@ -216,10 +234,13 @@ fn parse_line(line: &str) -> Option<Visit> {
     })
 }
 
-/// 같은 주소의 기록을 합친다. 방문 수는 더하고, 제목은 더 최근 기록의 비어 있지 않은 제목을 쓴다.
+/// 같은 비교 키의 기록을 합친다. 방문 수는 더하고, 제목과 주소 형태는 더 최근 기록의 것을 쓴다(제목은 비어 있지 않을 때만).
 fn merge_into(into: &mut Visit, other: Visit) {
     if !other.title.is_empty() && (other.last_unix >= into.last_unix || into.title.is_empty()) {
         into.title = other.title;
+    }
+    if other.last_unix >= into.last_unix {
+        into.url = other.url;
     }
     into.visits = into.visits.saturating_add(other.visits);
     into.last_unix = into.last_unix.max(other.last_unix);
@@ -552,5 +573,85 @@ mod tests {
         assert_eq!(h.entries()[0].last_unix, 300);
         assert_eq!(h.entries()[0].title, "새 제목");
         assert_eq!(h.suggest_at("dup", 10, 300).len(), 1);
+    }
+
+    #[test]
+    fn record_merges_same_key_and_keeps_latest_form() {
+        let mut h = empty_history("record-key");
+        h.record("https://example.com/", "첫", 100);
+        h.record("https://example.com", "", 200);
+        h.record("HTTPS://Example.COM:443/#a", "", 300);
+        assert_eq!(h.entries().len(), 1);
+        assert_eq!(h.entries()[0].visits, 3);
+        assert_eq!(h.entries()[0].last_unix, 300);
+        assert_eq!(h.entries()[0].url, "HTTPS://Example.COM:443/#a");
+        assert_eq!(h.entries()[0].title, "첫");
+    }
+
+    #[test]
+    fn record_keeps_query_and_scheme_apart_and_skips_key_less_urls() {
+        let mut h = empty_history("record-query");
+        h.record("https://example.com/", "", 1);
+        h.record("https://example.com/?a=1", "", 2);
+        h.record("https://example.com/?a=2", "", 3);
+        h.record("http://example.com:443/", "", 4);
+        h.record("#only", "", 5);
+        assert_eq!(h.entries().len(), 4);
+    }
+
+    #[test]
+    fn set_title_matches_same_key_url() {
+        let mut h = empty_history("set-title-key");
+        h.record("https://example.com", "old", 1);
+        h.set_title("https://example.com/#x", "new");
+        assert_eq!(h.entries()[0].title, "new");
+    }
+
+    #[test]
+    fn suggest_drops_same_key_entries_keeping_the_first() {
+        let h = history_with(vec![
+            visit("https://example.com/", "첫째", 5, NOW),
+            visit("https://example.com", "둘째", 1, NOW),
+            visit("https://example.com/?a=1", "", 1, NOW),
+        ]);
+        let hits = h.suggest_at("example", 10, NOW);
+        assert_eq!(
+            urls(&hits),
+            ["https://example.com/", "https://example.com/?a=1"]
+        );
+    }
+
+    #[test]
+    fn load_merges_lines_with_same_key() {
+        let dir = temp_dir("load-key");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.tsv");
+        fs::write(
+            &path,
+            "https://example.com/\t예전\t2\t100\n\
+             https://example.com:443\t\t1\t300\n",
+        )
+        .unwrap();
+
+        let h = History::load(&path);
+        assert_eq!(h.entries().len(), 1);
+        assert_eq!(h.entries()[0].visits, 3);
+        assert_eq!(h.entries()[0].title, "예전");
+        assert_eq!(h.entries()[0].url, "https://example.com:443");
+        assert_eq!(h.entries()[0].last_unix, 300);
+    }
+
+    #[test]
+    fn same_page_follows_normalized_key() {
+        assert!(same_page("example.com/", "example.com"));
+        assert!(same_page("https://example.com/", "https://example.com"));
+        assert!(same_page("https://Example.com", "HTTPS://EXAMPLE.COM/"));
+        assert!(same_page("https://example.com/#a", "https://example.com/"));
+        assert!(same_page("https://example.com:443/", "https://example.com"));
+        assert!(!same_page("https://example.com/?a=1", "https://example.com/"));
+        assert!(!same_page("https://example.com/?a=1", "https://example.com/?a=2"));
+        assert!(!same_page("http://example.com:443/", "http://example.com/"));
+        assert!(!same_page("https://example.com/a", "https://example.com/A"));
+        assert!(!same_page("#a", "#b"));
     }
 }

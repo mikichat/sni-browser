@@ -45,10 +45,60 @@ pub fn load(path: &Path) -> Bookmarks {
     bm
 }
 
-/// 주소를 비교용으로 정규화한다. 앞뒤 공백을 떼고, `#` 뒤의 프래그먼트와 끝의 `/`를 지운다.
+/// 주소를 비교용 키로 정규화한다. 방문 기록과 북마크가 이 규칙을 같이 쓴다.
+/// 앞뒤 공백과 `#` 뒤의 프래그먼트를 떼고, 스킴과 호스트를 소문자로 바꾸고, 스킴의 기본 포트(https 443, http 80)를 뺀다.
+/// 경로 끝의 `/`는 모두 지운다(경로가 `/`뿐이면 빈 경로가 된다). 쿼리(`?` 뒤)는 그대로 둔다.
 pub fn normalize_url(url: &str) -> String {
     let without_fragment = url.trim().split('#').next().unwrap_or("");
-    without_fragment.trim_end_matches('/').to_string()
+    let Some((scheme, rest)) = without_fragment.split_once("://") else {
+        // 스킴이 없는 값(about:blank 등)은 끝 슬래시만 지운다.
+        return without_fragment.trim_end_matches('/').to_string();
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let (path, query) = match tail.find('?') {
+        Some(i) => tail.split_at(i),
+        None => (tail, ""),
+    };
+    format!(
+        "{scheme}://{}{}{query}",
+        normalize_authority(&scheme, authority),
+        path.trim_end_matches('/')
+    )
+}
+
+/// 권한부(`사용자@호스트:포트`)를 정규화한다. 호스트는 소문자로 바꾸고, 스킴의 기본 포트는 뺀다.
+fn normalize_authority(scheme: &str, authority: &str) -> String {
+    let (userinfo, hostport) = match authority.rfind('@') {
+        Some(i) => authority.split_at(i + 1),
+        None => ("", authority),
+    };
+    // IPv6 리터럴(`[::1]:443`)은 닫는 대괄호 뒤에서 포트를 찾는다.
+    let (host, port) = if hostport.starts_with('[') {
+        match hostport.find(']') {
+            Some(i) => {
+                let (host, rest) = hostport.split_at(i + 1);
+                (host, rest.strip_prefix(':'))
+            }
+            None => (hostport, None),
+        }
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (hostport, None),
+        }
+    };
+    let host = host.to_ascii_lowercase();
+    match port {
+        Some(port) if !port.is_empty() && !is_default_port(scheme, port) => format!("{userinfo}{host}:{port}"),
+        _ => format!("{userinfo}{host}"),
+    }
+}
+
+/// 스킴의 기본 포트인지 본다. https는 443, http는 80이다. `scheme`은 소문자여야 한다.
+fn is_default_port(scheme: &str, port: &str) -> bool {
+    matches!((scheme, port), ("https", "443") | ("http", "80"))
 }
 
 impl Bookmarks {
@@ -439,6 +489,30 @@ mod tests {
         assert_eq!(normalize_url("   "), "");
         assert_eq!(normalize_url("#only"), "");
         assert_eq!(normalize_url("/"), "");
+    }
+
+    #[test]
+    fn normalize_same_page_for_slash_case_fragment_and_default_port() {
+        assert_eq!(normalize_url("example.com/"), normalize_url("example.com"));
+        assert_eq!(normalize_url("https://example.com/"), normalize_url("https://example.com"));
+        assert_eq!(normalize_url("HTTPS://Example.COM/"), "https://example.com");
+        assert_eq!(normalize_url("https://example.com/#a"), "https://example.com");
+        assert_eq!(normalize_url("https://example.com:443/"), "https://example.com");
+        assert_eq!(normalize_url("http://example.com:80/x/"), "http://example.com/x");
+        assert_eq!(normalize_url("https://[::1]:443"), "https://[::1]");
+        assert_eq!(normalize_url("http://[::1]:80/"), "http://[::1]");
+        assert_eq!(normalize_url("https://User@Host.com:443/"), "https://User@host.com");
+    }
+
+    #[test]
+    fn normalize_keeps_path_case_query_and_non_default_port_distinct() {
+        assert_eq!(normalize_url("https://a.com/Path"), "https://a.com/Path");
+        assert_ne!(normalize_url("https://a.com/Path"), normalize_url("https://a.com/path"));
+        assert_ne!(normalize_url("https://example.com/?a=1"), normalize_url("https://example.com/?a=2"));
+        assert_ne!(normalize_url("https://example.com/?a=1"), normalize_url("https://example.com/"));
+        assert_eq!(normalize_url("https://a.com/?q=1/"), "https://a.com?q=1/");
+        assert_ne!(normalize_url("http://example.com:443"), normalize_url("http://example.com"));
+        assert_eq!(normalize_url("https://example.com:8443/"), "https://example.com:8443");
     }
 
     #[test]
