@@ -202,8 +202,6 @@ fn overlay_marks_id() -> Id {
 /// 열린 오버레이가 있는지 판정한다. 팝업(콤보 드롭다운 포함)과 egui 컨텍스트 메뉴는 egui 상태를 바로 읽는다.
 /// 그 밖의 오버레이(자체 패널 등)는 `mark_overlay`로 등록한 것을 본다. 등록한 패스와 바로 다음 패스 동안 열린 것으로 친다.
 /// `menu_button`의 메뉴 상태는 `ui.id()`마다 따로 저장되어 전부 훑을 수 없다. 그 메뉴를 쓰는 쪽이 `mark_overlay`로 등록해야 한다.
-/// main.rs에 연결하면 이 속성을 지운다.
-#[allow(dead_code)]
 pub fn any_overlay_open(ctx: &Context) -> bool {
     if ctx.memory(|m| m.any_popup_open()) || ctx.is_context_menu_open() {
         return true;

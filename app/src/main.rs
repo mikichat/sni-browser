@@ -749,26 +749,24 @@ fn egui_shortcut(i: &egui::InputState) -> Option<Shortcut> {
     })
 }
 
-/// 메뉴·팝업·콤보·주소창 자동완성이 열려 웹뷰를 가릴 수 있는지 판정한다.
+/// egui 오버레이(탭 우클릭 메뉴, ⋯ 메뉴, 우회 칩 패널, 북마크 목록, 팝업 드롭다운, 주소창 자동완성)가
+/// 열려 웹뷰를 가릴 수 있는지 판정한다. 열림 여부는 `widgets::any_overlay_open` 하나로만 본다.
 /// 반환값은 기록에 남길 이유이고, None이면 웹뷰를 그대로 보여 준다.
 /// 전체 화면에서는 툴바를 그리지 않으므로 웹뷰를 숨기지 않는다.
-fn webview_cover_reason(
-    fullscreen: bool,
-    menu_open: bool,
-    any_popup_open: bool,
-    suggestions_visible: bool,
-) -> Option<&'static str> {
+fn webview_cover_reason(fullscreen: bool, overlay_open: bool) -> Option<&'static str> {
     if fullscreen {
         None
-    } else if menu_open {
-        Some("메뉴")
-    } else if any_popup_open {
-        Some("팝업·콤보")
-    } else if suggestions_visible {
-        Some("주소창 자동완성")
+    } else if overlay_open {
+        Some("오버레이")
     } else {
         None
     }
+}
+
+/// egui 0.29 컨텍스트 메뉴는 memory 팝업이 아니라 `egui::menu::BarState`에 열림 상태를 둔다.
+/// `Context::is_context_menu_open`과 같은 자리에 기본값(닫힘)을 넣어 메뉴를 닫는다.
+fn close_egui_context_menu(ctx: &egui::Context) {
+    egui::menu::BarState::default().store(ctx, egui::Id::new("__egui::context_menu"));
 }
 
 /// 스크린샷용 창 크기 문자열(`720x480` 또는 `720X480`)을 읽는다. 값은 200~10000 범위여야 한다.
@@ -1192,6 +1190,179 @@ fn window_state_detail(state: WindowState, elapsed_secs: f32) -> String {
 
 /// Win32로 이 프로세스의 최상위 창 상태(최소화·보임)를 읽고 직접 복원한다.
 /// egui 0.29의 `ViewportInfo`에는 visible 항목이 없어 창 보임 여부는 여기서 확인한다.
+/// 창 프로시저가 받은 마우스 버튼 메시지를 기록했다가 egui 입력에 보충한다.
+/// winit은 직전과 같은 좌표의 WM_MOUSEMOVE를 거르고, 실제 커서가 창 밖에 있으면 WM_MOUSELEAVE(CursorLeft)로
+/// egui-winit의 포인터 위치가 지워진다. 배경 클릭처럼 커서를 움직이지 않고 같은 픽셀을 다시 누르면
+/// winit이 CursorMoved를 내지 않아 egui-winit이 PointerButton을 버린다. 그래서 창 메시지에서 버튼 위치를
+/// 직접 읽어 두고, egui-winit이 버렸거나 낡은 위치로 넣은 PointerButton만 실제 위치로 보충한다.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod mouse_clicks {
+    use std::sync::Mutex;
+
+    use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput};
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct RawClick {
+        x: i16,
+        y: i16,
+        /// 0=왼쪽, 1=오른쪽, 2=가운데
+        button: u8,
+        pressed: bool,
+    }
+
+    static CLICKS: Mutex<Vec<RawClick>> = Mutex::new(Vec::new());
+
+    /// 창 프로시저가 받은 WM_LBUTTONDOWN/UP, WM_RBUTTONDOWN/UP, WM_MBUTTONDOWN/UP을 기록한다.
+    /// lparam의 낮은 16비트가 x, 높은 16비트가 y인 클라이언트 좌표(물리 픽셀)다.
+    #[cfg(windows)]
+    pub fn record_message(msg: u32, lparam: isize) {
+        let (button, pressed) = match msg {
+            0x0201 => (0u8, true),
+            0x0202 => (0u8, false),
+            0x0204 => (1, true),
+            0x0205 => (1, false),
+            0x0207 => (2, true),
+            0x0208 => (2, false),
+            _ => return,
+        };
+        let x = (lparam & 0xFFFF) as u16 as i16;
+        let y = ((lparam >> 16) & 0xFFFF) as u16 as i16;
+        if let Ok(mut queue) = CLICKS.lock() {
+            queue.push(RawClick { x, y, button, pressed });
+        }
+    }
+
+    fn pointer_button(code: u8) -> PointerButton {
+        match code {
+            0 => PointerButton::Primary,
+            1 => PointerButton::Secondary,
+            _ => PointerButton::Middle,
+        }
+    }
+
+    fn button_code(button: PointerButton) -> Option<u8> {
+        match button {
+            PointerButton::Primary => Some(0),
+            PointerButton::Secondary => Some(1),
+            PointerButton::Middle => Some(2),
+            _ => None,
+        }
+    }
+
+    /// 창 메시지로 기록한 클릭을 이번 프레임의 egui 이벤트와 맞춰 고친다.
+    /// 기록과 egui 이벤트는 같은 순서이므로, 이벤트에 없는 기록은 그 자리에 PointerMoved와 PointerButton을 보충하고,
+    /// 이벤트가 낡은 위치를 쓰면 실제 위치로 바꾼다. 위치가 같은 정상 클릭은 그대로 둔다.
+    fn merge_clicks(recorded: &[RawClick], ppp: f32, old: Vec<Event>, modifiers: Modifiers) -> Vec<Event> {
+        let pos_of = |c: &RawClick| Pos2::new(c.x as f32 / ppp, c.y as f32 / ppp);
+        let mut out: Vec<Event> = Vec::with_capacity(old.len() + recorded.len() * 2);
+        let mut next = 0usize;
+        for event in old {
+            let Event::PointerButton { pos, button, pressed, modifiers: m } = event else {
+                out.push(event);
+                continue;
+            };
+            let Some(code) = button_code(button) else {
+                out.push(Event::PointerButton { pos, button, pressed, modifiers: m });
+                continue;
+            };
+            // 이 이벤트와 같은 버튼·눌림이 나올 때까지, 이벤트에 없는 기록만 먼저 보충한다.
+            while next < recorded.len() && (recorded[next].button != code || recorded[next].pressed != pressed) {
+                let c = recorded[next];
+                let target = pos_of(&c);
+                out.push(Event::PointerMoved(target));
+                out.push(Event::PointerButton { pos: target, button: pointer_button(c.button), pressed: c.pressed, modifiers });
+                next += 1;
+            }
+            if next < recorded.len() {
+                let target = pos_of(&recorded[next]);
+                next += 1;
+                if (pos - target).length() > 0.75 {
+                    out.push(Event::PointerMoved(target));
+                }
+                // 정상 마우스 클릭이면 이미 같은 위치이므로 위치만 다시 써도 결과가 같다.
+                out.push(Event::PointerButton { pos: target, button, pressed, modifiers: m });
+            } else {
+                out.push(Event::PointerButton { pos, button, pressed, modifiers: m });
+            }
+        }
+        while next < recorded.len() {
+            let c = recorded[next];
+            let target = pos_of(&c);
+            out.push(Event::PointerMoved(target));
+            out.push(Event::PointerButton { pos: target, button: pointer_button(c.button), pressed: c.pressed, modifiers });
+            next += 1;
+        }
+        out
+    }
+
+    /// raw_input_hook에서 부른다. 창 메시지로 기록된 클릭을 egui 이벤트에 반영한다.
+    pub fn inject_missing_clicks(ctx: &Context, raw_input: &mut RawInput) {
+        let recorded: Vec<RawClick> = match CLICKS.lock() {
+            Ok(mut queue) => queue.drain(..).collect(),
+            Err(_) => return,
+        };
+        if recorded.is_empty() {
+            return;
+        }
+        let old = std::mem::take(&mut raw_input.events);
+        raw_input.events = merge_clicks(&recorded, ctx.pixels_per_point(), old, raw_input.modifiers);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn click(x: i16, y: i16, button: u8, pressed: bool) -> RawClick {
+            RawClick { x, y, button, pressed }
+        }
+
+        fn pointer(pos: Pos2, button: PointerButton, pressed: bool) -> Event {
+            Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }
+        }
+
+        #[test]
+        fn merge_adds_clicks_that_egui_winit_dropped() {
+            // egui-winit이 아무 PointerButton도 넣지 못한 경우(포인터 위치가 지워짐) 기록에서 누름·뗌을 보충한다.
+            let recorded = [click(300, 70, 0, true), click(300, 70, 0, false)];
+            let out = merge_clicks(&recorded, 1.0, vec![Event::PointerGone], Modifiers::NONE);
+            assert_eq!(out.len(), 5);
+            assert_eq!(out[0], Event::PointerGone);
+            assert_eq!(out[1], Event::PointerMoved(Pos2::new(300.0, 70.0)));
+            assert_eq!(out[2], pointer(Pos2::new(300.0, 70.0), PointerButton::Primary, true));
+            assert_eq!(out[3], Event::PointerMoved(Pos2::new(300.0, 70.0)));
+            assert_eq!(out[4], pointer(Pos2::new(300.0, 70.0), PointerButton::Primary, false));
+        }
+
+        #[test]
+        fn merge_keeps_normal_clicks_unchanged() {
+            // 실제 마우스처럼 egui-winit이 이미 같은 위치로 넣은 클릭은 그대로 둔다(보충하지 않는다).
+            let recorded = [click(300, 70, 0, true)];
+            let old = vec![pointer(Pos2::new(300.0, 70.0), PointerButton::Primary, true)];
+            let out = merge_clicks(&recorded, 1.0, old.clone(), Modifiers::NONE);
+            assert_eq!(out, old);
+        }
+
+        #[test]
+        fn merge_replaces_stale_position() {
+            // egui-winit이 예전에 본 다른 위치로 넣은 클릭은 창 메시지의 실제 위치로 바로잡는다.
+            let recorded = [click(300, 70, 0, true)];
+            let old = vec![pointer(Pos2::new(120.0, 20.0), PointerButton::Primary, true)];
+            let out = merge_clicks(&recorded, 1.0, old, Modifiers::NONE);
+            assert_eq!(out.len(), 2);
+            assert_eq!(out[0], Event::PointerMoved(Pos2::new(300.0, 70.0)));
+            assert_eq!(out[1], pointer(Pos2::new(300.0, 70.0), PointerButton::Primary, true));
+        }
+
+        #[test]
+        fn merge_converts_physical_pixels_and_right_button() {
+            // ppp=1.5이면 물리 픽셀을 논리 좌표로 나누고, 오른쪽 버튼도 같은 규칙으로 보충한다.
+            let recorded = [click(300, 150, 1, false)];
+            let out = merge_clicks(&recorded, 1.5, vec![], Modifiers::NONE);
+            assert_eq!(out[0], Event::PointerMoved(Pos2::new(200.0, 100.0)));
+            assert_eq!(out[1], pointer(Pos2::new(200.0, 100.0), PointerButton::Secondary, false));
+        }
+    }
+}
 #[cfg(windows)]
 mod win32_window {
     use std::ffi::c_void;
@@ -1200,6 +1371,9 @@ mod win32_window {
 
     const SW_SHOW: i32 = 5;
     const SW_RESTORE: i32 = 9;
+
+    type SubclassProc =
+        unsafe extern "system" fn(Hwnd, u32, usize, isize, usize, usize) -> isize;
 
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -1211,6 +1385,35 @@ mod win32_window {
         fn IsIconic(hwnd: Hwnd) -> i32;
         fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
         fn SetForegroundWindow(hwnd: Hwnd) -> i32;
+    }
+
+    #[link(name = "comctl32")]
+    unsafe extern "system" {
+        fn SetWindowSubclass(hwnd: Hwnd, proc: SubclassProc, id: usize, refdata: usize) -> i32;
+        fn DefSubclassProc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
+    }
+
+    /// 메인 창에 들어온 마우스 버튼 메시지의 위치를 기록하고 원래 창 프로시저로 넘긴다.
+    unsafe extern "system" fn mouse_subclass(
+        hwnd: Hwnd,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+        _id: usize,
+        _refdata: usize,
+    ) -> isize {
+        crate::mouse_clicks::record_message(msg, lparam);
+        // SAFETY: SetWindowSubclass로 건 체인을 그대로 이어 원래 winit 창 프로시저가 처리하게 한다.
+        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+    }
+
+    /// 메인 창에 마우스 버튼 메시지 기록용 서브클래스를 붙인다. 같은 창에 한 번만 부른다.
+    pub fn install_mouse_capture(hwnd: Hwnd) {
+        const SUBCLASS_ID: usize = 0x534E_4931;
+        // SAFETY: hwnd는 이 프로세스 메인 창의 유효한 핸들이고 콜백은 프로세스가 끝날 때까지 살아 있다.
+        unsafe {
+            SetWindowSubclass(hwnd, mouse_subclass, SUBCLASS_ID, 0);
+        }
     }
 
     struct Finder<'a> {
@@ -1460,6 +1663,8 @@ struct App {
     last_window_state: Option<WindowState>,
     // 이 프로세스의 최상위 창 핸들. 창 보임 여부를 Win32로 확인할 때 쓴다.
     main_hwnd: Option<usize>,
+    // 메인 창에 마우스 버튼 메시지 기록용 서브클래스를 붙였는지.
+    mouse_capture_hooked: bool,
     // 앱이 만들어진 시각. 창 상태 기록에 시작 뒤 경과 시간을 붙인다.
     started_at: Instant,
 }
@@ -1618,6 +1823,7 @@ impl App {
             startup_restored: false,
             last_window_state: None,
             main_hwnd: None,
+            mouse_capture_hooked: false,
             started_at: Instant::now(),
         };
         if let Some(file) = &app.logfile {
@@ -2065,6 +2271,13 @@ impl App {
                 self.main_hwnd = found.map(|h| h as usize);
                 found
             });
+            // 같은 픽셀을 다시 누르는 배경 클릭도 egui가 받도록 창 메시지 기록을 한 번 붙인다.
+            if let Some(h) = hwnd {
+                if !self.mouse_capture_hooked {
+                    win32_window::install_mouse_capture(h);
+                    self.mouse_capture_hooked = true;
+                }
+            }
             match hwnd {
                 Some(h) => (win32_window::is_iconic(h), win32_window::is_visible(h)),
                 None => (false, true),
@@ -2452,9 +2665,14 @@ impl App {
     fn handle_ui_event(&mut self, ctx: &egui::Context, ui_event: UiEvent) {
         match ui_event {
             UiEvent::Shortcut(sc) => self.apply_shortcut(ctx, sc),
-            UiEvent::PageFocused => self.release_address_focus(ctx),
+            // 웹뷰가 포커스를 얻으면 열린 egui 오버레이·팝업·컨텍스트 메뉴를 모두 닫는다.
+            UiEvent::PageFocused => {
+                self.release_address_focus(ctx);
+                self.close_all_overlays(ctx);
+            }
             UiEvent::PagePressed => {
                 self.release_address_focus(ctx);
+                self.close_all_overlays(ctx);
                 self.web_cmd(|v| v.focus());
             }
             UiEvent::Fullscreen(on) => {
@@ -2667,6 +2885,14 @@ impl App {
         self.more_history_open = false;
         self.more_downloads_open = false;
         self.more_search_open = false;
+    }
+
+    /// 자체 오버레이뿐 아니라 egui가 관리하는 팝업 드롭다운과 컨텍스트 메뉴까지 모두 닫는다.
+    /// 웹뷰가 포커스를 얻거나 바깥 클릭으로 오버레이를 닫을 때 부른다.
+    fn close_all_overlays(&mut self, ctx: &egui::Context) {
+        self.close_overlays();
+        ctx.memory_mut(|m| m.close_popup());
+        close_egui_context_menu(ctx);
     }
 
     /// 하단 패킷 처리 기록 패널을 접거나 펴고 설정 파일에 저장한다.
@@ -3267,6 +3493,7 @@ impl App {
         let top = (self.nav_bottom - OVERLAY_TOP_OVERLAP).max(0.0);
         let max_h = (screen.bottom() - top - 12.0).max(120.0);
         if self.bypass_panel_open {
+            widgets::mark_overlay(ctx, egui::Id::new("bypass_panel"));
             let x = overlay_x(self.omnibox_rect.left(), PANEL_W, screen);
             let area = egui::Area::new(egui::Id::new("bypass_panel"))
                 .order(egui::Order::Foreground)
@@ -3285,6 +3512,7 @@ impl App {
             rects.push(area.response.rect);
         }
         if self.more_open {
+            widgets::mark_overlay(ctx, egui::Id::new("more_menu"));
             let x = overlay_x(self.more_rect.right() - MENU_W, MENU_W, screen);
             let area = egui::Area::new(egui::Id::new("more_menu"))
                 .order(egui::Order::Foreground)
@@ -3303,6 +3531,7 @@ impl App {
             rects.push(area.response.rect);
         }
         if self.bookmarks_open {
+            widgets::mark_overlay(ctx, egui::Id::new("bookmarks_panel"));
             let x = overlay_x(self.bookmarks_rect.right() - BOOKMARKS_W, BOOKMARKS_W, screen);
             let area = egui::Area::new(egui::Id::new("bookmarks_panel"))
                 .order(egui::Order::Foreground)
@@ -3321,6 +3550,7 @@ impl App {
             rects.push(area.response.rect);
         }
         if self.addr_focused && !self.suggestions.is_empty() {
+            widgets::mark_overlay(ctx, egui::Id::new("address_suggestions"));
             let w = self
                 .omnibox_rect
                 .width()
@@ -4125,9 +4355,12 @@ impl App {
                 if self.find_open {
                     // 찾기 입력줄이 열려 있으면 찾기를 닫고 페이지로 포커스를 준다.
                     self.close_find(ctx);
-                } else if self.overlay_open() {
-                    // 열린 우회 패널·더보기 메뉴·북마크 목록을 닫는다.
-                    self.close_overlays();
+                } else if self.overlay_open()
+                    || ctx.memory(|m| m.any_popup_open())
+                    || ctx.is_context_menu_open()
+                {
+                    // 열린 오버레이·팝업 드롭다운·컨텍스트 메뉴를 모두 닫는다.
+                    self.close_all_overlays(ctx);
                 } else if self.addr_focused {
                     // 입력 중인 글자를 버리고(release가 현재 페이지 주소로 되돌린다) 웹뷰로 포커스를 준다.
                     self.release_address_focus(ctx);
@@ -4352,6 +4585,8 @@ impl eframe::App for App {
     /// 프레임의 입력 이벤트를 egui가 읽기 전에 실행된다. 웹뷰 밖을 누르면 키보드 포커스를 부모 창으로 돌린다.
     /// 웹뷰 영역 클릭은 웹뷰가 받으므로 건드리지 않는다.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // egui-winit이 버린 같은 픽셀 배경 클릭을 창 메시지 기록으로 보충한다.
+        mouse_clicks::inject_missing_clicks(_ctx, raw_input);
         let outside_press = raw_input.events.iter().any(|e| {
             matches!(e, egui::Event::PointerButton { pos, pressed: true, .. } if !self.web_rect.contains(*pos))
         });
@@ -4511,6 +4746,7 @@ impl eframe::App for App {
             let screen = ctx.input(|i| i.screen_rect());
             let overlay_rects = self.draw_overlays(ctx, screen);
             // 오버레이와 열기 버튼 바깥을 누르면 모두 닫는다. 콤보 드롭다운이 열려 있으면 그 클릭은 콤보가 처리한다.
+            // 오버레이가 열려 있는 동안에는 웹뷰를 숨기므로, 페이지 영역을 누른 클릭도 egui로 들어와 여기서 닫힌다.
             if ctx.input(|i| i.pointer.any_pressed()) && !ctx.memory(|m| m.any_popup_open()) {
                 if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
                     let triggers = [
@@ -4521,18 +4757,16 @@ impl eframe::App for App {
                     ];
                     let inside = overlay_rects.iter().any(|r| r.contains(pos))
                         || triggers.iter().any(|r| r.is_positive() && r.contains(pos));
-                    if !inside {
-                        self.close_overlays();
+                    if !inside && (self.overlay_open() || ctx.is_context_menu_open()) {
+                        self.close_all_overlays(ctx);
                     }
                 }
             }
         }
-        // 오버레이가 열려 있는 동안 웹뷰를 숨긴다(아래 cover 판정).
-        let menu_open = self.overlay_open();
-        // 메뉴·팝업·콤보·자동완성이 웹뷰 위에 그려지는 동안에는 웹뷰를 숨긴다.
-        let popup_open = ctx.memory(|m| m.any_popup_open());
-        let suggestions_visible = self.addr_focused && !self.suggestions.is_empty();
-        let cover = webview_cover_reason(self.fullscreen, menu_open, popup_open, suggestions_visible);
+        // 웹뷰 숨김 판단은 widgets::any_overlay_open 하나로 한다. 탭 우클릭 메뉴, ⋯ 메뉴, 우회 칩 패널,
+        // 북마크 목록, 팝업 드롭다운, 주소창 자동완성이 모두 이 경로로 판정된다.
+        let overlay_open = widgets::any_overlay_open(ctx);
+        let cover = webview_cover_reason(self.fullscreen, overlay_open);
         let ppp = ctx.pixels_per_point();
         // 여백 없는 중앙 영역에 웹뷰를 맞춘다. 웹뷰는 첫 프레임에 만들고 매 프레임 위치를 갱신한다.
         egui::CentralPanel::default()
@@ -5208,23 +5442,31 @@ mod tests {
     }
 
     #[test]
-    fn webview_hides_while_menu_popup_or_autocomplete_open() {
-        // 아무것도 열려 있지 않으면 웹뷰를 보여 준다.
-        assert_eq!(webview_cover_reason(false, false, false, false), None);
-        // 툴바 메뉴, egui 팝업·콤보, 주소창 자동완성 각각 숨김 이유가 된다.
-        assert_eq!(webview_cover_reason(false, true, false, false), Some("메뉴"));
-        assert_eq!(webview_cover_reason(false, false, true, false), Some("팝업·콤보"));
-        assert_eq!(webview_cover_reason(false, false, false, true), Some("주소창 자동완성"));
-        // 여러 개가 겹쳐도 숨김 상태를 유지하고, 메뉴를 가장 먼저 보고한다.
-        assert_eq!(webview_cover_reason(false, true, true, true), Some("메뉴"));
-        assert_eq!(webview_cover_reason(false, false, true, true), Some("팝업·콤보"));
+    fn webview_hides_while_overlay_open() {
+        // 오버레이가 없으면 웹뷰를 보여 준다.
+        assert_eq!(webview_cover_reason(false, false), None);
+        // 탭 우클릭 메뉴·⋯ 메뉴·우회 패널·북마크 목록·팝업·자동완성 중 하나라도 열려 있으면 웹뷰를 숨긴다.
+        assert_eq!(webview_cover_reason(false, true), Some("오버레이"));
     }
 
     #[test]
-    fn fullscreen_never_hides_webview_for_toolbar_overlays() {
-        // 전체 화면에서는 툴바를 그리지 않으므로 웹뷰를 가리는 팝업도 없다.
-        assert_eq!(webview_cover_reason(true, true, true, true), None);
-        assert_eq!(webview_cover_reason(true, false, true, false), None);
+    fn fullscreen_never_hides_webview_for_overlays() {
+        // 전체 화면에서는 툴바를 그리지 않으므로 웹뷰를 가리는 오버레이도 없다.
+        assert_eq!(webview_cover_reason(true, true), None);
+        assert_eq!(webview_cover_reason(true, false), None);
+    }
+
+    #[test]
+    fn close_egui_context_menu_clears_open_menu_state() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("__egui::context_menu");
+        // 탭 우클릭 메뉴가 열린 상태를 egui와 같은 자리(BarState)에 직접 넣는다.
+        let mut state = egui::menu::BarState::load(&ctx, id);
+        **state = Some(egui::menu::MenuRoot::new(egui::pos2(10.0, 10.0), egui::Id::new("tab")));
+        state.store(&ctx, id);
+        assert!(ctx.is_context_menu_open());
+        close_egui_context_menu(&ctx);
+        assert!(!ctx.is_context_menu_open());
     }
 
     /// (주소, 제목) 쌍 목록을 만든다.
