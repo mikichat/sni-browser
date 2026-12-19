@@ -76,6 +76,7 @@ Windows용 Rust 데스크톱 브라우저다. 본문은 WebView2 자식 웹뷰(w
 - GUI를 띄울 때 `WEBVIEW2_USER_DATA_FOLDER`를 워커마다 다른 폴더로 지정한다(`%TEMP%\sni-wv2-<이름>`). 같은 사용자 데이터 폴더를 여러 프로세스가 쓰면 WebView2 시작에 실패한다. 환경 변수로 지정한 폴더에 `EBWebView`가 생기는 것을 확인했다.
 - 실행 파일은 `app/`이 아닌 임시 폴더를 현재 디렉터리로 해서 실행한다. `selftest.log`와 스크린샷 로그가 그 폴더에 생기기 때문이다.
 - GUI 검증이 끝나면 자기 프로세스를 반드시 종료한다.
+- 실행 테스트의 PC 제어(클릭·키 입력·화면 확인)는 `%LOCALAPPDATA%\deskcrew\bin\deskcrew.exe`만 쓴다. 다른 PC 제어 프로그램과 도구(MCode `computer_*`, Chrome DevTools MCP/CDP, 브라우저 자동화, Orca Computer Use, PowerShell `SendKeys`·UI Automation)는 비활성화하며 쓰지 않는다. `--real`은 사용자 승인 뒤에만 쓴다.
 - 사용자가 쓰는 다른 창에는 키 입력을 보내지 않는다. 키 조작은 워커가 띄운 창에만 한다.
 
 ## 제약

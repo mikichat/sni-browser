@@ -25,3 +25,11 @@
 
 - 단순 질문·설명 요청처럼 파일 변경이나 실행 작업이 없는 대화는 지휘자가 직접 답한다.
 - 사용자가 "단일 에이전트로" 또는 워커 수를 명시하면 그 지시를 우선한다.
+
+## 실행 테스트 PC 제어 규칙 (필수)
+
+- 실행 테스트에서 창 클릭·키 입력·화면 확인·설치 프로그램 조작 같은 PC 제어는 **deskcrew만** 사용한다.
+- deskcrew는 PATH에 없으므로 전체 경로 `%LOCALAPPDATA%\deskcrew\bin\deskcrew.exe`로 실행한다.
+- deskcrew 외의 PC 제어 프로그램과 도구는 실행 테스트 동안 비활성화한다(사용 금지). 예: MCode `computer_*`(Computer Use), Chrome DevTools MCP/CDP 제어, 브라우저 자동화 도구(인앱 브라우저·browser-use), Orca Computer Use, PowerShell `SendKeys`·UI Automation 제어 스크립트.
+- deskcrew의 `--real`은 사용자 포커스와 입력을 빼앗으므로 쓰기 전에 사용자에게 확인받는다.
+- 테스트가 끝나면 테스트용으로 띄운 앱과 설치 프로그램 프로세스를 종료한다.

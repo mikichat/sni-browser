@@ -187,3 +187,11 @@
 - 검증: `cargo build` 경고 0, `cargo build --examples` 경고 0, `cargo test` 687 통과·0 실패·7 무시. `scripts/verify.ps1 -Quick -TimeoutSec 300` 전 단계 PASS(cargo build 경고 0, examples 경고 0, 테스트 687/0/7, selftest PASS YouTube, curl 프록시 HTTP 200, overlay_check OVERLAY_CHECK_OK, play_check·popup_check는 -Quick으로 생략).
 - 설치 프로그램: `installer/dist/sni-browser-0.11.1-setup.exe`(4.7MB, 4,930,171바이트), SHA256 `6501583b7af6cb02eb0e3d190024d3cf045715d97143b6d079f293428bb53156`. `.sha256`와 RELEASE_NOTES에 같은 값을 적었다. push·태그·릴리스·설치 실행은 하지 않았다.
 - 남은 것: r17-samepixel 읽기 전용 조사 결과 보고는 마지막 확인(20:58)까지 전달되지 않아 M16이 직접 원인을 확인해 고쳤다. 위젯의 오른쪽 가장자리(스크롤바 띠 근처)나 0 지연 누름 같은 별도 각도가 보고되면 후속으로 대조한다. 배경 클릭 보충은 메인 창의 마우스 버튼 메시지만 다루며 터치·펜 입력은 그대로 egui-winit 경로를 쓴다.
+
+## 2026-12-19 실행 테스트 PC 제어 규칙
+
+- **사용자 지시**: 실행 테스트 때 PC 제어는 deskcrew만 사용하고 다른 제어 프로그램은 비활성화한다.
+- **경로**: deskcrew는 PATH에 없고 `%LOCALAPPDATA%\deskcrew\bin\deskcrew.exe`에 있다.
+- **비활성화 대상**: MCode `computer_*`(Computer Use), Chrome DevTools MCP/CDP 제어, 브라우저 자동화 도구(인앱 브라우저·browser-use), Orca Computer Use, PowerShell `SendKeys`·UI Automation 제어 스크립트.
+- **반영 위치**: 루트 `CLAUDE.md`의 "실행 테스트 PC 제어 규칙 (필수)" 절, `app/CLAUDE.md`의 "워커 격리 규칙", `.claude/settings.json`의 `permissions.deny`(Chrome DevTools MCP와 computer-use·브라우저 자동화 스킬 차단)에 적었다.
+- **주의**: deskcrew `--real`은 사용자 포커스를 빼앗으므로 쓰기 전에 사용자에게 확인받는다.

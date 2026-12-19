@@ -1,3 +1,16 @@
 {
-  "model": "claude-opus-5-5"
+  "model": "claude-opus-5-5",
+  "permissions": {
+    "deny": [
+      "mcp__chrome-devtools",
+      "mcp__chrome-devtools__*",
+      "Skill(computer-use)",
+      "Skill(computer-use:computer-use)",
+      "Skill(orca-computer-use)",
+      "Skill(browser-use:control-in-app-browser)",
+      "Skill(control-in-app-browser)",
+      "Skill(chrome-devtools-mcp:chrome-devtools)",
+      "Skill(chrome-devtools-mcp:a11y-debugging)"
+    ]
+  }
 }
