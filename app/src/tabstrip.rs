@@ -5,11 +5,16 @@ use std::time::Duration;
 
 use crate::theme::{self, color};
 use eframe::egui::{
-    Align2, Color32, FontId, Mesh, Painter, Pos2, Rect, Rounding, Sense, Shape, Stroke, Ui, Vec2,
+    Align2, Color32, FontId, Mesh, Painter, Pos2, Rect, Rounding, Sense, Shape, Stroke, TextureId,
+    Ui, Vec2,
 };
 
 const TAB_W_MAX: f32 = 220.0;
 const TAB_W_MIN: f32 = 120.0;
+const PINNED_W: f32 = 36.0; // 고정 탭은 파비콘만 보이는 폭이다.
+const PINNED_ICON: f32 = 16.0;
+const ICON_SIZE: f32 = 14.0; // 일반 탭 파비콘(또는 이니셜 원) 지름
+const ICON_SLOT: f32 = ICON_SIZE + 8.0; // 파비콘과 제목 사이 간격 8
 const TAB_H: f32 = 30.0;
 const TAB_RADIUS: f32 = 8.0;
 const TAB_GAP: f32 = 2.0;
@@ -34,6 +39,10 @@ pub struct TabView<'a> {
     pub title: &'a str,
     pub loading: bool,
     pub active: bool,
+    /// 고정 탭이면 true. 폭 36에 파비콘만 그리고 제목은 툴팁으로 보여 준다.
+    pub pinned: bool,
+    /// 파비콘 텍스처. None이면 제목 첫 글자를 넣은 원을 그린다.
+    pub favicon: Option<TextureId>,
 }
 
 /// 탭 줄에서 사용자가 누른 동작. 호출하는 쪽이 탭 목록에 반영한다.
@@ -47,6 +56,18 @@ pub enum TabAction {
     New,
     /// 드래그를 놓았다. `to`는 옮긴 뒤의 최종 위치(0부터)다.
     Move { id: u64, to: usize },
+    /// 컨텍스트 메뉴: 새로고침.
+    Reload(u64),
+    /// 컨텍스트 메뉴: 복제.
+    Duplicate(u64),
+    /// 컨텍스트 메뉴: 고정.
+    Pin(u64),
+    /// 컨텍스트 메뉴: 고정 해제.
+    Unpin(u64),
+    /// 컨텍스트 메뉴: 다른 탭 닫기(고정 탭 제외).
+    CloseOthers(u64),
+    /// 컨텍스트 메뉴: 오른쪽 탭 닫기(고정 탭 제외).
+    CloseToRight(u64),
 }
 
 /// 가로 스크롤 상태. 탭 줄의 `ui.id()`에 묶어 프레임 사이에 보관한다.
@@ -71,6 +92,41 @@ pub fn layout_tab_widths(available: f32, count: usize) -> Vec<f32> {
     }
     let each = (available / count as f32).clamp(TAB_W_MIN, TAB_W_MAX);
     vec![each; count]
+}
+
+/// 고정 여부별 탭 폭을 정한다. 고정 탭은 `PINNED_W`로 고정하고, 남은 폭을 일반 탭끼리 `layout_tab_widths`로 나눈다.
+/// `available`은 탭 사이 간격을 빼기 전의 전체 폭이다.
+pub fn layout_strip_widths(pinned: &[bool], available: f32) -> Vec<f32> {
+    let n = pinned.len();
+    let fixed = pinned.iter().filter(|&&p| p).count();
+    let gaps = TAB_GAP * n.saturating_sub(1) as f32;
+    let free_avail = (available - gaps - PINNED_W * fixed as f32).max(0.0);
+    let free_w = layout_tab_widths(free_avail, n - fixed)
+        .first()
+        .copied()
+        .unwrap_or(TAB_W_MAX);
+    pinned
+        .iter()
+        .map(|&p| if p { PINNED_W } else { free_w })
+        .collect()
+}
+
+/// 드롭 위치를 고정 묶음 경계 안으로 자른다. `pinned_others`는 옮기는 탭을 뺀 고정 탭 수다.
+/// 고정 탭은 `[0, pinned_others]`, 일반 탭은 `[pinned_others, 끝]` 안에 놓인다.
+pub fn clamp_drop_to_group(to: usize, pinned: bool, pinned_others: usize) -> usize {
+    if pinned {
+        to.min(pinned_others)
+    } else {
+        to.max(pinned_others)
+    }
+}
+
+/// 제목 첫 글자를 대문자로 돌려준다. 공백만 있거나 비었으면 "?"다.
+pub fn initial_of(title: &str) -> String {
+    title
+        .chars()
+        .find(|c| !c.is_whitespace())
+        .map_or_else(|| "?".to_owned(), |c| c.to_uppercase().collect())
 }
 
 /// 제목을 `max_w` 안에 맞춘다. 넘치면 뒤를 `…`로 줄인다. `measure`는 문자열의 픽셀 폭을 돌려준다.
@@ -154,8 +210,9 @@ pub fn tab_strip(ui: &mut Ui, tabs: &[TabView], height: f32) -> Vec<TabAction> {
     );
     let view_w = view.width();
 
-    // 내용이 보이는 폭에 다 들어가면 균등하게 나누고, 넘치면 최소 폭으로 두고 스크롤한다.
-    let widths = layout_tab_widths(view_w - TAB_GAP * n.saturating_sub(1) as f32, n);
+    // 고정 탭은 폭 36으로 두고, 일반 탭은 내용이 보이는 폭에 다 들어가면 균등하게 나누고 넘치면 최소 폭으로 두고 스크롤한다.
+    let pinned_flags: Vec<bool> = tabs.iter().map(|t| t.pinned).collect();
+    let widths = layout_strip_widths(&pinned_flags, view_w);
     let mut lefts = Vec::with_capacity(n);
     let mut x = 0.0;
     for w in &widths {
@@ -202,8 +259,12 @@ pub fn tab_strip(ui: &mut Ui, tabs: &[TabView], height: f32) -> Vec<TabAction> {
         if !vis.is_positive() {
             continue;
         }
-        let resp = ui.interact(vis, ui.id().with(("tab", tab.id)), Sense::click_and_drag());
-        let show_close = tab.active || resp.hovered();
+        let mut resp = ui.interact(vis, ui.id().with(("tab", tab.id)), Sense::click_and_drag());
+        if tab.pinned {
+            resp = resp.on_hover_text(tab.title);
+        }
+        // 고정 탭에는 ✕가 없다.
+        let show_close = !tab.pinned && (tab.active || resp.hovered());
         let close_vis = close_rect(*rect).intersect(view);
         let close = (show_close && close_vis.is_positive()).then(|| {
             ui.interact(close_vis, ui.id().with(("close", tab.id)), Sense::click())
@@ -229,12 +290,47 @@ pub fn tab_strip(ui: &mut Ui, tabs: &[TabView], height: f32) -> Vec<TabAction> {
         }
         if resp.drag_stopped() {
             if let Some(pos) = resp.interact_pointer_pos() {
-                let to = drop_index(i, pos.x, &centers);
+                let to = clamp_drop_to_group(
+                    drop_index(i, pos.x, &centers),
+                    tab.pinned,
+                    pinned_others(tabs, i),
+                );
                 if to != i {
                     actions.push(TabAction::Move { id: tab.id, to });
                 }
             }
         }
+
+        // 오른쪽 클릭 메뉴. 고정 탭 여부에 따라 고정/고정 해제 항목이 바뀐다.
+        let (id, pinned) = (tab.id, tab.pinned);
+        resp.context_menu(|ui| {
+            let mut picked = None;
+            if ui.button("새로고침").clicked() {
+                picked = Some(TabAction::Reload(id));
+            }
+            if ui.button("복제").clicked() {
+                picked = Some(TabAction::Duplicate(id));
+            }
+            let pin_label = if pinned { "고정 해제" } else { "고정" };
+            if ui.button(pin_label).clicked() {
+                picked = Some(if pinned { TabAction::Unpin(id) } else { TabAction::Pin(id) });
+            }
+            ui.separator();
+            if ui.button("다른 탭 닫기").clicked() {
+                picked = Some(TabAction::CloseOthers(id));
+            }
+            if ui.button("오른쪽 탭 닫기").clicked() {
+                picked = Some(TabAction::CloseToRight(id));
+            }
+            ui.separator();
+            if ui.button("닫기").clicked() {
+                picked = Some(TabAction::Close(id));
+            }
+            if let Some(action) = picked {
+                actions.push(action);
+                ui.close_menu();
+            }
+        });
     }
 
     // 끌리는 탭은 포인터를 따라 가로로 움직이고 반투명하게 그린다. 놓일 자리에는 color::SIGNAL 세로선을 긋는다.
@@ -250,7 +346,12 @@ pub fn tab_strip(ui: &mut Ui, tabs: &[TabView], height: f32) -> Vec<TabAction> {
                 .filter(|(j, _)| *j != i)
                 .map(|(_, r)| (r.left(), r.right()))
                 .collect();
-            if let Some(line_x) = drop_line_x(&spans, drop_index(i, p.x, &centers)) {
+            let to = clamp_drop_to_group(
+                drop_index(i, p.x, &centers),
+                tabs[i].pinned,
+                pinned_others(tabs, i),
+            );
+            if let Some(line_x) = drop_line_x(&spans, to) {
                 clip.rect_filled(
                     Rect::from_min_max(
                         Pos2::new(line_x - DROP_LINE_W / 2.0, top),
@@ -296,6 +397,14 @@ pub fn tab_strip(ui: &mut Ui, tabs: &[TabView], height: f32) -> Vec<TabAction> {
     actions
 }
 
+/// `own`을 뺀 나머지 중 고정 탭 수.
+fn pinned_others(tabs: &[TabView], own: usize) -> usize {
+    tabs.iter()
+        .enumerate()
+        .filter(|(j, t)| *j != own && t.pinned)
+        .count()
+}
+
 /// 탭 오른쪽 안쪽의 ✕ 자리.
 fn close_rect(rect: Rect) -> Rect {
     Rect::from_center_size(
@@ -315,10 +424,24 @@ fn draw_tab(ui: &Ui, painter: &Painter, rect: Rect, tab: &TabView, style: TabSty
         );
     }
 
+    // 고정 탭은 가운데에 파비콘(또는 원호)만 그리고, 제목과 ✕는 없다.
+    if tab.pinned {
+        if tab.loading {
+            paint_spinner(painter, rect.center(), time, a);
+        } else {
+            paint_site_icon(painter, rect.center(), PINNED_ICON, tab, a);
+        }
+        return;
+    }
+
     let mut left = rect.left() + PAD_X;
     if tab.loading {
         paint_spinner(painter, Pos2::new(left + SPIN_R + 1.0, rect.center().y), time, a);
         left += SPIN_SLOT;
+    } else {
+        let center = Pos2::new(left + ICON_SIZE / 2.0, rect.center().y);
+        paint_site_icon(painter, center, ICON_SIZE, tab, a);
+        left += ICON_SLOT;
     }
     let font = FontId::proportional(13.0);
     let base = if tab.active { color::TEXT } else { color::DIM };
@@ -341,6 +464,27 @@ fn draw_tab(ui: &Ui, painter: &Painter, rect: Rect, tab: &TabView, style: TabSty
             theme::Icon::Close,
             icon.gamma_multiply(a),
         );
+    }
+}
+
+/// 파비콘을 `center`에 지름 `size`로 그린다. 파비콘이 없으면 제목 첫 글자를 넣은 원을 그린다.
+fn paint_site_icon(painter: &Painter, center: Pos2, size: f32, tab: &TabView, alpha: f32) {
+    match tab.favicon {
+        Some(texture) => {
+            let rect = Rect::from_center_size(center, Vec2::splat(size));
+            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            painter.image(texture, rect, uv, Color32::WHITE.gamma_multiply(alpha));
+        }
+        None => {
+            painter.circle_filled(center, size / 2.0, color::LINE.gamma_multiply(alpha));
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                initial_of(tab.title),
+                FontId::proportional(size * 0.6),
+                color::TEXT.gamma_multiply(alpha),
+            );
+        }
     }
 }
 
@@ -451,8 +595,8 @@ mod tests {
     // 탭 줄 y 중심은 21, + 버튼 y 중심은 20이다.
     fn tabs() -> [TabView<'static>; 2] {
         [
-            TabView { id: 1, title: "첫 탭", loading: false, active: true },
-            TabView { id: 2, title: "둘째 탭", loading: true, active: false },
+            TabView { id: 1, title: "첫 탭", loading: false, active: true, pinned: false, favicon: None },
+            TabView { id: 2, title: "둘째 탭", loading: true, active: false, pinned: false, favicon: None },
         ]
     }
 
@@ -468,6 +612,8 @@ mod tests {
                 title: t,
                 loading: false,
                 active: i as u64 + 1 == active,
+                pinned: false,
+                favicon: None,
             })
             .collect()
     }
@@ -577,5 +723,44 @@ mod tests {
         warm_up(&ctx, &tabs);
         // 마지막 탭 8이 활성이면 스크롤해서 보여 준다. 화면 x 700은 스크롤하지 않았다면 탭 6이다.
         assert_eq!(click(&ctx, &tabs, Pos2::new(700.0, 21.0), PointerButton::Primary), vec![TabAction::Activate(8)]);
+    }
+
+    #[test]
+    fn pinned_tabs_are_36_wide_and_the_rest_share_the_space() {
+        assert_eq!(layout_strip_widths(&[true, false, false], 400.0), vec![36.0, 180.0, 180.0]);
+        // 남은 폭이 모자라도 일반 탭은 최소 폭 120을 지킨다.
+        assert_eq!(layout_strip_widths(&[true, false], 100.0), vec![36.0, 120.0]);
+        assert!(layout_strip_widths(&[], 800.0).is_empty());
+    }
+
+    #[test]
+    fn drop_stays_on_its_side_of_the_pinned_group() {
+        // 고정 탭 2개가 앞에 있다. 고정 탭은 고정 칸 안에서만, 일반 탭은 그 뒤에서만 놓인다.
+        assert_eq!(clamp_drop_to_group(3, true, 2), 2);
+        assert_eq!(clamp_drop_to_group(1, true, 2), 1);
+        assert_eq!(clamp_drop_to_group(0, false, 2), 2);
+        assert_eq!(clamp_drop_to_group(3, false, 2), 3);
+    }
+
+    #[test]
+    fn initial_is_first_visible_char_uppercased() {
+        assert_eq!(initial_of("example"), "E");
+        assert_eq!(initial_of("  가나"), "가");
+        assert_eq!(initial_of("   "), "?");
+        assert_eq!(initial_of(""), "?");
+    }
+
+    #[test]
+    fn pinned_tab_has_no_close_button_and_is_36_wide() {
+        let ctx = egui::Context::default();
+        let tabs = [
+            TabView { id: 1, title: "고정", loading: false, active: true, pinned: true, favicon: None },
+            TabView { id: 2, title: "둘째 탭", loading: false, active: false, pinned: false, favicon: None },
+        ];
+        warm_up(&ctx, &tabs);
+        // 고정 탭은 x 8~44다. 활성이어도 ✕가 있었을 자리(x 25)를 누르면 닫지 않고 활성화한다.
+        assert_eq!(click(&ctx, &tabs, Pos2::new(25.0, 21.0), PointerButton::Primary), vec![TabAction::Activate(1)]);
+        // 고정 탭 뒤의 일반 탭은 x 46에서 시작한다.
+        assert_eq!(click(&ctx, &tabs, Pos2::new(60.0, 21.0), PointerButton::Primary), vec![TabAction::Activate(2)]);
     }
 }
