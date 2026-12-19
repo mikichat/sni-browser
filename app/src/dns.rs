@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -51,68 +52,80 @@ pub fn resolve(
     use_doh: bool,
     logs: &mut Vec<String>,
 ) -> Result<Ipv4Addr, String> {
-    resolve_all(cfg, host, use_doh, logs)
-        .and_then(|(ips, src, _)| first(ips, src))
+    let doh = |q: &[u8], l: &mut Vec<String>| tls::doh_query(cfg, q, l);
+    resolve_with(&doh, host, use_doh, false, logs)
+        .and_then(|(ips, src, _)| first(&ips, src))
         .map(|(ip, _)| ip)
 }
 
-/// 호스트의 IPv4 주소를 모두 얻는다. DoH 응답의 A 레코드 전부, 시스템 확인자는 IPv4 전부다.
-/// 결과는 비어 있지 않다. 세 번째 값은 DoH 응답에서 읽은 A 레코드의 최소 TTL(초)이고, 모르면 None이다.
+/// DoH 질의 한 번을 맡는 함수. 질의 바이트와 로그를 받아 응답 바이트를 돌려준다. 실제 값은 `tls::doh_query`이고, 테스트는 가짜를 넣는다.
+type DohFn<'a> = dyn Fn(&[u8], &mut Vec<String>) -> Result<Vec<u8>, String> + Sync + 'a;
+
+/// 해석 결과: 주소 목록, 출처, DoH 응답의 최소 TTL(초, 모르면 None).
+type Resolved = (Vec<IpAddr>, Source, Option<u32>);
+
+/// 호스트의 주소를 얻는다. 목록은 IPv4가 먼저, IPv6가 뒤다. `use_doh`이면 DoH로 A를 묻고, `want_v6`이면 AAAA도 묻는다.
+/// DoH에서 주소를 얻지 못하면 시스템 확인자로 넘어간다. `want_v6`가 false이면 시스템 결과도 IPv4만 쓴다.
 /// 해석 과정의 로그는 `logs`에 쌓는다.
-fn resolve_all(
-    cfg: &Arc<ClientConfig>,
+fn resolve_with(
+    doh: &DohFn<'_>,
     host: &str,
     use_doh: bool,
+    want_v6: bool,
     logs: &mut Vec<String>,
-) -> Result<(Vec<Ipv4Addr>, Source, Option<u32>), String> {
+) -> Result<Resolved, String> {
     if let Ok(ip) = host.parse::<Ipv4Addr>() {
         logs.push("주소가 이미 IP입니다".into());
-        return Ok((vec![ip], Source::Literal, None));
+        return Ok((vec![IpAddr::V4(ip)], Source::Literal, None));
     }
     let mut doh_err = None;
     if use_doh {
         let started = Instant::now();
-        let id = next_id();
-        let q = doh::build_query(id, host);
-        match tls::doh_query(cfg, &q, logs) {
-            Ok(resp) => match doh::parse_answers(&resp, id) {
-                Ok(list) if !list.is_empty() => {
-                    logs.push(format!(
-                        "DoH 응답: {}개 주소, {}ms",
-                        list.len(),
-                        started.elapsed().as_millis()
-                    ));
-                    return Ok((list, Source::Doh, min_a_ttl(&resp)));
-                }
-                Ok(_) => {
-                    logs.push("DoH 응답에 A 레코드가 없습니다".into());
-                    doh_err = Some("DoH 응답에 A 레코드가 없습니다".to_string());
-                }
-                Err(e) => {
-                    logs.push(format!("DoH 응답 해석 실패: {e}"));
-                    doh_err = Some(e);
-                }
-            },
+        let mut addrs: Vec<IpAddr> = Vec::new();
+        let mut ttl = None;
+        match doh_lookup(doh, host, doh::TYPE_A, logs) {
+            Ok((list, t)) if !list.is_empty() => {
+                addrs.extend(list);
+                ttl = t;
+            }
+            Ok(_) => {
+                logs.push("DoH 응답에 A 레코드가 없습니다".into());
+                doh_err = Some("DoH 응답에 A 레코드가 없습니다".to_string());
+            }
             Err(e) => {
                 logs.push(format!("DoH 실패: {e}"));
                 doh_err = Some(e);
             }
         }
+        // AAAA 실패는 IPv4 결과를 지우지 않는다.
+        if want_v6 {
+            match doh_lookup(doh, host, doh::TYPE_AAAA, logs) {
+                Ok((list, t)) => {
+                    addrs.extend(list);
+                    ttl = min_opt(ttl, t);
+                }
+                Err(e) => logs.push(format!("DoH AAAA 실패, IPv4 결과만 씁니다: {e}")),
+            }
+        }
+        if !addrs.is_empty() {
+            logs.push(format!("DoH 응답: {}개 주소, {}ms", addrs.len(), started.elapsed().as_millis()));
+            return Ok((addrs, Source::Doh, ttl));
+        }
     } else {
         logs.push("암호화 DNS가 꺼져 있어 시스템 확인자를 사용합니다".into());
     }
-    // 시스템 확인자로 대신 해석한다. 중복은 첫 등장 순서를 지키며 뺀다.
-    let mut addrs: Vec<Ipv4Addr> = Vec::new();
+    // 시스템 확인자로 대신 해석한다. 중복은 첫 등장 순서를 지키며 빼고, IPv4를 앞에 둔다.
+    let mut addrs: Vec<IpAddr> = Vec::new();
     let system = (host, 0u16)
         .to_socket_addrs()
         .map_err(|e| format!("시스템 DNS 확인 실패: {e}"))?;
     for a in system {
-        if let IpAddr::V4(v4) = a.ip() {
-            if !addrs.contains(&v4) {
-                addrs.push(v4);
-            }
+        let ip = a.ip();
+        if (want_v6 || ip.is_ipv4()) && !addrs.contains(&ip) {
+            addrs.push(ip);
         }
     }
+    addrs.sort_by_key(|ip| ip.is_ipv6());
     if addrs.is_empty() {
         return Err(doh_err.unwrap_or_else(|| "주소를 찾지 못했습니다".to_string()));
     }
@@ -120,16 +133,42 @@ fn resolve_all(
     Ok((addrs, Source::System, None))
 }
 
-/// 목록의 첫 주소를 골라 단일 주소 결과로 바꾼다.
-fn first(ips: Vec<Ipv4Addr>, src: Source) -> Result<(Ipv4Addr, Source), String> {
-    ips.first()
-        .copied()
+/// DoH로 `rtype` 질의 하나를 보내 주소 목록과 응답의 최소 TTL을 돌려준다. 그 타입의 레코드가 없으면 빈 목록이다.
+fn doh_lookup(
+    doh: &DohFn<'_>,
+    host: &str,
+    rtype: u16,
+    logs: &mut Vec<String>,
+) -> Result<(Vec<IpAddr>, Option<u32>), String> {
+    let id = next_id();
+    let q = doh::build_query_type(id, host, rtype);
+    let resp = doh(&q, logs)?;
+    let list = doh::parse_records(&resp, id, rtype)?;
+    Ok((list, min_ttl_of(&resp, rtype)))
+}
+
+/// 두 TTL 중 작은 값을 고른다. 한쪽이 없으면 다른 쪽을 쓴다.
+fn min_opt(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, None) => x,
+        (None, y) => y,
+    }
+}
+
+/// 목록에서 첫 IPv4 주소를 골라 단일 주소 결과로 바꾼다. IPv4가 없으면 Err다.
+fn first(ips: &[IpAddr], src: Source) -> Result<(Ipv4Addr, Source), String> {
+    ips.iter()
+        .find_map(|ip| match ip {
+            IpAddr::V4(v4) => Some(*v4),
+            IpAddr::V6(_) => None,
+        })
         .map(|ip| (ip, src))
         .ok_or_else(|| "주소를 찾지 못했습니다".to_string())
 }
 
 /// 해석 결과. 성공이면 주소 목록과 출처, 실패면 오류 문자열이다.
-type Outcome = Result<(Vec<Ipv4Addr>, Source), String>;
+type Outcome = Result<(Vec<IpAddr>, Source), String>;
 
 /// 같은 호스트를 동시에 묻는 요청들이 결과를 기다리는 자리.
 #[derive(Default)]
@@ -161,17 +200,22 @@ enum Entry {
     Done { outcome: Outcome, until: Instant },
 }
 
-/// (호스트 소문자, DoH 사용 여부)를 키로 하는 해석 캐시. 같은 키의 동시 질의는 한 번만 해석한다.
+/// (호스트 소문자, DoH 사용 여부, IPv6 요청 여부)를 키로 하는 해석 캐시. 같은 키의 동시 질의는 한 번만 해석한다.
+/// 적중과 미스를 세어 `cache_stats`로 보인다.
 #[derive(Default)]
 struct DnsCache {
-    map: Mutex<HashMap<(String, bool), Entry>>,
+    map: Mutex<HashMap<(String, bool, bool), Entry>>,
+    /// 질의 없이 결과를 얻은 횟수. 저장된 결과를 쓰거나 진행 중인 질의를 기다린 경우다.
+    hits: AtomicU64,
+    /// 새로 질의를 시작한 횟수.
+    misses: AtomicU64,
 }
 
 impl DnsCache {
     /// 캐시에 있으면 그 결과를 돌려준다. 없으면 `resolve`로 해석해 결과를 저장한다.
-    fn get_or_resolve<F>(&self, key: (String, bool), logs: &mut Vec<String>, resolve: F) -> Outcome
+    fn get_or_resolve<F>(&self, key: (String, bool, bool), logs: &mut Vec<String>, resolve: F) -> Outcome
     where
-        F: FnOnce(&mut Vec<String>) -> Result<(Vec<Ipv4Addr>, Source, Option<u32>), String>,
+        F: FnOnce(&mut Vec<String>) -> Result<Resolved, String>,
     {
         let slot = {
             let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
@@ -179,16 +223,19 @@ impl DnsCache {
             map.retain(|_, e| !matches!(e, Entry::Done { until, .. } if *until <= now));
             match map.get(&key) {
                 Some(Entry::Done { outcome, .. }) => {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
                     logs.push(format!("캐시에서 {} 결과 사용", key.0));
                     return outcome.clone().map(|(ips, _)| (ips, Source::Cache));
                 }
                 Some(Entry::Pending(slot)) => {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
                     let slot = slot.clone();
                     drop(map);
                     logs.push(format!("{} 질의가 진행 중이라 결과를 기다림", key.0));
                     return slot.wait().map(|(ips, _)| (ips, Source::Cache));
                 }
                 None => {
+                    self.misses.fetch_add(1, Ordering::Relaxed);
                     let slot = Arc::new(Slot::default());
                     map.insert(key.clone(), Entry::Pending(slot.clone()));
                     slot
@@ -209,6 +256,14 @@ impl DnsCache {
         slot.set(outcome.clone());
         outcome
     }
+
+    /// (적중, 미스, 만료되지 않은 항목 수). 만료된 항목은 세기 전에 지운다. 해석 중인 항목도 항목 수에 든다.
+    fn stats(&self) -> (u64, u64, usize) {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        map.retain(|_, e| !matches!(e, Entry::Done { until, .. } if *until <= now));
+        (self.hits.load(Ordering::Relaxed), self.misses.load(Ordering::Relaxed), map.len())
+    }
 }
 
 /// 성공 결과를 캐시할 시간(초). 응답 TTL을 최소 30초, 최대 5분 안에서 쓰고, TTL이 없으면 5분이다.
@@ -218,8 +273,35 @@ fn cache_secs(ttl: Option<u32>) -> u64 {
 
 static CACHE: OnceLock<DnsCache> = OnceLock::new();
 
+/// 캐시를 거쳐 해석한다. IP 리터럴은 캐시하지 않는다. 키는 호스트 소문자, DoH 사용 여부, IPv6 요청 여부다.
+fn lookup_cached(
+    cache: &DnsCache,
+    doh: &DohFn<'_>,
+    host: &str,
+    use_doh: bool,
+    want_v6: bool,
+    logs: &mut Vec<String>,
+) -> Outcome {
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return resolve_with(doh, host, use_doh, want_v6, logs).map(|(ips, src, _)| (ips, src));
+    }
+    let key = (host.to_ascii_lowercase(), use_doh, want_v6);
+    cache.get_or_resolve(key, logs, |logs| resolve_with(doh, host, use_doh, want_v6, logs))
+}
+
+/// 주소 목록에서 IPv4만 골라 순서대로 낸다.
+fn ipv4_only(ips: &[IpAddr]) -> Vec<Ipv4Addr> {
+    ips.iter()
+        .filter_map(|ip| match ip {
+            IpAddr::V4(v4) => Some(*v4),
+            IpAddr::V6(_) => None,
+        })
+        .collect()
+}
+
 /// `resolve_all`에 캐시를 더한 것. 성공은 응답 TTL 기준으로, 실패는 30초 동안 저장하고 `Source::Cache`로 돌려준다.
 /// 같은 호스트를 동시에 묻는 요청은 한 번만 보내고 결과를 나눈다. IP 리터럴은 캐시하지 않는다.
+/// IPv4 주소만 돌려주고 AAAA는 묻지 않는다. IPv6까지 필요하면 `resolve_addrs_cached`를 쓴다.
 #[allow(dead_code)]
 pub fn resolve_all_cached(
     cfg: &Arc<ClientConfig>,
@@ -227,13 +309,22 @@ pub fn resolve_all_cached(
     use_doh: bool,
     logs: &mut Vec<String>,
 ) -> Result<(Vec<Ipv4Addr>, Source), String> {
-    if host.parse::<Ipv4Addr>().is_ok() {
-        return resolve_all(cfg, host, use_doh, logs).map(|(ips, src, _)| (ips, src));
-    }
-    let key = (host.to_ascii_lowercase(), use_doh);
-    CACHE
-        .get_or_init(DnsCache::default)
-        .get_or_resolve(key, logs, |logs| resolve_all(cfg, host, use_doh, logs))
+    let doh = |q: &[u8], l: &mut Vec<String>| tls::doh_query(cfg, q, l);
+    lookup_cached(CACHE.get_or_init(DnsCache::default), &doh, host, use_doh, false, logs)
+        .map(|(ips, src)| (ipv4_only(&ips), src))
+}
+
+/// `resolve_all_cached`와 같은 캐시를 쓰되, DoH이면 AAAA도 묻고 IPv4 주소를 앞에, IPv6 주소를 뒤에 둔 목록을 돌려준다.
+/// 두 종류 요청은 캐시 항목을 따로 쓴다. 기존 호출자는 IPv4만 받으므로 `resolve_all_cached`의 시그니처는 그대로 둔다.
+#[allow(dead_code)]
+pub fn resolve_addrs_cached(
+    cfg: &Arc<ClientConfig>,
+    host: &str,
+    use_doh: bool,
+    logs: &mut Vec<String>,
+) -> Result<(Vec<IpAddr>, Source), String> {
+    let doh = |q: &[u8], l: &mut Vec<String>| tls::doh_query(cfg, q, l);
+    lookup_cached(CACHE.get_or_init(DnsCache::default), &doh, host, use_doh, true, logs)
 }
 
 /// `resolve_all_cached`의 첫 주소만 돌려준다.
@@ -244,12 +335,23 @@ pub fn resolve_cached(
     use_doh: bool,
     logs: &mut Vec<String>,
 ) -> Result<(Ipv4Addr, Source), String> {
-    resolve_all_cached(cfg, host, use_doh, logs).and_then(|(ips, src)| first(ips, src))
+    resolve_all_cached(cfg, host, use_doh, logs).and_then(|(ips, src)| {
+        ips.first()
+            .map(|ip| (*ip, src))
+            .ok_or_else(|| "주소를 찾지 못했습니다".to_string())
+    })
 }
 
-/// DNS 응답 답변 섹션의 A 레코드 TTL 중 가장 작은 값(초)을 돌려준다. A 레코드가 없으면 None이다.
-/// 답변이 잘렸으면 거기까지 읽은 값 중 최소를 돌려준다. `doh::parse_answers`와 같은 순서로 읽되 TTL만 본다.
-fn min_a_ttl(buf: &[u8]) -> Option<u32> {
+/// 주소 캐시의 (적중, 미스, 항목 수)를 돌려준다. 적중은 질의 없이 결과를 얻은 횟수, 미스는 새로 질의를 시작한 횟수다.
+/// 항목 수는 만료되지 않은 항목이다. 프로세스 시작 뒤 누적이고, 캐시를 아직 쓰지 않았으면 (0, 0, 0)이다.
+#[allow(dead_code)]
+pub fn cache_stats() -> (u64, u64, usize) {
+    CACHE.get().map_or((0, 0, 0), DnsCache::stats)
+}
+
+/// DNS 응답 답변 섹션에서 `want` 타입(A 또는 AAAA) 레코드의 TTL 중 가장 작은 값(초)을 돌려준다. 그 레코드가 없으면 None이다.
+/// 답변이 잘렸으면 거기까지 읽은 값 중 최소를 돌려준다. `doh::parse_records`와 같은 순서로 읽되 TTL만 본다.
+fn min_ttl_of(buf: &[u8], want: u16) -> Option<u32> {
     if buf.len() < 12 {
         return None;
     }
@@ -259,6 +361,7 @@ fn min_a_ttl(buf: &[u8]) -> Option<u32> {
     for _ in 0..qd {
         p = skip_name(buf, p)? + 4;
     }
+    let want_len = if want == doh::TYPE_AAAA { 16 } else { 4 };
     let mut min: Option<u32> = None;
     for _ in 0..an {
         let Some(next) = skip_name(buf, p) else {
@@ -275,7 +378,7 @@ fn min_a_ttl(buf: &[u8]) -> Option<u32> {
         if p + rdlen > buf.len() {
             break;
         }
-        if rtype == 1 && rdlen == 4 {
+        if rtype == want && rdlen == want_len {
             min = Some(min.map_or(ttl, |m| m.min(ttl)));
         }
         p += rdlen;
@@ -500,10 +603,11 @@ pub fn registrable_domain(host: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv6Addr;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn key(host: &str) -> (String, bool) {
-        (host.to_string(), true)
+    fn key(host: &str) -> (String, bool, bool) {
+        (host.to_string(), true, false)
     }
 
     /// 답변만 있는 DNS 응답을 만든다. 질의 이름은 build_query 결과를 쓰고, 답변 이름은 압축 포인터다.
@@ -529,20 +633,27 @@ mod tests {
     fn min_ttl_takes_smallest_a_record_ttl() {
         let cname = vec![4, b'e', b'd', b'g', b'e', 0xC0, 0x0C];
         let msg = response(&[(5, 10, cname), (1, 120, vec![1, 2, 3, 4]), (1, 60, vec![5, 6, 7, 8]), (28, 1, vec![0; 16])]);
-        assert_eq!(min_a_ttl(&msg), Some(60));
+        assert_eq!(min_ttl_of(&msg, doh::TYPE_A), Some(60));
     }
 
     #[test]
     fn min_ttl_is_none_without_a_record_or_on_short_input() {
         let msg = response(&[(28, 30, vec![0; 16])]);
-        assert_eq!(min_a_ttl(&msg), None);
-        assert_eq!(min_a_ttl(&[0u8; 5]), None);
+        assert_eq!(min_ttl_of(&msg, doh::TYPE_A), None);
+        assert_eq!(min_ttl_of(&[0u8; 5], doh::TYPE_A), None);
     }
 
     #[test]
     fn min_ttl_keeps_value_read_before_truncation() {
         let msg = response(&[(1, 90, vec![1, 2, 3, 4]), (1, 40, vec![5, 6, 7, 8])]);
-        assert_eq!(min_a_ttl(&msg[..msg.len() - 1]), Some(90));
+        assert_eq!(min_ttl_of(&msg[..msg.len() - 1], doh::TYPE_A), Some(90));
+    }
+
+    #[test]
+    fn min_ttl_of_aaaa_reads_only_aaaa_records() {
+        let msg = response(&[(28, 50, vec![0; 16]), (28, 20, vec![1; 16]), (1, 5, vec![1, 2, 3, 4])]);
+        assert_eq!(min_ttl_of(&msg, doh::TYPE_AAAA), Some(20));
+        assert_eq!(min_ttl_of(&msg, doh::TYPE_A), Some(5));
     }
 
     #[test]
@@ -573,7 +684,7 @@ mod tests {
         let cache = DnsCache::default();
         let calls = AtomicUsize::new(0);
         let mut logs = Vec::new();
-        let ip = Ipv4Addr::new(93, 184, 216, 34);
+        let ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
         let first_result = cache.get_or_resolve(key("example.com"), &mut logs, |_| {
             calls.fetch_add(1, Ordering::SeqCst);
             Ok((vec![ip], Source::Doh, Some(100)))
@@ -591,7 +702,7 @@ mod tests {
     fn concurrent_queries_for_one_host_resolve_once() {
         let cache = DnsCache::default();
         let calls = AtomicUsize::new(0);
-        let ip = Ipv4Addr::new(10, 0, 0, 1);
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
         std::thread::scope(|s| {
             let handles: Vec<_> = (0..8)
                 .map(|_| {
@@ -610,6 +721,8 @@ mod tests {
             }
         });
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // 8개 요청 중 하나만 질의를 시작했고, 나머지는 진행 중 결과를 기다리거나 저장된 결과를 썼다.
+        assert_eq!(cache.stats(), (7, 1, 1));
     }
 
     /// 실제 DoH 응답이 캐시되고 두 번째 질의는 캐시에서 나오는지 본다. `cargo test -- --ignored`로 실행한다.
@@ -757,5 +870,182 @@ mod tests {
         for (host, want) in table {
             assert_eq!(registrable_domain(host), want, "{host}");
         }
+    }
+
+    fn ip4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+    }
+
+    fn ip6() -> Ipv6Addr {
+        "2001:db8::1".parse().unwrap()
+    }
+
+    /// 질의 섹션을 그대로 따르고 답변을 채운 가짜 DoH 응답을 만든다. id는 질의의 id를 쓴다.
+    fn reply(query: &[u8], answers: &[(u16, u32, Vec<u8>)]) -> Vec<u8> {
+        let mut m = Vec::new();
+        m.extend_from_slice(&query[0..2]); // id
+        m.extend_from_slice(&[0x81, 0x80]); // 응답, RD, RA
+        m.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+        m.extend_from_slice(&(answers.len() as u16).to_be_bytes()); // ANCOUNT
+        m.extend_from_slice(&[0, 0, 0, 0]); // NSCOUNT, ARCOUNT
+        m.extend_from_slice(&query[12..]); // 질의 섹션
+        for (rtype, ttl, rdata) in answers {
+            m.extend_from_slice(&[0xC0, 0x0C]); // 이름: 질의 이름 압축 포인터
+            m.extend_from_slice(&rtype.to_be_bytes());
+            m.extend_from_slice(&[0, 1]); // CLASS IN
+            m.extend_from_slice(&ttl.to_be_bytes());
+            m.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            m.extend_from_slice(rdata);
+        }
+        m
+    }
+
+    /// 질의 타입마다 답을 정하는 가짜 DoH. 질의한 타입을 `calls`에 쌓는다. `answer`는 (TTL, rdata) 목록이나 오류를 돌려준다.
+    fn fake_doh<'a>(
+        calls: &'a Mutex<Vec<u16>>,
+        answer: impl Fn(u16) -> Result<Vec<(u32, Vec<u8>)>, String> + Sync + 'a,
+    ) -> impl Fn(&[u8], &mut Vec<String>) -> Result<Vec<u8>, String> + Sync + 'a {
+        move |q: &[u8], _logs: &mut Vec<String>| -> Result<Vec<u8>, String> {
+            let rtype = u16::from_be_bytes([q[q.len() - 4], q[q.len() - 3]]);
+            calls.lock().unwrap().push(rtype);
+            let answers: Vec<(u16, u32, Vec<u8>)> = answer(rtype)?
+                .into_iter()
+                .map(|(ttl, rdata)| (rtype, ttl, rdata))
+                .collect();
+            Ok(reply(q, &answers))
+        }
+    }
+
+    #[test]
+    fn cache_stats_counts_hits_misses_and_live_entries() {
+        let cache = DnsCache::default();
+        let mut logs = Vec::new();
+        assert_eq!(cache.stats(), (0, 0, 0));
+        cache
+            .get_or_resolve(key("a.example"), &mut logs, |_| Ok((vec![ip4(1, 2, 3, 4)], Source::Doh, Some(60))))
+            .unwrap();
+        assert_eq!(cache.stats(), (0, 1, 1));
+        cache
+            .get_or_resolve(key("a.example"), &mut logs, |_| unreachable!("두 번째는 캐시에서 나와야 합니다"))
+            .unwrap();
+        assert_eq!(cache.stats(), (1, 1, 1));
+        let _ = cache.get_or_resolve(key("nx.example"), &mut logs, |_| Err("DNS 오류 코드 3".to_string()));
+        assert_eq!(cache.stats(), (1, 2, 2));
+    }
+
+    #[test]
+    fn expired_entries_are_dropped_before_counting() {
+        let cache = DnsCache::default();
+        let mut logs = Vec::new();
+        cache
+            .get_or_resolve(key("live.example"), &mut logs, |_| Ok((vec![ip4(2, 2, 2, 2)], Source::Doh, Some(60))))
+            .unwrap();
+        // 방금 만료된 항목을 직접 넣는다. 통계는 세기 전에 이것을 지워야 한다.
+        cache.map.lock().unwrap().insert(
+            key("old.example"),
+            Entry::Done { outcome: Ok((vec![ip4(1, 1, 1, 1)], Source::Doh)), until: Instant::now() },
+        );
+        assert_eq!(cache.stats(), (0, 1, 1));
+    }
+
+    #[test]
+    fn resolve_puts_ipv4_before_ipv6_and_uses_smallest_ttl() {
+        let calls = Mutex::new(Vec::new());
+        let aaaa = ip6().octets().to_vec();
+        let doh = fake_doh(&calls, |rtype| match rtype {
+            doh::TYPE_A => Ok(vec![(120, vec![1, 2, 3, 4]), (60, vec![5, 6, 7, 8])]),
+            _ => Ok(vec![(45, aaaa.clone())]),
+        });
+        let mut logs = Vec::new();
+        let (ips, src, ttl) = resolve_with(&doh, "example.com", true, true, &mut logs).unwrap();
+        assert_eq!(ips, vec![ip4(1, 2, 3, 4), ip4(5, 6, 7, 8), IpAddr::V6(ip6())]);
+        assert_eq!(src, Source::Doh);
+        assert_eq!(ttl, Some(45));
+        assert_eq!(*calls.lock().unwrap(), vec![doh::TYPE_A, doh::TYPE_AAAA]);
+    }
+
+    #[test]
+    fn aaaa_is_not_asked_when_ipv6_is_off() {
+        let calls = Mutex::new(Vec::new());
+        let doh = fake_doh(&calls, |_| Ok(vec![(120, vec![1, 2, 3, 4])]));
+        let mut logs = Vec::new();
+        let (ips, src, _) = resolve_with(&doh, "example.com", true, false, &mut logs).unwrap();
+        assert_eq!(ips, vec![ip4(1, 2, 3, 4)]);
+        assert_eq!(src, Source::Doh);
+        assert_eq!(*calls.lock().unwrap(), vec![doh::TYPE_A]);
+    }
+
+    #[test]
+    fn aaaa_failure_keeps_ipv4_answers() {
+        let calls = Mutex::new(Vec::new());
+        let doh = fake_doh(&calls, |rtype| {
+            if rtype == doh::TYPE_A {
+                Ok(vec![(120, vec![1, 2, 3, 4])])
+            } else {
+                Err("AAAA 질의 실패".to_string())
+            }
+        });
+        let mut logs = Vec::new();
+        let (ips, src, ttl) = resolve_with(&doh, "example.com", true, true, &mut logs).unwrap();
+        assert_eq!((ips, src, ttl), (vec![ip4(1, 2, 3, 4)], Source::Doh, Some(120)));
+        assert!(logs.iter().any(|l| l.contains("AAAA 실패")), "{logs:?}");
+    }
+
+    #[test]
+    fn ipv6_only_answer_is_returned_when_a_is_empty() {
+        let calls = Mutex::new(Vec::new());
+        let aaaa = ip6().octets().to_vec();
+        let doh = fake_doh(&calls, |rtype| {
+            if rtype == doh::TYPE_A {
+                Ok(vec![])
+            } else {
+                Ok(vec![(30, aaaa.clone())])
+            }
+        });
+        let mut logs = Vec::new();
+        let (ips, src, ttl) = resolve_with(&doh, "v6only.example", true, true, &mut logs).unwrap();
+        assert_eq!((ips, src, ttl), (vec![IpAddr::V6(ip6())], Source::Doh, Some(30)));
+    }
+
+    #[test]
+    fn ip_literal_never_touches_doh_or_cache() {
+        let doh = |_q: &[u8], _l: &mut Vec<String>| -> Result<Vec<u8>, String> { panic!("IP 주소는 질의하면 안 됩니다") };
+        let cache = DnsCache::default();
+        let mut logs = Vec::new();
+        let (ips, src, ttl) = resolve_with(&doh, "10.1.2.3", true, true, &mut logs).unwrap();
+        assert_eq!((ips, src, ttl), (vec![ip4(10, 1, 2, 3)], Source::Literal, None));
+        let got = lookup_cached(&cache, &doh, "10.1.2.3", true, true, &mut logs).unwrap();
+        assert_eq!(got, (vec![ip4(10, 1, 2, 3)], Source::Literal));
+        assert_eq!(cache.stats(), (0, 0, 0));
+    }
+
+    #[test]
+    fn ipv4_and_ipv6_lookups_are_cached_separately() {
+        let cache = DnsCache::default();
+        let calls = Mutex::new(Vec::new());
+        let doh = fake_doh(&calls, |_| Ok(vec![(120, vec![1, 2, 3, 4])]));
+        let mut logs = Vec::new();
+        lookup_cached(&cache, &doh, "example.com", true, false, &mut logs).unwrap();
+        lookup_cached(&cache, &doh, "example.com", true, true, &mut logs).unwrap();
+        assert_eq!(cache.stats(), (0, 2, 2), "IPv6 요청은 별도 항목이라 질의를 한 번 더 해야 합니다");
+        lookup_cached(&cache, &doh, "EXAMPLE.com", true, false, &mut logs).unwrap();
+        assert_eq!(cache.stats(), (1, 2, 2), "같은 키(소문자 호스트)는 캐시에서 나와야 합니다");
+    }
+
+    #[test]
+    fn first_skips_ipv6_and_fails_without_ipv4() {
+        assert!(first(&[IpAddr::V6(ip6())], Source::Doh).is_err());
+        assert_eq!(
+            first(&[IpAddr::V6(ip6()), ip4(1, 2, 3, 4)], Source::Doh).unwrap(),
+            (Ipv4Addr::new(1, 2, 3, 4), Source::Doh)
+        );
+    }
+
+    #[test]
+    fn min_opt_takes_the_present_minimum() {
+        assert_eq!(min_opt(None, None), None);
+        assert_eq!(min_opt(Some(5), None), Some(5));
+        assert_eq!(min_opt(None, Some(7)), Some(7));
+        assert_eq!(min_opt(Some(9), Some(7)), Some(7));
     }
 }
