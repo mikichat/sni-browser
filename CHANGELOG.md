@@ -25,7 +25,7 @@
 
 ### 추가됨
 
-- 자동 업데이트를 더했다. 새 버전을 찾으면 릴리스 자산 `sni-browser-<버전>-setup.exe`를 백그라운드에서 `%LOCALAPPDATA%\SNI Browser\update\`에 스트리밍으로 내려받고, 그 자산의 GitHub API `digest`(`sha256:<64 hex>`)와 받은 바이트의 SHA256을 비교해 검증한다. 검증이 끝나면 ⋯ 메뉴 맨 위에 "업데이트 0.x.y 설치하고 다시 시작" 항목을 보인다. 누르면 세션을 저장하고 설치 프로그램을 무인 인자(`/VERYSILENT`, `/SUPPRESSMSGBOXES`, `/NORESTART`, `/RELAUNCH=1`)로 실행한 뒤 앱을 닫는다. 설치 프로그램은 설치가 끝나면 앱을 다시 실행한다.
+- 자동 업데이트를 더했다. 새 버전을 찾으면 릴리스 자산 `sni-browser-<버전>-setup.exe`를 백그라운드에서 `%TEMP%\sni-browser-update\`에 스트리밍으로 내려받고, 그 자산의 GitHub API `digest`(`sha256:<64 hex>`)와 받은 바이트의 SHA256을 비교해 검증한다. 검증이 끝나면 ⋯ 메뉴 맨 위에 "업데이트 0.x.y 설치하고 다시 시작" 항목을 보인다. 누르면 세션을 저장하고 설치 프로그램을 무인 인자(`/VERYSILENT`, `/SUPPRESSMSGBOXES`, `/NORESTART`, `/RELAUNCH=1`)로 실행한 뒤 앱을 닫는다. 설치 프로그램은 설치가 끝나면 앱을 다시 실행한다.
 - 내려받기는 `https`만 쓰고 호스트를 `github.com`(경로가 `/releases/download/`로 시작할 때만)과 GitHub 자산 호스트(`objects.githubusercontent.com`, `release-assets.githubusercontent.com`)로 제한한다. 리다이렉트는 최대 5회까지 각 단계를 다시 검사하며 따라가고, 로컬 프록시를 거쳐도 TLS 인증서 검증은 그대로 한다. `Content-Length`가 있는 응답만 받고 64 MiB를 넘거나 받은 바이트 수가 `Content-Length`와 다르면 실패로 처리한다.
 - 환경변수 `SNI_UPDATE_TEST_CURRENT`(예: `0.1.0`)를 주면 현재 버전을 그 값으로 보고 하루 1회 간격을 무시하고 확인한다. 해시·호스트·크기 검사는 이 값과 상관없이 그대로 한다.
 
