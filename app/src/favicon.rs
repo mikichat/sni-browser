@@ -1,5 +1,4 @@
 //! 파비콘 주소를 골라 가져오고 16×16으로 줄여 디스크에 캐시하는 모듈 (라운드 16에서 구현)
-#![allow(dead_code)]
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Cursor, ErrorKind, Read, Write};

@@ -100,6 +100,8 @@ pub enum EngineEvent {
     Overlay(OverlayRemoval),
     /// 페이지 내 찾기 보고. query, 찾았는지, 일치 수.
     Find { query: String, found: bool, count: u32 },
+    /// 파비콘 스크립트가 보낸 원문 JSON(`{"type":"favicon","href":...}`). 해석은 앱의 favicon 모듈이 한다.
+    FaviconReport(String),
     /// 다운로드 시작. path는 저장하기로 정한 경로다.
     DownloadStarted { url: String, path: PathBuf },
     /// 다운로드 끝. success가 false면 실패 또는 취소다.
@@ -401,6 +403,9 @@ impl BrowserView {
                         wake();
                     } else if let Some((query, found, count)) = parse_find_message(body) {
                         let _ = ordered_tx.send(EngineEvent::Find { query, found, count });
+                        wake();
+                    } else if is_favicon_report(body) {
+                        let _ = ordered_tx.send(EngineEvent::FaviconReport(body.to_string()));
                         wake();
                     }
                 }
@@ -2054,6 +2059,14 @@ fn parse_find_message(body: &str) -> Option<(String, bool, u32)> {
         return None;
     }
     Some((query, found, count))
+}
+
+/// 파비콘 스크립트가 보낸 JSON(`{"type":"favicon","href":...}`)인지 본다.
+/// 주소 검증과 해석은 앱의 favicon 모듈이 한다.
+fn is_favicon_report(body: &str) -> bool {
+    parse_flat_object(body)
+        .and_then(|f| field(&f, "type"))
+        .is_some_and(|t| t == "favicon")
 }
 
 /// JSON 텍스트에서 `"key"` 뒤의 값을 찾아 그 위치부터의 나머지를 돌려준다.

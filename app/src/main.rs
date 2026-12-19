@@ -94,8 +94,18 @@ const SESSION_SAVE_SECS: u64 = 30;
 /// 앱을 시작하고 업데이트 확인을 처음 시도하기까지 기다리는 시간(초).
 const UPDATE_CHECK_DELAY_SECS: u64 = 30;
 
+/// 설정 파일 저장을 미루는 시간(밀리초). 연달아 누르는 스위치 때문에 프레임이 멈추지 않게 한다.
+const SETTINGS_SAVE_DELAY_MS: u64 = 300;
+
 /// 백그라운드 업데이트 확인 스레드가 보내는 결과.
 type UpdateMsg = Result<update::Release, String>;
+
+/// 백그라운드 파비콘 받기 스레드가 보내는 결과. 16×16 RGBA 픽셀이거나 실패 사유다.
+struct FaviconMsg {
+    tab: TabId,
+    host: String,
+    result: Result<(u32, u32, Vec<u8>), String>,
+}
 
 /// 탭 줄 높이. 설계 명세의 두 줄(36 + 44 = 80px)을 이룬다.
 const TAB_ROW_H: f32 = 36.0;
@@ -425,6 +435,40 @@ fn block_domain_log(host: &str, result: &Result<(), String>) -> String {
         Ok(()) => format!("도메인 차단 추가: {host}"),
         Err(e) => format!("도메인 차단 추가 실패: {host}: {e}"),
     }
+}
+
+/// 스크린샷 모드에서 찍기 전에 더 기다릴 시간(ms). 기본 0이고 환경변수 SNI_TEST_SHOT_DELAY_MS로 늘린다.
+/// 파비콘처럼 페이지 로드 뒤에 비동기로 나타나는 요소를 화면에 담을 때 쓴다.
+fn screenshot_shot_delay_ms() -> u64 {
+    std::env::var("SNI_TEST_SHOT_DELAY_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// ⋯ 메뉴 맨 위 업데이트 항목의 이름. 태그 앞의 v/V를 떼고 "업데이트 0.x.y 받기"로 쓴다.
+fn update_menu_label(tag: &str) -> String {
+    format!("업데이트 {} 받기", tag.trim().trim_start_matches(['v', 'V']))
+}
+
+/// 16×16 RGBA 픽셀로 egui 파비콘 텍스처를 만든다. 크기가 맞지 않으면 None이다.
+fn make_favicon_texture(
+    ctx: &egui::Context,
+    tab_id: TabId,
+    host: &str,
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+) -> Option<egui::TextureHandle> {
+    if w == 0 || h == 0 || rgba.len() != (w as usize) * (h as usize) * 4 {
+        return None;
+    }
+    let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba);
+    Some(ctx.load_texture(
+        format!("favicon-{tab_id}-{host}"),
+        image,
+        egui::TextureOptions::LINEAR,
+    ))
 }
 
 /// 차단 목록 항목을 메뉴에서 다시 열 수 있는지 본다.
@@ -1337,10 +1381,24 @@ struct App {
     check_updates: bool,
     // 마지막 업데이트 확인 시각(유닉스 초). 설정 파일에 저장한다.
     last_update_check: u64,
+    // 설정 파일 저장 예약 시각. 300ms 뒤 update에서 한 번 저장하고 종료 때는 바로 저장한다.
+    settings_save_due: Option<Instant>,
     // 백그라운드 업데이트 확인 스레드의 결과 수신기. 확인 중이 아니면 None이다.
     update_rx: Option<Receiver<UpdateMsg>>,
     // 새 버전이 있으면 그 릴리스. ⋯ 버튼의 점과 메뉴 맨 위 항목에 쓴다.
     update_available: Option<update::Release>,
+    // 탭별 파비콘 텍스처와 그 텍스처가 속한 호스트. 탭 줄에 넘긴다.
+    favicon_textures: HashMap<TabId, egui::TextureHandle>,
+    favicon_hosts: HashMap<TabId, String>,
+    // 파비콘을 받는 중인 탭과 그 호스트.
+    favicon_pending: HashMap<TabId, String>,
+    // 파비콘 디스크 캐시. APPDATA가 없으면 None이다.
+    favicon_cache: Option<favicon::FaviconCache>,
+    // 파비콘 받기 스레드에 넘기는 송신기와 결과를 모으는 수신기.
+    favicon_tx: std::sync::mpsc::Sender<FaviconMsg>,
+    favicon_rx: Receiver<FaviconMsg>,
+    // 복원한 탭의 파비콘을 디스크 캐시에서 처음 한 번 불러왔는지.
+    favicons_loaded: bool,
     // 프록시와 공유하는 설정. 체크박스가 바로 바꾼다.
     settings: Arc<ProxyConfig>,
     // 마지막으로 연 창의 안쪽 크기. 전체 화면이 아닐 때 갱신하고 종료할 때 저장한다.
@@ -1409,6 +1467,8 @@ struct App {
 impl App {
     fn new(screenshot_path: Option<String>, start_url: Option<String>, saved: Settings, load_note: String) -> Self {
         let (log_tx, log_rx) = channel::<String>();
+        let (favicon_tx, favicon_rx) = channel::<FaviconMsg>();
+        let favicon_cache = favicon::default_cache_dir().map(favicon::FaviconCache::new);
         let data_dir = appdata_dir();
         // 기록 파일을 연다. 실패해도 앱은 그대로 시작한다.
         let logfile = logs_dir().and_then(|dir| match logfile::LogFile::open(&dir, logfile::MAX_BYTES, logfile::KEEP) {
@@ -1509,8 +1569,16 @@ impl App {
             log_open: saved.log_panel_open,
             check_updates: saved.check_updates,
             last_update_check: saved.last_update_check,
+            settings_save_due: None,
             update_rx: None,
             update_available: None,
+            favicon_textures: HashMap::new(),
+            favicon_hosts: HashMap::new(),
+            favicon_pending: HashMap::new(),
+            favicon_cache,
+            favicon_tx,
+            favicon_rx,
+            favicons_loaded: false,
             settings,
             window: saved.window,
             popup_policy: saved.popup_policy,
@@ -1712,6 +1780,9 @@ impl App {
         self.views.remove(&id);
         self.view_used.remove(&id);
         self.tab_state.remove(&id);
+        self.favicon_textures.remove(&id);
+        self.favicon_hosts.remove(&id);
+        self.favicon_pending.remove(&id);
         if was_active {
             if let Some(next_id) = next {
                 self.load_active_tab(next_id);
@@ -1824,6 +1895,9 @@ impl App {
             self.views.remove(id);
             self.view_used.remove(id);
             self.tab_state.remove(id);
+            self.favicon_textures.remove(id);
+            self.favicon_hosts.remove(id);
+            self.favicon_pending.remove(id);
             if self.visibility_for == Some(*id) {
                 self.visibility_for = None;
             }
@@ -2252,18 +2326,24 @@ impl App {
                         // 새 탭 팝업 정책: target=_blank·window.open을 백그라운드 새 탭으로 연다.
                         self.open_tab(&url, true, false);
                     }
+                    EngineEvent::FaviconReport(raw) => {
+                        if let Some(href) = favicon::parse_report(&raw) {
+                            self.request_favicon(ctx, tab_id, &href);
+                        }
+                    }
                 }
             }
         }
     }
 
     /// 웹 이벤트 하나를 그 탭의 상태에 반영한다.
-    fn handle_web_event(&mut self, _ctx: &egui::Context, tab_id: TabId, is_active: bool, web: WebEvent) {
+    fn handle_web_event(&mut self, ctx: &egui::Context, tab_id: TabId, is_active: bool, web: WebEvent) {
         // 현재 페이지 주소는 UrlChanged 사건에서만 갱신한다. LoadStarted에서 웹뷰 주소를 다시 읽어
         // 덮어쓰면 dedupe가 뒤따르는 같은 UrlChanged를 버릴 때 최종 주소가 아닌 값이 남을 수 있다.
         if let Some(url) = url_from_web_event(&web) {
             let url = url.to_string();
             self.tabs.set_url(tab_id, &url);
+            self.refresh_tab_favicon(ctx, tab_id, &url);
             if is_active {
                 self.current_url = url.clone();
                 self.reset_page_state();
@@ -2281,7 +2361,13 @@ impl App {
             }
         }
         match web {
-            WebEvent::UrlChanged(_) => {}
+            WebEvent::UrlChanged(_) => {
+                // SPA가 주소만 바꾼 경우에도 파비콘을 다시 찾아 보고하게 한다.
+                let script = favicon::favicon_script();
+                if let Some(view) = self.views.get(&tab_id) {
+                    let _ = view.eval(script);
+                }
+            }
             WebEvent::TitleChanged(title) => {
                 self.tabs.set_title(tab_id, &title);
                 if is_active {
@@ -2316,6 +2402,11 @@ impl App {
             }
             WebEvent::LoadFinished => {
                 self.tabs.set_loading(tab_id, false);
+                // 로드가 끝나면 페이지에 파비콘 찾기 스크립트를 실행해 보고를 받는다.
+                let script = favicon::favicon_script();
+                if let Some(view) = self.views.get(&tab_id) {
+                    let _ = view.eval(script);
+                }
                 if is_active {
                     self.loading = false;
                     self.push_log("페이지 불러오기 완료");
@@ -2660,6 +2751,110 @@ impl App {
         }
     }
 
+    /// 탭 주소의 호스트가 바뀌었으면 그 탭의 파비콘을 디스크 캐시에서 찾아 텍스처로 올린다.
+    /// 같은 호스트로 이미 텍스처가 있거나 받는 중이면 아무것도 하지 않는다. 캐시에 없으면 이니셜 원으로 둔다.
+    fn refresh_tab_favicon(&mut self, ctx: &egui::Context, tab_id: TabId, url: &str) {
+        let host = url_host(url);
+        if let (Some(h), Some(cur)) = (&host, self.favicon_hosts.get(&tab_id)) {
+            if h == cur {
+                return;
+            }
+        }
+        if let (Some(h), Some(p)) = (&host, self.favicon_pending.get(&tab_id)) {
+            if h == p {
+                return;
+            }
+        }
+        // 호스트가 바뀌었으므로 이전 텍스처와 받던 표시를 지운다. 늦게 온 결과는 poll에서 버린다.
+        self.favicon_textures.remove(&tab_id);
+        self.favicon_hosts.remove(&tab_id);
+        self.favicon_pending.remove(&tab_id);
+        let Some(host) = host else {
+            return;
+        };
+        let Some(cache) = &self.favicon_cache else {
+            return;
+        };
+        let Some((w, h, rgba)) = cache.get(&host) else {
+            return;
+        };
+        if let Some(tex) = make_favicon_texture(ctx, tab_id, &host, w, h, &rgba) {
+            self.favicon_textures.insert(tab_id, tex);
+            self.favicon_hosts.insert(tab_id, host);
+        }
+    }
+
+    /// 페이지가 보고한 파비콘 주소를 백그라운드 스레드에서 받아 디코드·캐시하고 텍스처로 올리게 한다.
+    /// 아이콘은 다른 호스트(CDN)에서 올 수 있으므로 보고 주소의 형식만 확인하고, 캐시 키는 탭의 페이지 호스트로 쓴다.
+    fn request_favicon(&mut self, ctx: &egui::Context, tab_id: TabId, href: &str) {
+        if url_host(href).is_none() {
+            return;
+        }
+        let Some(host) = self.tabs.get(tab_id).and_then(|t| url_host(&t.url)) else {
+            return;
+        };
+        if self.favicon_hosts.get(&tab_id) == Some(&host)
+            || self.favicon_pending.get(&tab_id) == Some(&host)
+        {
+            return;
+        }
+        let Some(port) = self.proxy_port else {
+            return;
+        };
+        let Some(dir) = favicon::default_cache_dir() else {
+            return;
+        };
+        self.favicon_pending.insert(tab_id, host.clone());
+        let tx = self.favicon_tx.clone();
+        let ctx = ctx.clone();
+        let href = href.to_string();
+        std::thread::spawn(move || {
+            let cache = favicon::FaviconCache::new(dir);
+            let result = match cache.get(&host) {
+                Some(icon) => Ok(icon),
+                None => favicon::fetch(&href, port)
+                    .and_then(|bytes| {
+                        favicon::decode_to_rgba(&bytes)
+                            .ok_or_else(|| "파비콘을 해석하지 못했습니다".to_string())
+                    })
+                    .map(|(w, h, rgba)| {
+                        let _ = cache.put(&host, &rgba);
+                        (w, h, rgba)
+                    }),
+            };
+            let _ = tx.send(FaviconMsg { tab: tab_id, host, result });
+            ctx.request_repaint();
+        });
+    }
+
+    /// 백그라운드 파비콘 받기 스레드의 결과를 탭 텍스처로 올린다. 실패는 기록 파일에만 남긴다.
+    fn poll_favicon_results(&mut self, ctx: &egui::Context) {
+        let messages: Vec<FaviconMsg> = self.favicon_rx.try_iter().collect();
+        for msg in messages {
+            if self.favicon_pending.get(&msg.tab) == Some(&msg.host) {
+                self.favicon_pending.remove(&msg.tab);
+            }
+            let Some(tab) = self.tabs.get(msg.tab) else {
+                continue;
+            };
+            // 탭이 그 사이 다른 호스트로 옮겨 갔으면 늦게 온 결과이므로 버린다.
+            if url_host(&tab.url).as_deref() != Some(msg.host.as_str()) {
+                continue;
+            }
+            match msg.result {
+                Ok((w, h, rgba)) => {
+                    if let Some(tex) = make_favicon_texture(ctx, msg.tab, &msg.host, w, h, &rgba) {
+                        self.favicon_textures.insert(msg.tab, tex);
+                        self.favicon_hosts.insert(msg.tab, msg.host);
+                    }
+                }
+                Err(e) => {
+                    self.logfile_only(&format!("파비콘 받기 실패: {}: {e}", msg.host));
+                }
+            }
+        }
+    }
+
     /// 상단 두 줄(탭 줄 36px + 탐색 줄 44px)과 필요하면 찾기 줄을 그린다.
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let active_id = self.tabs.active_id();
@@ -2676,7 +2871,7 @@ impl App {
                 loading: *loading,
                 active: *id == active_id,
                 pinned: *pinned,
-                favicon: None,
+                favicon: self.favicon_textures.get(id).map(|t| t.id()),
             })
             .collect();
         let actions = tabstrip::tab_strip(ui, &views, TAB_ROW_H);
@@ -3671,8 +3866,7 @@ impl App {
         // 새 버전이 있으면 메뉴 맨 위에 "업데이트 0.x.y 받기" 항목을 둔다. 누르면 릴리스 페이지를 새 탭으로 연다.
         if self.check_updates {
             if let Some(release) = &self.update_available {
-                let version = release.tag.trim_start_matches(['v', 'V']);
-                let label = format!("업데이트 {version} 받기");
+                let label = update_menu_label(&release.tag);
                 if menu_row(ui, &label, None)
                     .on_hover_text("릴리스 페이지를 새 탭으로 엽니다")
                     .clicked()
@@ -4000,8 +4194,16 @@ impl App {
         self.tabs.set_loading(active, false);
     }
 
-    /// 지금 설정을 파일에 저장한다. 실패하면 기록 패널에 남긴다.
+    /// 설정 저장을 300ms 뒤로 예약한다. 스위치를 연달아 눌러도 매번 파일을 쓰지 않는다.
+    /// 종료할 때는 on_exit가 지금 값을 바로 저장한다.
     fn save_current_settings(&mut self) {
+        self.settings_save_due =
+            Some(Instant::now() + std::time::Duration::from_millis(SETTINGS_SAVE_DELAY_MS));
+    }
+
+    /// 예약한 설정 저장을 지금 한다. 실패하면 기록 패널에 남긴다.
+    fn flush_settings(&mut self) {
+        self.settings_save_due = None;
         let settings = self.current_settings();
         if let Err(e) = save_settings(&settings) {
             self.push_log(format!("설정 저장 실패: {e}"));
@@ -4172,6 +4374,28 @@ impl eframe::App for App {
         // 백그라운드 업데이트 확인 결과를 반영하고, 조건이 되면 새 확인을 시작한다.
         self.poll_update_check();
         self.maybe_start_update_check(ctx);
+        // 예약한 설정 저장이 때가 되면 지금 한다. 아직이면 그 시각에 다시 그리게 한다.
+        if let Some(due) = self.settings_save_due {
+            let now = Instant::now();
+            if now >= due {
+                self.flush_settings();
+            } else {
+                ctx.request_repaint_after(due - now);
+            }
+        }
+        // 복원한 탭의 파비콘을 디스크 캐시에서 처음 한 번 불러오고, 받아 둔 파비콘 결과를 반영한다.
+        if !self.favicons_loaded {
+            self.favicons_loaded = true;
+            let entries: Vec<(TabId, String)> = self
+                .tabs
+                .iter()
+                .map(|t| (t.id, t.url.clone()))
+                .collect();
+            for (id, url) in entries {
+                self.refresh_tab_favicon(ctx, id, &url);
+            }
+        }
+        self.poll_favicon_results(ctx);
         // 30초마다 열린 탭 세션을 저장한다. 스크린샷 모드는 세션 파일을 건드리지 않는다.
         if self.last_session_save.elapsed() >= std::time::Duration::from_secs(SESSION_SAVE_SECS) {
             self.last_session_save = Instant::now();
@@ -4207,7 +4431,11 @@ impl eframe::App for App {
         if self.screenshot_path.is_some() {
             self.frames += 1;
             ctx.request_repaint();
-            if self.frames >= 120 && !self.shot_requested {
+            let shot_delay = std::time::Duration::from_millis(screenshot_shot_delay_ms());
+            if self.frames >= 120
+                && self.started_at.elapsed() >= shot_delay
+                && !self.shot_requested
+            {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
                 self.shot_requested = true;
             }
@@ -5328,5 +5556,72 @@ mod tests {
             background_tab_log_line("동영상", "영상 재생 시작: watch.example"),
             "[탭 동영상] 영상 재생 시작: watch.example"
         );
+    }
+
+    #[test]
+    fn update_menu_label_drops_leading_v() {
+        assert_eq!(update_menu_label("v0.12.0"), "업데이트 0.12.0 받기");
+        assert_eq!(update_menu_label("0.12.0"), "업데이트 0.12.0 받기");
+        assert_eq!(update_menu_label(" V1.0.0 "), "업데이트 1.0.0 받기");
+    }
+
+    #[test]
+    fn check_updates_defaults_to_on_and_round_trips() {
+        assert!(Settings::default().check_updates);
+        assert_eq!(Settings::default().last_update_check, 0);
+        assert!(parse_settings("").check_updates);
+        assert!(!parse_settings("{\"check_updates\": false}").check_updates);
+        // 잘못된 값은 기본값(켬)을 쓴다.
+        assert!(parse_settings("{\"check_updates\": \"no\"}").check_updates);
+        let text = format_settings(&Settings {
+            check_updates: false,
+            last_update_check: 1_700_000_123,
+            ..Settings::default()
+        });
+        assert!(text.contains("\"check_updates\": false"));
+        assert!(text.contains("\"last_update_check\": 1700000123"));
+        let back = parse_settings(&text);
+        assert!(!back.check_updates);
+        assert_eq!(back.last_update_check, 1_700_000_123);
+        // 숫자가 아닌 last_update_check는 0으로 읽는다.
+        assert_eq!(
+            parse_settings("{\"last_update_check\": \"soon\"}").last_update_check,
+            0
+        );
+    }
+
+    #[test]
+    fn parsed_latest_release_older_than_current_does_not_notify() {
+        // 공개 최신 릴리스가 0.8.0일 때 현재 0.11.0 앱은 업데이트 알림을 띄우지 않는다.
+        let json = r#"{"tag_name":"v0.8.0","html_url":"https://github.com/mikichat/sni-browser/releases/tag/v0.8.0"}"#;
+        let release = update::parse_latest(json).expect("릴리스 해석");
+        assert_eq!(release.version, (0, 8, 0));
+        assert!(!update::is_newer(env!("CARGO_PKG_VERSION"), release.version));
+        assert_eq!(update_menu_label(&release.tag), "업데이트 0.8.0 받기");
+        // 더 높은 버전이 오면 알림 대상이 된다.
+        assert!(update::is_newer(env!("CARGO_PKG_VERSION"), (99, 0, 0)));
+    }
+
+    /// 실제 GitHub API를 로컬 프록시 경유로 한 번 조회한다. 네트워크가 필요해 평소에는 건너뛴다.
+    /// 실행: cargo test live_update_check -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_update_check_via_proxy_reads_latest_release() {
+        let settings = Arc::new(ProxyConfig {
+            split_sni: AtomicBool::new(true),
+            use_doh: AtomicBool::new(true),
+            tls_record_split: AtomicBool::new(true),
+            block_ads: AtomicBool::new(false),
+        });
+        let (tx, _rx) = channel::<String>();
+        let (port, _handle) = proxy::start(0, tls::build_config(), settings, tx).expect("프록시 시작");
+        let json = update::fetch_latest(port).expect("최신 릴리스 조회");
+        let release = update::parse_latest(&json).expect("릴리스 해석");
+        println!(
+            "LIVE_UPDATE_CHECK tag={} version={:?} url={} setup={:?}",
+            release.tag, release.version, release.html_url, release.setup_url
+        );
+        assert!(!release.tag.is_empty());
+        assert!(!update::is_newer(env!("CARGO_PKG_VERSION"), release.version));
     }
 }

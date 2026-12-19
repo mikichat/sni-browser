@@ -1,5 +1,4 @@
-//! GitHub 최신 릴리스를 로컬 프록시 경유로 확인하는 업데이트 검사 (라운드 16에서 구현, UI 연결은 다음 작업)
-#![allow(dead_code)] // UI 연결 전까지 호출하는 곳이 없다.
+//! GitHub 최신 릴리스를 로컬 프록시 경유로 확인하는 업데이트 검사 (라운드 16에서 구현)
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
