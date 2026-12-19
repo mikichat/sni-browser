@@ -22,6 +22,7 @@ mod page_tools;
 mod proxy;
 mod site_settings;
 mod strategy;
+mod theme;
 mod tls;
 mod webview;
 
