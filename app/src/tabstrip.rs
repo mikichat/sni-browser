@@ -4,6 +4,7 @@ use std::f32::consts::{PI, TAU};
 use std::time::Duration;
 
 use crate::theme::{self, color};
+use crate::widgets::mark_overlay;
 use eframe::egui::{
     Align2, Color32, FontId, Mesh, Painter, Pos2, Rect, Rounding, Sense, Shape, Stroke, TextureId,
     Ui, Vec2,
@@ -331,6 +332,10 @@ pub fn tab_strip(ui: &mut Ui, tabs: &[TabView], height: f32) -> Vec<TabAction> {
                 ui.close_menu();
             }
         });
+        // 열린 탭 메뉴를 오버레이로 등록해 웹뷰가 메뉴를 가리지 않게 한다.
+        if resp.context_menu_opened() {
+            mark_overlay(ui.ctx(), ui.id().with("tab-context-menu"));
+        }
     }
 
     // 끌리는 탭은 포인터를 따라 가로로 움직이고 반투명하게 그린다. 놓일 자리에는 color::SIGNAL 세로선을 긋는다.
@@ -762,5 +767,30 @@ mod tests {
         assert_eq!(click(&ctx, &tabs, Pos2::new(25.0, 21.0), PointerButton::Primary), vec![TabAction::Activate(1)]);
         // 고정 탭 뒤의 일반 탭은 x 46에서 시작한다.
         assert_eq!(click(&ctx, &tabs, Pos2::new(60.0, 21.0), PointerButton::Primary), vec![TabAction::Activate(2)]);
+    }
+
+    #[test]
+    fn right_click_on_tab_opens_menu_and_it_counts_as_overlay() {
+        let ctx = egui::Context::default();
+        let tabs = tabs();
+        warm_up(&ctx, &tabs);
+        assert!(!crate::widgets::any_overlay_open(&ctx));
+        click(&ctx, &tabs, Pos2::new(100.0, 21.0), PointerButton::Secondary);
+        assert!(ctx.is_context_menu_open(), "우클릭으로 탭 메뉴가 열려야 한다");
+        assert!(crate::widgets::any_overlay_open(&ctx), "열린 탭 메뉴는 오버레이로 잡혀야 한다");
+    }
+
+    #[test]
+    fn press_outside_closes_tab_menu_and_overlay_clears() {
+        let ctx = egui::Context::default();
+        let tabs = tabs();
+        warm_up(&ctx, &tabs);
+        click(&ctx, &tabs, Pos2::new(100.0, 21.0), PointerButton::Secondary);
+        let outside = Pos2::new(700.0, 500.0);
+        run_frame(&ctx, vec![Event::PointerMoved(outside)], &tabs);
+        run_frame(&ctx, vec![press(outside, PointerButton::Primary, true)], &tabs);
+        run_frame(&ctx, vec![press(outside, PointerButton::Primary, false)], &tabs);
+        assert!(!ctx.is_context_menu_open());
+        assert!(!crate::widgets::any_overlay_open(&ctx));
     }
 }
