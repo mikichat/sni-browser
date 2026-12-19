@@ -515,6 +515,11 @@ impl BrowserView {
             .map_err(|e| e.to_string())
     }
 
+    /// 웹뷰를 보이거나 숨긴다. egui 메뉴·팝업·자동완성이 웹뷰에 가려지지 않게 할 때 숨긴다.
+    pub fn set_visible(&self, visible: bool) -> Result<(), String> {
+        self.webview.set_visible(visible).map_err(|e| e.to_string())
+    }
+
     /// `js`를 페이지에서 실행하고 결과를 JSON 문자열로 `callback`에 넘긴다.
     // 앱 본체는 쓰지 않고 examples/(play_check, webview_demo)가 쓴다.
     #[allow(dead_code)]

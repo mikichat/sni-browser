@@ -596,6 +596,34 @@ fn egui_shortcut(i: &egui::InputState) -> Option<Shortcut> {
     })
 }
 
+/// 메뉴·팝업·콤보·주소창 자동완성이 열려 웹뷰를 가릴 수 있는지 판정한다.
+/// 반환값은 기록에 남길 이유이고, None이면 웹뷰를 그대로 보여 준다.
+/// 전체 화면에서는 툴바를 그리지 않으므로 웹뷰를 숨기지 않는다.
+fn webview_cover_reason(
+    fullscreen: bool,
+    menu_open: bool,
+    any_popup_open: bool,
+    suggestions_visible: bool,
+) -> Option<&'static str> {
+    if fullscreen {
+        None
+    } else if menu_open {
+        Some("메뉴")
+    } else if any_popup_open {
+        Some("팝업·콤보")
+    } else if suggestions_visible {
+        Some("주소창 자동완성")
+    } else {
+        None
+    }
+}
+
+/// 지금 호출한 `ui.menu_button`이 속한 메뉴 바에 열린 메뉴가 있는지 판정한다.
+/// egui 0.29의 `menu_button` 반환값은 메뉴가 닫히는 프레임에만 Some이므로 BarState를 직접 읽는다.
+fn menu_is_open_in(ui: &egui::Ui) -> bool {
+    egui::menu::BarState::load(ui.ctx(), ui.id()).is_some()
+}
+
 struct App {
     // 주소창 글자. 웹뷰가 주소를 바꾸면 여기에 반영한다.
     addr: String,
@@ -610,6 +638,8 @@ struct App {
     loading: bool,
     // 웹뷰가 차지하는 중앙 영역(egui 논리 좌표). 이 밖에서 누르면 키보드 포커스를 부모 창으로 돌린다.
     web_rect: egui::Rect,
+    // egui 메뉴·팝업·자동완성 때문에 웹뷰를 숨긴 이유. None이면 웹뷰가 보인다.
+    webview_hidden_reason: Option<&'static str>,
     // 전체 화면이면 툴바와 기록 패널을 숨긴다. 웹뷰가 창 전체를 쓴다.
     fullscreen: bool,
     // 기록 패널을 펼쳤는지. 기본은 펼침이다.
@@ -715,6 +745,7 @@ impl App {
             title: APP_NAME.to_owned(),
             loading: false,
             web_rect: egui::Rect::NOTHING,
+            webview_hidden_reason: None,
             fullscreen: false,
             log_open: true,
             settings,
@@ -1149,6 +1180,42 @@ impl App {
         self.web_cmd(|v| v.navigate(&url));
     }
 
+    /// 웹뷰 위에 egui 메뉴·팝업·콤보·자동완성이 떠 있는 동안 웹뷰를 숨기고, 닫히면 다시 보인다.
+    /// 상태가 바뀔 때만 호출하고 기록 패널과 기록 파일에도 한 줄 남긴다.
+    fn apply_webview_visibility(&mut self, cover: Option<&'static str>) {
+        let was_hidden = self.webview_hidden_reason.is_some();
+        let want_hidden = cover.is_some();
+        if was_hidden == want_hidden {
+            if let Some(reason) = cover {
+                if self.webview_hidden_reason != Some(reason) {
+                    self.webview_hidden_reason = Some(reason);
+                    self.push_log(format!("웹뷰 숨김 이유 변경: {reason}"));
+                }
+            }
+            return;
+        }
+        let Some(view) = self.view.as_ref() else {
+            return;
+        };
+        let result = view.set_visible(!want_hidden);
+        self.webview_hidden_reason = cover;
+        match result {
+            Ok(()) => {
+                if let Some(reason) = cover {
+                    self.push_log(format!("웹뷰 숨김: {reason}"));
+                } else {
+                    self.push_log("웹뷰 표시");
+                }
+            }
+            Err(e) => {
+                self.push_log(format!(
+                    "웹뷰 {} 오류: {e}",
+                    if want_hidden { "숨김" } else { "표시" }
+                ));
+            }
+        }
+    }
+
     /// 페이지 배율을 바꾸고 기록 패널에 남긴다.
     fn set_zoom(&mut self, factor: f64) {
         self.zoom = factor;
@@ -1189,8 +1256,9 @@ impl App {
         self.web_cmd(|v| v.eval(&js));
     }
 
-    /// 툴바의 북마크 메뉴. 항목을 누르면 이동하고 ✕를 누르면 목록에서 뺀다.
-    fn bookmarks_menu(&mut self, ui: &mut egui::Ui) {
+    /// 툴바의 북마크 메뉴. 항목을 누르면 이동하고 삭제를 누르면 목록에서 뺀다.
+    /// 반환값은 이번 프레임에 메뉴가 열려 있었는지다.
+    fn bookmarks_menu(&mut self, ui: &mut egui::Ui) -> bool {
         let mut open_url: Option<String> = None;
         let mut remove_url: Option<String> = None;
         ui.menu_button(format!("북마크 {}", self.bookmarks.list().len()), |ui| {
@@ -1213,7 +1281,7 @@ impl App {
                             open_url = Some(mark.url.clone());
                             ui.close_menu();
                         }
-                        if ui.button("✕").on_hover_text("북마크에서 뺍니다").clicked() {
+                        if ui.button("삭제").on_hover_text("북마크에서 뺍니다").clicked() {
                             remove_url = Some(mark.url.clone());
                             ui.close_menu();
                         }
@@ -1221,6 +1289,7 @@ impl App {
                 }
             });
         });
+        let menu_open = menu_is_open_in(ui);
         if let Some(url) = remove_url {
             self.bookmarks.remove(&url);
             if let Err(e) = self.bookmarks.save() {
@@ -1232,10 +1301,11 @@ impl App {
         if let Some(url) = open_url {
             self.navigate_to(&url);
         }
+        menu_open
     }
 
     /// 툴바의 방문 기록 메뉴. 최근 방문을 보여 주고 기록을 지울 수 있다.
-    fn history_menu(&mut self, ui: &mut egui::Ui) {
+    fn history_menu(&mut self, ui: &mut egui::Ui) -> bool {
         let mut open_url: Option<String> = None;
         let mut clear = false;
         let count = self.history.entries().len();
@@ -1268,22 +1338,24 @@ impl App {
                 }
             });
         });
+        let menu_open = menu_is_open_in(ui);
         if clear {
             self.clear_history();
         }
         if let Some(url) = open_url {
             self.navigate_to(&url);
         }
+        menu_open
     }
 
     /// 툴바의 '이 사이트' 메뉴. 지금 등록 도메인에만 적용되는 규칙을 바꾼다.
-    fn site_menu(&mut self, ui: &mut egui::Ui) {
+    fn site_menu(&mut self, ui: &mut egui::Ui) -> bool {
         let Some(host) = self.current_host() else {
-            return;
+            return false;
         };
         let domain = dns::registrable_domain(&host);
         if domain.is_empty() {
-            return;
+            return false;
         }
         let has_rule = self.sites.rule_for_host(&host).is_some();
         let overlays_on = self.effective_remove_overlays(&host);
@@ -1340,6 +1412,7 @@ impl App {
                 ui.close_menu();
             }
         });
+        let menu_open = menu_is_open_in(ui);
         if reset {
             self.sites.remove(&domain);
             let note = format!("사이트별 설정 지움: {domain}");
@@ -1368,10 +1441,11 @@ impl App {
             let note = format!("사이트별 설정: {domain} 팝업 {label}");
             self.commit_site_settings(note);
         }
+        menu_open
     }
 
     /// 툴바의 다운로드 메뉴. 받는 중·받은 파일을 보여 주고 탐색기에서 폴더를 연다.
-    fn downloads_menu(&mut self, ui: &mut egui::Ui) {
+    fn downloads_menu(&mut self, ui: &mut egui::Ui) -> bool {
         let active = self
             .downloads
             .items()
@@ -1408,6 +1482,7 @@ impl App {
                 }
             });
         });
+        let menu_open = menu_is_open_in(ui);
         if clear_finished {
             self.downloads.clear_finished();
         }
@@ -1417,6 +1492,7 @@ impl App {
                 self.push_log(format!("다운로드 폴더를 열지 못했습니다: {e}"));
             }
         }
+        menu_open
     }
 
     /// 주소창 편집을 끝내고 egui의 포커스를 놓는다. 편집하던 글자는 현재 페이지 주소로 되돌린다.
@@ -1630,6 +1706,8 @@ impl eframe::App for App {
             }
         }
 
+        // 이번 프레임에 툴바 메뉴가 열려 있었는지. egui 0.29 메뉴는 Memory 팝업이 아니라 BarState로 관리한다.
+        let mut menu_open = false;
         // 전체 화면이면 툴바와 기록 패널을 숨긴다.
         if !self.fullscreen {
             egui::TopBottomPanel::top("bar").show(ctx, |ui| {
@@ -1897,6 +1975,7 @@ impl eframe::App for App {
                                 }
                             }
                         });
+                        menu_open |= menu_is_open_in(ui);
                         // 차단 주소는 같은 웹뷰에서 연다(open_in_view). 이동하면 목록이 비워진다.
                         if let Some(url) = open {
                             self.web_cmd(|v| v.open_in_view(&url));
@@ -1925,10 +2004,10 @@ impl eframe::App for App {
                         ));
                         self.save_current_settings();
                     }
-                    self.bookmarks_menu(ui);
-                    self.history_menu(ui);
-                    self.site_menu(ui);
-                    self.downloads_menu(ui);
+                    menu_open |= self.bookmarks_menu(ui);
+                    menu_open |= self.history_menu(ui);
+                    menu_open |= self.site_menu(ui);
+                    menu_open |= self.downloads_menu(ui);
                 });
                 ui.add_space(4.0);
             });
@@ -1969,6 +2048,10 @@ impl eframe::App for App {
             });
         }
 
+        // 메뉴·팝업·콤보·자동완성이 웹뷰 위에 그려지는 동안에는 웹뷰를 숨긴다.
+        let popup_open = ctx.memory(|m| m.any_popup_open());
+        let suggestions_visible = self.addr_focused && !self.suggestions.is_empty();
+        let cover = webview_cover_reason(self.fullscreen, menu_open, popup_open, suggestions_visible);
         let ppp = ctx.pixels_per_point();
         // 여백 없는 중앙 영역에 웹뷰를 맞춘다. 웹뷰는 첫 프레임에 만들고 매 프레임 위치를 갱신한다.
         egui::CentralPanel::default()
@@ -1997,6 +2080,11 @@ impl eframe::App for App {
                     if let Err(e) = view.set_rect(rect, ppp) {
                         self.push_log(format!("웹뷰 위치 오류: {e}"));
                     }
+                }
+                self.apply_webview_visibility(cover);
+                // 웹뷰를 숨긴 동안에는 페이지 영역에 빈 배경을 그린다.
+                if cover.is_some() {
+                    ui.painter().rect_filled(rect, 0.0, ctx.style().visuals.panel_fill);
                 }
                 if let Some(err) = &self.view_error {
                     ui.centered_and_justified(|ui| {
@@ -2599,5 +2687,25 @@ mod tests {
     #[test]
     fn settings_empty_text_gives_defaults() {
         assert_eq!(parse_settings(""), Settings::default());
+    }
+
+    #[test]
+    fn webview_hides_while_menu_popup_or_autocomplete_open() {
+        // 아무것도 열려 있지 않으면 웹뷰를 보여 준다.
+        assert_eq!(webview_cover_reason(false, false, false, false), None);
+        // 툴바 메뉴, egui 팝업·콤보, 주소창 자동완성 각각 숨김 이유가 된다.
+        assert_eq!(webview_cover_reason(false, true, false, false), Some("메뉴"));
+        assert_eq!(webview_cover_reason(false, false, true, false), Some("팝업·콤보"));
+        assert_eq!(webview_cover_reason(false, false, false, true), Some("주소창 자동완성"));
+        // 여러 개가 겹쳐도 숨김 상태를 유지하고, 메뉴를 가장 먼저 보고한다.
+        assert_eq!(webview_cover_reason(false, true, true, true), Some("메뉴"));
+        assert_eq!(webview_cover_reason(false, false, true, true), Some("팝업·콤보"));
+    }
+
+    #[test]
+    fn fullscreen_never_hides_webview_for_toolbar_overlays() {
+        // 전체 화면에서는 툴바를 그리지 않으므로 웹뷰를 가리는 팝업도 없다.
+        assert_eq!(webview_cover_reason(true, true, true, true), None);
+        assert_eq!(webview_cover_reason(true, false, true, false), None);
     }
 }

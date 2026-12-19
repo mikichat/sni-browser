@@ -193,6 +193,18 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 - **검증**: `cargo build`·`cargo build --examples` 경고 0, `cargo test` 405 통과·0 실패·4 무시(5회 연속). `overlay_check` `OVERLAY_CHECK_OK`(A: 첫 클릭 재생·가림막 2·레이어 1 제거, B: 유지), `overlay_fp_check` `FP_CHECK_OK`(11/11 유지·제거 보고 0), `popup_check` `POPUP_CHECK_OK`. verify.ps1 전 단계 PASS: selftest YouTube, 프록시 HTTP 200, play_check PLAY_OK 재생 시작 0.99초, popup_check 83.1초, overlay_check 14.4초. 앱 스크린샷 `app/shots/r10-main.png`에서 새 툴바와 통계(연결 7·활성 6·↑20.0 KB ↓2.6 MB·차단 0·실패 0), 임시 APPDATA의 `logs\sni-browser.log`·`strategy.json` 생성을 확인했다.
 - **설치 프로그램**: `installer/dist/sni-browser-0.7.0-setup.exe` (4.55MB, 4,775,711바이트). 설치 실행 금지 지침에 따라 설치 실행은 하지 않았다.
 
+## M9 — 0.7.0 설치 실측 UI 버그 수정과 0.7.1 설치 프로그램 (MCode)
+
+배경: 0.7.0 설치 실측에서 egui 팝업·메뉴가 WebView2 자식 창 뒤에 가려지는 문제와 북마크 메뉴 삭제 버튼의 빈 네모 표시를 찾았다. 완료 기준: 메뉴·팝업·콤보·자동완성 동안 웹뷰 숨김과 복귀, 기호 점검, 단위·실앱 회귀 확인, 경고 0·테스트 통과, verify.ps1 -Quick PASS, 0.7.1 설치 프로그램 빌드.
+
+- [x] `BrowserView::set_visible(bool)` 추가. `App`이 `ctx.memory.any_popup_open()`(콤보·팝업)과 `egui::menu::BarState`의 열림 상태(툴바 메뉴 5곳), 주소창 자동완성 표시(`addr_focused && !suggestions.is_empty()`)를 `webview_cover_reason`으로 합쳐 판정하고, 열려 있는 동안에만 `set_visible(false)`로 숨기고 닫히면 `set_visible(true)`로 되돌린다. 숨김 동안 중앙 영역에 빈 패널 배경을 그리고, 전체 화면에서는 숨기지 않는다. 상태 변화는 기록 패널과 기록 파일에 `웹뷰 숨김: 메뉴`/`웹뷰 숨김: 팝업·콤보`/`웹뷰 숨김: 주소창 자동완성`/`웹뷰 표시`로 남긴다.
+- [x] `webview_cover_reason` 순수 함수 단위 테스트 2개 추가(각 열림 상태·우선순위·전체 화면). `main.rs`의 기호 문자열을 등록 글꼴(Malgun Gothic + egui 기본 글꼴)의 글리프와 대조해 없는 글리프는 북마크 메뉴의 `✕`뿐임을 확인하고 `삭제` 텍스트로 바꿨다. 나머지 `◀ ▶ ⟳ ■ ★ ☆ ▲ ▼ · × — ↑ → ↓`는 글꼴에 글리프가 있다.
+- [x] 실앱 회귀(임시 APPDATA·LOCALAPPDATA·WEBVIEW2_USER_DATA_FOLDER): "이 사이트" 메뉴와 "북마크" 메뉴, 검색 엔진 콤보를 열면 `WRY_WEBVIEW visible False`와 `웹뷰 숨김: 메뉴`/`웹뷰 숨김: 팝업·콤보`가, 닫으면 `visible True`와 `웹뷰 표시`가 확인됐다. 주소창 포커스 시 자동완성이 뜨며 `웹뷰 숨김: 주소창 자동완성`, 다른 곳을 클릭하면 `웹뷰 표시`가 확인됐다. 북마크 메뉴에서 "삭제" 버튼이 글자로 보이는 스크린샷을 확인했다. 메뉴를 닫은 뒤 Ctrl+L 단축키로 주소창 포커스·자동완성이 동작했다.
+- [x] 재생 확인(임시 하네스, 검증 뒤 삭제): 로컬 페이지의 소리 있는 영상은 웹뷰를 2.2초 숨긴 동안에도 `currentTime`이 1.444→3.708초로 늘고 `paused=false`를 유지했다(표시 후 5.143초). 음소거 영상은 Chromium이 숨김 동안 자동 일시정지하지만 표시하면 자동 재개됐다.
+- [x] 버전 0.7.1: `app/Cargo.toml`, `app/Cargo.lock` 앱 항목, `installer/sni-browser.iss`의 `AppVersion`.
+- [x] 검증: `cargo build`·`cargo build --examples` 경고 0, `cargo test` 407 통과·0 실패·4 무시. `scripts/verify.ps1 -Quick` PASS(cargo build 경고 0, examples 경고 0, 테스트 407/0/4, selftest PASS, 프록시 HTTP 200, overlay_check OVERLAY_CHECK_OK; play_check·popup_check는 -Quick으로 생략). 첫 verify 실행에서 기존 `proxy::tests::refused_port_is_reported_as_refused`가 간헐 실패(406/1/4)했으나 재실행 `cargo test`와 verify 모두 407/0/4로 통과했다.
+- [x] 설치 프로그램: `scripts/build-installer.ps1`로 `installer/dist/sni-browser-0.7.1-setup.exe` 생성(4.56MB, 4,776,320바이트, 파일 버전 0.7.1). 설치 실행 금지 지침에 따라 설치 실행은 하지 않았다.
+
 ## 라운드 7 이후
 
 - [ ] 실사용 테스트에서 나온 문제 수정 (라운드마다 추가)
