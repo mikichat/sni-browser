@@ -286,6 +286,24 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 - [x] 검증: `cargo build` 경고 0, `cargo build --examples` 경고 0, `cargo test` 570 통과·0 실패·4 무시. `scripts/verify.ps1 -TimeoutSec 600` 전 단계 PASS(cargo build 경고 0, examples 경고 0, 테스트 570/0/4, selftest PASS YouTube, curl 프록시 HTTP 200, play_check PLAY_OK 재생 시작 1.05초, popup_check 엄격 POPUP_CHECK_OK, overlay_check OVERLAY_CHECK_OK)
 - [x] 설치 프로그램: `scripts/build-installer.ps1`로 `installer/dist/sni-browser-0.10.0-setup.exe` 생성(4.61MB, 4,836,162바이트, 파일 버전 0.10.0). `.sha256`에 `c494bd0e91eb58fc722a5409300082d423e15fd98ddb062c1ae5d7422490051e  sni-browser-0.10.0-setup.exe`를 적고 RELEASE_NOTES SHA256 자리에도 같은 값을 넣었다. push·태그·릴리스·설치 실행은 하지 않았다.
 
+## 라운드 16 — 파비콘, 탭 우클릭 메뉴·고정 탭, 업데이트 확인, 0.11.0 설치 프로그램 (Haiku 워커 5개 + MCode)
+
+배경: 0.11.0에 탭 완성도(파비콘, 탭 우클릭 메뉴, 고정 탭, 업데이트 확인, 스위치 연속 클릭 수정)를 더한다. 완료 기준: 다섯 Haiku r16 브랜치를 `--no-ff`로 병합하고 main.rs/webview.rs에 파비콘·탭 메뉴·업데이트 확인을 연결, 경고 0·테스트 통과, verify.ps1 -TimeoutSec 600 전 단계 PASS, 파비콘 탭 스크린샷, GitHub 최신 릴리스 실측, README 대조, 0.11.0 설치 프로그램과 SHA256.
+
+- [x] W1 r16-favicon: `app/src/favicon.rs` — `favicon_script`, `parse_report`, `decode_to_rgba`(PNG·ICO 내장 PNG/32비트 BMP, 16×16), `FaviconCache`(favicons/, 최대 500·오래된 것 정리), `fetch`(프록시 경유, 5초·64KB·리다이렉트 3회), 테스트 15개 이상 (`b4d21ce`, 병합 `c75fa81`)
+- [x] W2 r16-tabmenu: `tabs.rs`에 `pin`/`unpin`/`duplicate`/`close_others`/`close_to_right`/`close_by_ids`, `tabstrip.rs`에 고정 탭 폭 36·파비콘·이니셜 원·우클릭 메뉴(새로고침·복제·고정/해제·다른 탭 닫기·오른쪽 탭 닫기·닫기)와 새 `TabAction` 6개 (`61a74c6`, `f41104e`, 병합 `2b585e6`)
+- [x] W3 r16-update: `app/src/update.rs` — `RELEASES_API`, `Release`, `parse_latest`, `is_newer`, `should_check`, `fetch_latest`(프록시 경유 HTTPS, User-Agent SNIBrowser/버전, 5초), 파서·비교 테스트 20개 이상 (`abae114`, 병합 `3499f45`)
+- [x] W4 r16-clickbug: 한 프레임에 합쳐지는 두 번 클릭을 `toggle_switch`가 모두 토글하도록 수정, 헤드리스 테스트 3개 (`4fd08af`, 병합 `67d29d3`)
+- [x] W5 r16-docs: 0.11.0 버전(Cargo.toml·Cargo.lock·iss), README "탭 완성도 (0.11.0)" 절, CHANGELOG·app/CLAUDE.md·RELEASE_NOTES (`7a4c045`, 병합 `5e79bc3`)
+- [x] MCode 병합·연결 1 (`bbd1bce`): TabView에 `pinned`·`favicon` 필드와 새 TabAction 6개 처리(`reload_tab`, `duplicate_tab`, `set_tab_pinned`, `close_other_tabs`, `close_tabs_to_right`), 고정 상태 즉시 세션 저장, Settings에 `check_updates`(기본 true)·`last_update_check`, 30초 뒤·하루 1회 백그라운드 확인, ⋯ 버튼 SIGNAL 점·메뉴 맨 위 "업데이트 0.x.y 받기"(새 탭으로 릴리스 페이지), 우회 칩 패널 "업데이트 확인" 스위치, 실패는 기록 파일에만
+- [x] MCode 연결 2 (`02a80fb`): webview.rs `EngineEvent::FaviconReport`, IPC 분기, LoadFinished·UrlChanged에서 `favicon_script()` 실행, 백그라운드 스레드 fetch→decode→캐시→`ctx.load_texture`, TabView.favicon 전달, 로딩 중 회전 원호 유지, 복원 탭은 첫 프레임에 디스크 캐시에서 읽음, CDN 호스트 아이콘은 페이지 호스트로 캐시, 탭 닫을 때 텍스처 정리. 설정 저장 300ms 디바운스(`flush_settings`, 종료는 즉시 저장). `favicon.rs`·`update.rs` 임시 `allow(dead_code)` 제거
+- [x] 구현 대조: (1) 업데이트 메뉴 항목 이름을 명세("업데이트 0.x.y 받기")에 맞추고 README·CHANGELOG·RELEASE_NOTES를 고쳤다, (2) 다른 탭 닫기·오른쪽 탭 닫기는 고정 탭을 남긴다(README에 명시), (3) 우클릭 메뉴는 닫기까지 6항목이고 고정 탭에는 ✕가 없으며 Ctrl+W·메뉴 "닫기"로는 닫힌다, (4) 파비콘 디코드는 PNG·32비트 BMP ICO만 지원해 4·8비트 BMP ICO 사이트는 이니셜 원으로 남고, 아이콘을 다른 호스트(CDN)에서 주면 그 주소로 받아 페이지 호스트 이름으로 캐시한다(README·app/CLAUDE.md에 한계 기재), (5) 늦게 온 파비콘 결과는 현재 페이지 호스트와 비교해 버린다
+- [x] 문서: README 0.11.0 절·화면 구성 절·환경변수(`SNI_TEST_SHOT_DELAY_MS`)·테스트 수(666/7/7)와 프로젝트 구조(favicon.rs·update.rs), app/CLAUDE.md, CHANGELOG·RELEASE_NOTES 문구를 구현에 맞췄다
+- [x] 검증: `cargo build` 경고 0, `cargo build --examples` 경고 0, `cargo test` 666 통과·0 실패·7 무시. `scripts/verify.ps1 -TimeoutSec 600` 전 단계 PASS(cargo build 경고 0, examples 경고 0, 테스트 666/0/7, selftest PASS YouTube, curl 프록시 HTTP 200, play_check PLAY_OK 재생 시작 1.24초, popup_check 엄격 POPUP_CHECK_OK, overlay_check OVERLAY_CHECK_OK)
+- [x] 업데이트 확인 실측: `cargo test live_update_check -- --ignored --nocapture` → `LIVE_UPDATE_CHECK tag=v0.8.0 version=(0, 8, 0)` 통과. 현재 0.11.0보다 낮아 `is_newer` false, 점과 메뉴 항목 없음
+- [x] 파비콘 스크린샷: `C:/Users/cmy/AppData/Local/Temp/r16-shots/favicon-tab.png`(1120×760, 임시 APPDATA·WEBVIEW2, `SNI_TEST_SHOT_DELAY_MS=10000`, 일반 공개 사이트). 탭에 16×16 파비콘이 보이고 `favicons/6b1bf3dbc7755d59.png`(936바이트) 캐시 생성 확인
+- [x] 설치 프로그램: `scripts/build-installer.ps1`로 `installer/dist/sni-browser-0.11.0-setup.exe` 생성(4.7MB, 4,923,279바이트, 파일 버전 0.11.0). `.sha256`에 `5454022fdafeda2e2945507bfbb9de7d21f6d66f60945782a2ef62191a9cfb16  sni-browser-0.11.0-setup.exe`를 적고 RELEASE_NOTES SHA256 자리에도 같은 값을 넣었다. push·태그·릴리스·설치 실행은 하지 않았다.
+
 ## 라운드 7 이후
 
 - [ ] 실사용 테스트에서 나온 문제 수정 (라운드마다 추가)
