@@ -1522,6 +1522,9 @@ struct App {
     main_hwnd: Option<usize>,
     // SNI_INPUT_TRACE 진단에서 마지막으로 본 포인터 위치(논리 픽셀). 휠 입력 줄의 좌표에 쓴다.
     last_pointer_pos: Option<egui::Pos2>,
+    // SNI_INPUT_TRACE 진단용: 직전 프레임에 열려 있던 오버레이 이름과 이번 프레임에 오버레이를 닫은 이유.
+    trace_overlays: Vec<&'static str>,
+    overlay_close_reason: Option<&'static str>,
     // 앱이 만들어진 시각. 창 상태 기록에 시작 뒤 경과 시간을 붙인다.
     started_at: Instant,
 }
@@ -1681,6 +1684,8 @@ impl App {
             last_window_state: None,
             main_hwnd: None,
             last_pointer_pos: None,
+            trace_overlays: Vec::new(),
+            overlay_close_reason: None,
             started_at: Instant::now(),
         };
         if let Some(file) = &app.logfile {
@@ -2518,10 +2523,12 @@ impl App {
             // 웹뷰가 포커스를 얻으면 열린 egui 오버레이·팝업·컨텍스트 메뉴를 모두 닫는다.
             UiEvent::PageFocused => {
                 self.release_address_focus(ctx);
+                self.overlay_close_reason = Some("웹뷰 포커스");
                 self.close_all_overlays(ctx);
             }
             UiEvent::PagePressed => {
                 self.release_address_focus(ctx);
+                self.overlay_close_reason = Some("웹뷰 누름");
                 self.close_all_overlays(ctx);
                 self.web_cmd(|v| v.focus());
             }
@@ -2728,6 +2735,9 @@ impl App {
 
     /// 열린 상단 오버레이와 하위 목록을 모두 닫는다.
     fn close_overlays(&mut self) {
+        if self.overlay_close_reason.is_none() {
+            self.overlay_close_reason = Some("닫기");
+        }
         self.bypass_panel_open = false;
         self.more_open = false;
         self.bookmarks_open = false;
@@ -2740,9 +2750,63 @@ impl App {
     /// 자체 오버레이뿐 아니라 egui가 관리하는 팝업 드롭다운과 컨텍스트 메뉴까지 모두 닫는다.
     /// 웹뷰가 포커스를 얻거나 바깥 클릭으로 오버레이를 닫을 때 부른다.
     fn close_all_overlays(&mut self, ctx: &egui::Context) {
+        if self.overlay_close_reason.is_none() {
+            self.overlay_close_reason = Some("닫기");
+        }
         self.close_overlays();
         ctx.memory_mut(|m| m.close_popup());
         close_egui_context_menu(ctx);
+    }
+
+    /// 지금 열려 있는 오버레이 이름 목록. SNI_INPUT_TRACE 진단의 열림·닫힘 기록에 쓴다.
+    fn open_overlay_names(&self, ctx: &egui::Context) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        if ctx.is_context_menu_open() {
+            names.push("탭 메뉴");
+        }
+        if self.more_open {
+            names.push("더보기 메뉴");
+        }
+        if self.bypass_panel_open {
+            names.push("우회 패널");
+        }
+        if self.bookmarks_open {
+            names.push("북마크 목록");
+        }
+        if self.addr_focused && !self.suggestions.is_empty() {
+            names.push("주소창 자동완성");
+        }
+        if ctx.memory(|m| m.any_popup_open()) {
+            names.push("팝업");
+        }
+        names
+    }
+
+    /// SNI_INPUT_TRACE 진단: 프레임 끝에 오버레이의 열림·닫힘 변화를 기록 파일에만 남긴다.
+    /// 닫힘 이유는 이번 프레임에 close_overlays·close_all_overlays를 부른 쪽이 남긴 값을 쓰고,
+    /// egui가 스스로 닫은 메뉴·팝업은 입력 상태(Escape·누름·그 밖의 선택)로 이유를 정한다.
+    fn trace_overlay_changes(&mut self, ctx: &egui::Context) {
+        let current = self.open_overlay_names(ctx);
+        let prev = std::mem::take(&mut self.trace_overlays);
+        for name in &current {
+            if !prev.contains(name) {
+                self.logfile_only(&format!("오버레이: 열림 {name}"));
+            }
+        }
+        for name in &prev {
+            if !current.contains(name) {
+                let reason = self.overlay_close_reason.unwrap_or(if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    "Escape"
+                } else if ctx.input(|i| i.pointer.any_pressed()) {
+                    "바깥 클릭"
+                } else {
+                    "선택"
+                });
+                self.logfile_only(&format!("오버레이: 닫힘 {name} {reason}"));
+            }
+        }
+        self.overlay_close_reason = None;
+        self.trace_overlays = current;
     }
 
     /// 하단 패킷 처리 기록 패널을 접거나 펴고 설정 파일에 저장한다.
@@ -4200,6 +4264,7 @@ impl App {
                     || ctx.is_context_menu_open()
                 {
                     // 열린 오버레이·팝업 드롭다운·컨텍스트 메뉴를 모두 닫는다.
+                    self.overlay_close_reason = Some("Escape");
                     self.close_all_overlays(ctx);
                 } else if self.addr_focused {
                     // 입력 중인 글자를 버리고(release가 현재 페이지 주소로 되돌린다) 웹뷰로 포커스를 준다.
@@ -4558,6 +4623,7 @@ impl eframe::App for App {
 
         // 전체 화면이면 툴바와 기록 패널을 숨긴다. 상단 오버레이도 함께 닫는다.
         if self.fullscreen {
+            self.overlay_close_reason = Some("전체 화면");
             self.close_overlays();
         }
         if !self.fullscreen {
@@ -4609,6 +4675,7 @@ impl eframe::App for App {
                         || triggers.iter().any(|r| r.is_positive() && r.contains(pos))
                         || context_menu_rect(ctx).is_some_and(|r| r.contains(pos));
                     if overlay_was_open && !inside {
+                        self.overlay_close_reason = Some("바깥 클릭");
                         self.close_all_overlays(ctx);
                     }
                 }
@@ -4643,6 +4710,10 @@ impl eframe::App for App {
                     });
                 }
             });
+        // SNI_INPUT_TRACE=1이면 이번 프레임의 오버레이 열림·닫힘 변화를 기록 파일에 남긴다.
+        if input_trace_enabled() {
+            self.trace_overlay_changes(ctx);
+        }
     }
 }
 
