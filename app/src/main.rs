@@ -20,6 +20,7 @@ mod logfile;
 mod omnibox;
 mod page_tools;
 mod proxy;
+mod session;
 mod site_settings;
 mod strategy;
 mod tls;
