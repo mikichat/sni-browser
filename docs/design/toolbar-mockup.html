@@ -1,0 +1,142 @@
+<!-- SNI Browser 상단 메뉴 재설계 목업 (egui 구현 기준 픽셀 치수) -->
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><title>SNI Browser 상단 메뉴 목업</title>
+<style>
+:root{
+  --chrome:#20252D; --surface:#2A3039; --field:#171B21; --line:#363D48;
+  --text:#DCE3EA; --dim:#8A95A3; --signal:#F0B23A; --alert:#E5675A;
+}
+*{box-sizing:border-box}
+body{margin:0;background:#0f1216;font:13px "Malgun Gothic","맑은 고딕",sans-serif;color:var(--text);padding:24px;display:grid;gap:28px}
+h2{font-size:13px;font-weight:600;color:var(--dim);margin:0 0 8px}
+.win{width:1120px;border:1px solid #000;border-radius:8px;overflow:hidden;background:#fff}
+.tabs{height:36px;background:var(--chrome);display:flex;align-items:flex-end;padding:0 8px;gap:2px}
+.tab{height:30px;width:220px;display:flex;align-items:center;gap:8px;padding:0 10px;border-radius:8px 8px 0 0;color:var(--dim)}
+.tab.on{background:var(--surface);color:var(--text)}
+.tab .fav{width:14px;height:14px;border-radius:3px;background:#C33}
+.tab .fav.g{background:#4A7}
+.tab .t{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tab .x{width:18px;height:18px;border-radius:4px;display:grid;place-items:center;color:var(--dim)}
+.tab .x:hover{background:var(--line)}
+.tab .spin{width:12px;height:12px;border-radius:50%;border:2px solid var(--dim);border-top-color:var(--signal)}
+.newtab{width:28px;height:28px;margin-bottom:2px;border-radius:6px;display:grid;place-items:center;color:var(--dim);font-size:18px}
+.nav{height:44px;background:var(--surface);display:flex;align-items:center;gap:4px;padding:0 8px;border-bottom:1px solid #000}
+.ib{width:32px;height:32px;border-radius:6px;display:grid;place-items:center;color:var(--text)}
+.ib.dis{color:#55606d}
+.ib:hover{background:var(--line)}
+.ib svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.omni{flex:1;height:32px;margin:0 6px;background:var(--field);border:1px solid transparent;border-radius:16px;display:flex;align-items:center;gap:8px;padding:0 6px 0 4px}
+.omni:focus-within,.omni.focus{border-color:var(--signal)}
+.shield{height:24px;display:flex;align-items:center;gap:6px;padding:0 9px 0 8px;border-radius:12px;background:#232A33;cursor:pointer}
+.bars{display:flex;gap:2px;align-items:flex-end}
+.bars i{width:3px;height:12px;border-radius:1px;background:var(--signal)}
+.bars i.off{background:#4a535f}
+.shield b{font-weight:400;font-size:12px;color:var(--signal)}
+.shield.warn b{color:var(--alert)}
+.url{flex:1;white-space:nowrap;overflow:hidden}
+.url .host{color:var(--text)} .url .path{color:var(--dim)}
+.zoom{font-size:12px;color:var(--text);background:var(--line);border-radius:10px;padding:1px 8px}
+.star{width:26px;height:26px;border-radius:13px;display:grid;place-items:center;color:var(--dim)}
+.star.on{color:var(--signal)}
+.badge{position:relative}
+.badge::after{content:"1";position:absolute;right:2px;top:2px;min-width:14px;height:14px;border-radius:7px;background:var(--signal);color:#1b1b1b;font-size:10px;display:grid;place-items:center}
+.page{height:120px;background:#1b1f26;display:grid;place-items:center;color:#59636f}
+.pop{position:relative;height:0}
+.panel{position:absolute;left:96px;top:-4px;width:300px;background:#2E3540;border:1px solid var(--line);border-radius:10px;padding:10px;box-shadow:0 10px 30px rgba(0,0,0,.45)}
+.panel .head{display:flex;justify-content:space-between;align-items:center;padding:2px 4px 8px;border-bottom:1px solid var(--line);margin-bottom:6px}
+.panel .head span{color:var(--dim);font-size:12px}
+.row{display:flex;justify-content:space-between;align-items:center;padding:7px 4px}
+.row small{display:block;color:var(--dim);font-size:11px;margin-top:2px}
+.sw{width:30px;height:16px;border-radius:8px;background:var(--signal);position:relative}
+.sw::after{content:"";position:absolute;right:2px;top:2px;width:12px;height:12px;border-radius:6px;background:#1d1d1d}
+.sw.off{background:#4a535f}.sw.off::after{left:2px;right:auto;background:#aeb6c0}
+.sep{height:1px;background:var(--line);margin:6px 0}
+.seg{display:flex;background:var(--field);border-radius:6px;padding:2px;gap:2px}
+.seg span{padding:3px 7px;border-radius:4px;color:var(--dim);font-size:12px}
+.seg span.on{background:var(--line);color:var(--text)}
+.spacer{height:300px;background:#1b1f26}
+.menu{position:absolute;right:8px;top:-4px;width:240px;background:#2E3540;border:1px solid var(--line);border-radius:10px;padding:6px;box-shadow:0 10px 30px rgba(0,0,0,.45)}
+.menu .it{display:flex;justify-content:space-between;padding:7px 10px;border-radius:6px}
+.menu .it:hover{background:var(--line)}
+.menu .it span{color:var(--dim)}
+</style></head><body>
+
+<section><h2>기본 상태 · 탭 2개, 우회 정상, 배율 125%, 다운로드 1건</h2>
+<div class="win">
+  <div class="tabs">
+    <div class="tab on"><div class="fav"></div><div class="t">YouTube</div><div class="x">✕</div></div>
+    <div class="tab"><div class="spin"></div><div class="t">Example Domain</div><div class="x">✕</div></div>
+    <div class="newtab">+</div>
+  </div>
+  <div class="nav">
+    <div class="ib"><svg viewBox="0 0 16 16"><path d="M10 3 5 8l5 5"/></svg></div>
+    <div class="ib dis"><svg viewBox="0 0 16 16"><path d="m6 3 5 5-5 5"/></svg></div>
+    <div class="ib"><svg viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.5-3.6"/><path d="M13 2.5V5h-2.5"/></svg></div>
+    <div class="omni">
+      <div class="shield"><div class="bars"><i></i><i></i><i></i></div><b>우회</b></div>
+      <div class="url"><span class="host">youtube.com</span><span class="path">/watch?v=…</span></div>
+      <div class="zoom">125%</div>
+      <div class="star on">★</div>
+    </div>
+    <div class="ib badge"><svg viewBox="0 0 16 16"><path d="M8 2v8"/><path d="m4.5 7 3.5 3.5L11.5 7"/><path d="M3 13h10"/></svg></div>
+    <div class="ib"><svg viewBox="0 0 16 16"><path d="M4 2h8v12l-4-3-4 3z"/></svg></div>
+    <div class="ib"><svg viewBox="0 0 16 16"><circle cx="3.5" cy="8" r=".6"/><circle cx="8" cy="8" r=".6"/><circle cx="12.5" cy="8" r=".6"/></svg></div>
+  </div>
+  <div class="page">페이지</div>
+</div></section>
+
+<section><h2>우회 칩을 누른 상태 · 이 사이트와 전역 설정 패널 (웹뷰는 숨김)</h2>
+<div class="win">
+  <div class="tabs"><div class="tab on"><div class="fav g"></div><div class="t">Example Domain</div><div class="x">✕</div></div><div class="newtab">+</div></div>
+  <div class="nav">
+    <div class="ib"><svg viewBox="0 0 16 16"><path d="M10 3 5 8l5 5"/></svg></div>
+    <div class="ib dis"><svg viewBox="0 0 16 16"><path d="m6 3 5 5-5 5"/></svg></div>
+    <div class="ib"><svg viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.5-3.6"/><path d="M13 2.5V5h-2.5"/></svg></div>
+    <div class="omni focus">
+      <div class="shield warn"><div class="bars"><i></i><i class="off"></i><i></i></div><b>우회 2/3</b></div>
+      <div class="url"><span class="host">example.com</span><span class="path">/</span></div>
+      <div class="star">☆</div>
+    </div>
+    <div class="ib"><svg viewBox="0 0 16 16"><path d="M4 2h8v12l-4-3-4 3z"/></svg></div>
+    <div class="ib"><svg viewBox="0 0 16 16"><circle cx="3.5" cy="8" r=".6"/><circle cx="8" cy="8" r=".6"/><circle cx="12.5" cy="8" r=".6"/></svg></div>
+  </div>
+  <div class="pop"><div class="panel">
+    <div class="head"><strong>example.com</strong><span>연결 3 · 실패 0</span></div>
+    <div class="row"><div>SNI 쪼개기<small>서버 이름을 TCP 조각으로 나눔</small></div><div class="sw"></div></div>
+    <div class="row"><div>암호화 DNS<small>DoH 끔: 시스템 DNS 사용 중</small></div><div class="sw off"></div></div>
+    <div class="row"><div>TLS 레코드 분할</div><div class="sw"></div></div>
+    <div class="sep"></div>
+    <div class="row"><div>가림막·레이어 광고 제거</div><div class="sw"></div></div>
+    <div class="row"><div>광고 도메인 차단</div><div class="sw off"></div></div>
+    <div class="row"><div>팝업</div><div class="seg"><span class="on">뒤에서</span><span>새 탭</span><span>차단</span></div></div>
+    <div class="sep"></div>
+    <div class="row"><div>이 사이트에만 적용</div><div class="sw off"></div></div>
+  </div></div>
+  <div class="spacer"></div>
+</div></section>
+
+<section><h2>⋯ 메뉴</h2>
+<div class="win">
+  <div class="tabs"><div class="tab on"><div class="fav g"></div><div class="t">Example Domain</div><div class="x">✕</div></div><div class="newtab">+</div></div>
+  <div class="nav">
+    <div class="ib"><svg viewBox="0 0 16 16"><path d="M10 3 5 8l5 5"/></svg></div>
+    <div class="ib dis"><svg viewBox="0 0 16 16"><path d="m6 3 5 5-5 5"/></svg></div>
+    <div class="ib"><svg viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.5-3.6"/><path d="M13 2.5V5h-2.5"/></svg></div>
+    <div class="omni"><div class="shield"><div class="bars"><i></i><i></i><i></i></div><b>우회</b></div><div class="url"><span class="host">example.com</span><span class="path">/</span></div><div class="star">☆</div></div>
+    <div class="ib"><svg viewBox="0 0 16 16"><path d="M4 2h8v12l-4-3-4 3z"/></svg></div>
+    <div class="ib" style="background:var(--line)"><svg viewBox="0 0 16 16"><circle cx="3.5" cy="8" r=".6"/><circle cx="8" cy="8" r=".6"/><circle cx="12.5" cy="8" r=".6"/></svg></div>
+  </div>
+  <div class="pop"><div class="menu">
+    <div class="it">새 탭<span>Ctrl+T</span></div>
+    <div class="it">닫은 탭 다시 열기<span>Ctrl+Shift+T</span></div>
+    <div class="it">방문 기록<span>8</span></div>
+    <div class="it">다운로드<span>0</span></div>
+    <div class="it">페이지에서 찾기<span>Ctrl+F</span></div>
+    <div class="it">확대·축소<span>− 100% +</span></div>
+    <div class="it">검색 엔진<span>Google</span></div>
+    <div class="it">패킷 처리 기록 보기</div>
+    <div class="it">기록 폴더 열기</div>
+  </div></div>
+  <div class="spacer"></div>
+</div></section>
+</body></html>
