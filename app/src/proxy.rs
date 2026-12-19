@@ -28,6 +28,8 @@ const FIRST_RECORD_WAIT: Duration = Duration::from_secs(30);
 const PIECE_GAP: Duration = Duration::from_millis(2);
 /// 중계 버퍼 크기.
 const RELAY_BUF: usize = 64 * 1024;
+/// 중계 중 두 방향 모두 데이터가 없으면 연결을 닫기까지 기다리는 시간.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// 받은 연결 수, 분할한 연결 수, 오류 수. 프로세스 시작 뒤 누적한다.
 static CONNS: AtomicU64 = AtomicU64::new(0);
@@ -37,6 +39,9 @@ static ERRORS: AtomicU64 = AtomicU64::new(0);
 static LIVE: AtomicU64 = AtomicU64::new(0);
 /// 광고 도메인 차단으로 403을 보낸 연결 수. 프로세스 시작 뒤 누적한다.
 static AD_BLOCKS: AtomicU64 = AtomicU64::new(0);
+/// 클라이언트에서 업스트림으로, 업스트림에서 클라이언트로 보낸 바이트 수. 프로세스 시작 뒤 누적한다.
+static BYTES_UP: AtomicU64 = AtomicU64::new(0);
+static BYTES_DOWN: AtomicU64 = AtomicU64::new(0);
 /// 지금 프록시가 쓰는 사용자 차단 목록. `start`가 등록하고, 도메인을 추가하면 이 목록을 바로 다시 읽는다.
 static ACTIVE_BLOCKS: Mutex<Option<Arc<AdBlocklist>>> = Mutex::new(None);
 
@@ -74,14 +79,40 @@ pub fn start(
     start_with_resolver(port, resolver, settings, blocks, log)
 }
 
-/// (받은 연결 수, 분할한 연결 수, 오류 수)를 돌려준다. 프로세스 시작 뒤 누적값이다.
+/// 프록시 통계 한 묶음. `active`를 뺀 값은 프로세스 시작 뒤 누적이고, `active`는 지금 처리 중인 연결 수다.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProxyStats {
+    /// 받은 연결 수.
+    pub connections: u64,
+    /// 지금 처리 중인 연결 수.
+    pub active: u64,
+    /// 클라이언트에서 업스트림으로 보낸 바이트.
+    pub bytes_up: u64,
+    /// 업스트림에서 클라이언트로 보낸 바이트.
+    pub bytes_down: u64,
+    /// 광고 도메인 차단으로 403을 보낸 연결 수.
+    pub blocked: u64,
+    /// 오류 수. 연결 실패와 중계 오류를 센다. 유휴 시간 초과로 닫은 연결은 세지 않는다.
+    pub failures: u64,
+}
+
+/// 프록시 통계를 한 번에 읽는다.
 #[allow(dead_code)]
-pub fn stats() -> (u64, u64, u64) {
-    (
-        CONNS.load(Ordering::Relaxed),
-        SPLITS.load(Ordering::Relaxed),
-        ERRORS.load(Ordering::Relaxed),
-    )
+pub fn stats() -> ProxyStats {
+    ProxyStats {
+        connections: CONNS.load(Ordering::Relaxed),
+        active: LIVE.load(Ordering::SeqCst),
+        bytes_up: BYTES_UP.load(Ordering::Relaxed),
+        bytes_down: BYTES_DOWN.load(Ordering::Relaxed),
+        blocked: AD_BLOCKS.load(Ordering::Relaxed),
+        failures: ERRORS.load(Ordering::Relaxed),
+    }
+}
+
+/// 첫 레코드를 나눠 보낸 연결 수. 프로세스 시작 뒤 누적한다. `stats`와 따로 둔다.
+#[allow(dead_code)]
+pub fn split_count() -> u64 {
+    SPLITS.load(Ordering::Relaxed)
 }
 
 /// 광고 도메인 차단으로 403을 보낸 연결 수. 프로세스 시작 뒤 누적한다. `stats`와 따로 둔다.
@@ -220,7 +251,7 @@ fn tunnel(mut client: TcpStream, target: &str, rest: Vec<u8>, ctx: &Ctx) {
     }
     let (mut upstream, addr, src) = match open_upstream(host, port, ctx) {
         Ok(v) => v,
-        Err(e) => return reply(&mut client, ctx, "502 Bad Gateway", &e),
+        Err((_, e)) => return reply(&mut client, ctx, "502 Bad Gateway", &e),
     };
     if client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -239,10 +270,12 @@ fn tunnel(mut client: TcpStream, target: &str, rest: Vec<u8>, ctx: &Ctx) {
     if let Err(e) = write_pieces(&mut upstream, &bytes, &ranges) {
         return ctx.fail(format!("업스트림 쓰기 실패: {e}"));
     }
+    BYTES_UP.fetch_add(bytes.len() as u64, Ordering::Relaxed);
     if !extra.is_empty() {
         if let Err(e) = upstream.write_all(&extra) {
             return ctx.fail(format!("업스트림 쓰기 실패: {e}"));
         }
+        BYTES_UP.fetch_add(extra.len() as u64, Ordering::Relaxed);
     }
     if ranges.len() > 1 {
         SPLITS.fetch_add(1, Ordering::Relaxed);
@@ -267,14 +300,16 @@ fn forward_http(mut client: TcpStream, head: &[u8], rest: Vec<u8>, ctx: &Ctx) {
     }
     let (mut upstream, addr, src) = match open_upstream(&host, port, ctx) {
         Ok(v) => v,
-        Err(e) => return reply(&mut client, ctx, "502 Bad Gateway", &e),
+        Err((_, e)) => return reply(&mut client, ctx, "502 Bad Gateway", &e),
     };
     if let Err(e) = upstream.write_all(&new_head) {
         return reply(&mut client, ctx, "502 Bad Gateway", &format!("요청 전송 실패: {e}"));
     }
+    BYTES_UP.fetch_add(new_head.len() as u64, Ordering::Relaxed);
     if let Err(e) = upstream.write_all(&rest) {
         return reply(&mut client, ctx, "502 Bad Gateway", &format!("요청 전송 실패: {e}"));
     }
+    BYTES_UP.fetch_add(rest.len() as u64, Ordering::Relaxed);
     ctx.say(format!(
         "{host}:{port} → {} ({}), 평문 HTTP라 분할 안 함",
         addr.ip(),
@@ -290,13 +325,63 @@ fn parse_authority(target: &str) -> Option<(&str, u16)> {
     (!host.is_empty()).then_some((host, port))
 }
 
+/// 업스트림 연결이 실패한 사유. 로그 문구를 고르는 데 쓴다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectFailure {
+    /// 호스트 이름을 주소로 바꾸지 못했다.
+    Dns,
+    /// 연결 제한 시간(`CONNECT_TIMEOUT`) 안에 이어지지 않았다.
+    Timeout,
+    /// 상대가 연결을 거절했다. 보통 그 포트에서 듣는 프로그램이 없다.
+    Refused,
+    /// 연결 과정에서 상대가 연결을 끊었다.
+    Reset,
+    /// 위에 없는 오류다. 네트워크에 닿지 않는 경우 등이다.
+    Other,
+}
+
+impl ConnectFailure {
+    /// 로그에 쓰는 이름.
+    pub fn label(self) -> &'static str {
+        match self {
+            ConnectFailure::Dns => "이름 해석 실패",
+            ConnectFailure::Timeout => "시간 초과",
+            ConnectFailure::Refused => "연결 거부",
+            ConnectFailure::Reset => "연결 끊김",
+            ConnectFailure::Other => "기타 오류",
+        }
+    }
+
+    /// 소켓 연결 오류의 종류를 사유로 나눈다.
+    pub fn from_io(e: &io::Error) -> Self {
+        match e.kind() {
+            ErrorKind::TimedOut => ConnectFailure::Timeout,
+            ErrorKind::ConnectionRefused => ConnectFailure::Refused,
+            ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted => ConnectFailure::Reset,
+            _ => ConnectFailure::Other,
+        }
+    }
+}
+
+/// 여러 주소의 실패 사유가 모두 같으면 그 사유, 섞였거나 없으면 `Other`다.
+fn common_kind(mut kinds: impl Iterator<Item = ConnectFailure>) -> ConnectFailure {
+    let Some(first) = kinds.next() else {
+        return ConnectFailure::Other;
+    };
+    if kinds.all(|k| k == first) {
+        first
+    } else {
+        ConnectFailure::Other
+    }
+}
+
 /// 연결을 시도할 주소 목록과 출처를 정한다.
 /// IPv4 리터럴과 대괄호 IPv6 리터럴은 DNS를 쓰지 않고 바로 주소로 쓴다. 나머지는 해석기를 거친다.
-fn candidates(host: &str, port: u16, ctx: &Ctx) -> Result<(Vec<SocketAddr>, Source), String> {
+fn candidates(host: &str, port: u16, ctx: &Ctx) -> Result<(Vec<SocketAddr>, Source), (ConnectFailure, String)> {
     if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
         let ip: Ipv6Addr = inner
             .parse()
-            .map_err(|_| format!("잘못된 IPv6 주소 {host}"))?;
+            .map_err(|_| (ConnectFailure::Other, format!("잘못된 IPv6 주소 {host}")))?;
         return Ok((vec![SocketAddr::from((ip, port))], Source::Literal));
     }
     if let Ok(ip) = host.parse::<Ipv4Addr>() {
@@ -305,29 +390,46 @@ fn candidates(host: &str, port: u16, ctx: &Ctx) -> Result<(Vec<SocketAddr>, Sour
     let use_doh = ctx.settings.use_doh.load(Ordering::Relaxed);
     let mut logs = Vec::new();
     match (ctx.resolver)(host, use_doh, &mut logs) {
+        Ok((ips, _)) if ips.is_empty() => Err((
+            ConnectFailure::Dns,
+            format!("이름 해석 결과 주소가 없음 {host}"),
+        )),
         Ok((ips, src)) => Ok((
             ips.into_iter().map(|ip| SocketAddr::from((ip, port))).collect(),
             src,
         )),
-        Err(e) if logs.is_empty() => Err(format!("이름 해석 실패 {host}: {e}")),
-        Err(e) => Err(format!("이름 해석 실패 {host}: {e} ({})", logs.join(" · "))),
+        Err(e) if logs.is_empty() => Err((ConnectFailure::Dns, format!("이름 해석 실패 {host}: {e}"))),
+        Err(e) => Err((
+            ConnectFailure::Dns,
+            format!("이름 해석 실패 {host}: {e} ({})", logs.join(" · ")),
+        )),
     }
 }
 
 /// 주소를 차례로 시도해 업스트림에 연결한다. (연결, 연결된 주소, 출처)를 돌려준다.
-fn open_upstream(host: &str, port: u16, ctx: &Ctx) -> Result<(TcpStream, SocketAddr, Source), String> {
+/// 실패하면 사유와 로그 문구를 돌려준다.
+fn open_upstream(
+    host: &str,
+    port: u16,
+    ctx: &Ctx,
+) -> Result<(TcpStream, SocketAddr, Source), (ConnectFailure, String)> {
     let (addrs, src) = candidates(host, port, ctx)?;
-    let mut failures = Vec::new();
+    let mut failures: Vec<(ConnectFailure, String)> = Vec::new();
     for addr in addrs {
         match connect_with_timeout(addr, CONNECT_TIMEOUT) {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
                 return Ok((stream, addr, src));
             }
-            Err(e) => failures.push(format!("{addr} — {e}")),
+            Err(e) => failures.push((ConnectFailure::from_io(&e), format!("{addr} — {e}"))),
         }
     }
-    Err(format!("연결 실패 {host}:{port} — {}", failures.join(" / ")))
+    let kind = common_kind(failures.iter().map(|(k, _)| *k));
+    let details: Vec<String> = failures.into_iter().map(|(_, d)| d).collect();
+    Err((
+        kind,
+        format!("연결 실패({}) {host}:{port} — {}", kind.label(), details.join(" / ")),
+    ))
 }
 
 /// `connect_timeout` 대신 일반 `connect`를 보조 스레드에서 실행하고 제한 시간만 기다린다.
@@ -536,20 +638,23 @@ fn to_origin_form(head: &[u8]) -> Result<(String, u16, Vec<u8>), String> {
 
 /// 두 소켓을 양방향으로 중계하고 두 방향이 모두 끝날 때까지 기다린다.
 /// 한쪽이 정상으로 끝나면 반대쪽 쓰기만 닫고, 오류가 나면 양쪽을 모두 닫는다. 처음 난 오류 하나를 돌려준다.
-fn relay(mut client: TcpStream, mut upstream: TcpStream) -> Option<io::Error> {
+/// 두 방향 모두 `idle` 동안 데이터가 없으면 `TimedOut` 오류로 양쪽을 닫는다.
+fn relay(mut client: TcpStream, mut upstream: TcpStream, idle: Duration) -> Option<io::Error> {
     let (Ok(mut c_in), Ok(mut u_in)) = (client.try_clone(), upstream.try_clone()) else {
         kill(&client, &upstream);
         return Some(io::Error::new(ErrorKind::Other, "소켓 복제 실패"));
     };
+    let act = Arc::new(Activity::new(idle));
     let failed: Arc<Mutex<Option<io::Error>>> = Arc::new(Mutex::new(None));
     let worker_failed = failed.clone();
+    let worker_act = act.clone();
     let worker = thread::spawn(move || {
-        if let Err(e) = pipe(&mut c_in, &mut u_in) {
+        if let Err(e) = pipe(&mut c_in, &mut u_in, &worker_act, &BYTES_UP) {
             record(&worker_failed, e);
             kill(&c_in, &u_in);
         }
     });
-    if let Err(e) = pipe(&mut upstream, &mut client) {
+    if let Err(e) = pipe(&mut upstream, &mut client, &act, &BYTES_DOWN) {
         record(&failed, e);
         kill(&client, &upstream);
     }
@@ -558,17 +663,66 @@ fn relay(mut client: TcpStream, mut upstream: TcpStream) -> Option<io::Error> {
     err
 }
 
+/// 두 방향이 함께 쓰는 마지막 데이터 시각. 어느 방향이든 데이터가 오가면 `touch`로 갱신한다.
+struct Activity {
+    base: Instant,
+    last_ms: AtomicU64,
+    limit: Duration,
+}
+
+impl Activity {
+    fn new(limit: Duration) -> Self {
+        Activity {
+            base: Instant::now(),
+            last_ms: AtomicU64::new(0),
+            limit,
+        }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.base.elapsed().as_millis() as u64
+    }
+
+    /// 데이터가 방금 오갔음을 적는다.
+    fn touch(&self) {
+        self.last_ms.store(self.elapsed_ms(), Ordering::SeqCst);
+    }
+
+    /// 두 방향 모두 데이터가 없었던 시간.
+    fn idle(&self) -> Duration {
+        let last = self.last_ms.load(Ordering::SeqCst);
+        Duration::from_millis(self.elapsed_ms().saturating_sub(last))
+    }
+
+    /// 다음 읽기에 줄 제한 시간. 어느 방향이든 움직이면 그만큼 늘어난다.
+    fn left(&self) -> Duration {
+        self.limit.saturating_sub(self.idle())
+    }
+}
+
 /// `from`에서 읽어 `to`에 쓴다. `from`이 정상으로 끝나면(EOF) `to`의 쓰기 쪽만 닫는다.
-fn pipe(from: &mut TcpStream, to: &mut TcpStream) -> io::Result<()> {
+/// 읽기는 두 방향의 마지막 데이터 시각 기준으로 남은 시간만큼만 기다린다. 다 지나면 `TimedOut` 오류다.
+fn pipe(from: &mut TcpStream, to: &mut TcpStream, act: &Activity, sent: &AtomicU64) -> io::Result<()> {
     let mut buf = vec![0u8; RELAY_BUF];
+    to.set_write_timeout(Some(act.limit))?;
     loop {
+        let left = act.left();
+        if left.is_zero() {
+            return Err(io::Error::new(ErrorKind::TimedOut, "유휴 제한 시간 초과"));
+        }
+        from.set_read_timeout(Some(left))?;
         match from.read(&mut buf) {
             Ok(0) => {
                 let _ = to.shutdown(Shutdown::Write);
                 return Ok(());
             }
-            Ok(n) => to.write_all(&buf[..n])?,
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Ok(n) => {
+                act.touch();
+                to.write_all(&buf[..n])?;
+                sent.fetch_add(n as u64, Ordering::Relaxed);
+            }
+            // 제한 시간이 지난 읽기는 오류가 아니다. 위에서 다른 방향의 활동을 보고 다시 판단한다.
+            Err(e) if e.kind() == ErrorKind::Interrupted || is_idle(&e) => {}
             Err(e) => return Err(e),
         }
     }
@@ -590,10 +744,11 @@ fn kill(a: &TcpStream, b: &TcpStream) {
 
 /// 중계를 시작하고 끝까지 기다린다. 정상 종료는 기록하지 않고, 상대가 끊은 것이 아닌 오류만 남긴다.
 fn relay_and_log(client: TcpStream, upstream: TcpStream, ctx: &Ctx) {
-    // 중계 중에는 유휴 시간 제한을 두지 않는다.
-    let _ = client.set_read_timeout(None);
-    if let Some(e) = relay(client, upstream) {
-        if !is_peer_teardown(&e) {
+    if let Some(e) = relay(client, upstream, IDLE_TIMEOUT) {
+        if e.kind() == ErrorKind::TimedOut {
+            // 정책에 따른 정리이므로 오류 수는 세지 않는다.
+            ctx.say(format!("{}초 동안 데이터가 없어 연결을 닫음", IDLE_TIMEOUT.as_secs()));
+        } else if !is_peer_teardown(&e) {
             ctx.fail(format!("중계 오류: {e}"));
         }
     }
@@ -1020,6 +1175,7 @@ mod tests {
         const N: usize = 50;
         assert!(wait_idle(), "이전 테스트의 연결 처리 스레드가 남아 있다");
         let before = stats();
+        let splits_before = split_count();
 
         let echo = low_listener();
         let up_port = echo.local_addr().unwrap().port();
@@ -1073,9 +1229,14 @@ mod tests {
 
         assert!(wait_idle(), "끝난 뒤에도 연결 처리 스레드가 남아 있다: {}", LIVE.load(Ordering::SeqCst));
         let after = stats();
-        assert_eq!(after.0 - before.0, N as u64, "연결 수");
-        assert_eq!(after.1 - before.1, 0, "분할 수(첫 바이트가 TLS가 아니므로 0이어야 한다)");
-        assert_eq!(after.2 - before.2, 0, "오류 수");
+        assert_eq!(after.connections - before.connections, N as u64, "연결 수");
+        assert_eq!(split_count() - splits_before, 0, "분할 수(첫 바이트가 TLS가 아니므로 0이어야 한다)");
+        assert_eq!(after.failures - before.failures, 0, "오류 수");
+        assert_eq!(after.blocked - before.blocked, 0, "차단 수");
+        // 각 연결이 보낸 요청 바이트와 되돌아온 에코 바이트가 모두 통계에 잡혀야 한다.
+        let sent: u64 = (0..N).map(|i| format!("load {i} ").len() as u64 + 32 * 1024).sum();
+        assert_eq!(after.bytes_up - before.bytes_up, sent, "위로 보낸 바이트");
+        assert_eq!(after.bytes_down - before.bytes_down, sent, "아래로 받은 바이트");
     }
 
     /// 광고 차단을 켜면 CONNECT를 403으로 막고, 호스트를 해석하지도 않는다. 기본 목록의 하위 도메인으로 확인한다.
@@ -1270,6 +1431,191 @@ mod tests {
         assert!(list.is_blocked("ads.example.org", now), "60초를 기다리지 않고 적용돼야 한다");
         assert!(list.is_blocked("x.ads.example.org", now));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 연결된 TCP 쌍을 만든다. (받아들인 쪽, 연결한 쪽)을 돌려준다.
+    fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = low_listener();
+        let addr = listener.local_addr().unwrap();
+        let connected = TcpStream::connect(addr).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        (accepted, connected)
+    }
+
+    /// `relay`를 짧은 유휴 시간으로 별도 스레드에서 돌린다. 결과는 (걸린 시간, 오류)로 받는다.
+    /// 테스트는 상대 쪽 소켓 두 개를 쥐고 있어 중계가 EOF로 끝나지 않게 한다.
+    fn spawn_relay(idle: Duration) -> (Receiver<(Duration, Option<io::Error>)>, TcpStream, TcpStream) {
+        let (client, peer_c) = tcp_pair();
+        let (upstream, peer_u) = tcp_pair();
+        let (tx, rx) = channel();
+        thread::spawn(move || {
+            let t = Instant::now();
+            let r = relay(client, upstream, idle);
+            let _ = tx.send((t.elapsed(), r));
+        });
+        (rx, peer_c, peer_u)
+    }
+
+    #[test]
+    fn connect_failure_follows_io_error_kind() {
+        let kind = |k: ErrorKind| io::Error::new(k, "테스트");
+        assert_eq!(ConnectFailure::from_io(&kind(ErrorKind::TimedOut)), ConnectFailure::Timeout);
+        assert_eq!(ConnectFailure::from_io(&kind(ErrorKind::ConnectionRefused)), ConnectFailure::Refused);
+        assert_eq!(ConnectFailure::from_io(&kind(ErrorKind::ConnectionReset)), ConnectFailure::Reset);
+        assert_eq!(ConnectFailure::from_io(&kind(ErrorKind::ConnectionAborted)), ConnectFailure::Reset);
+        assert_eq!(ConnectFailure::from_io(&kind(ErrorKind::PermissionDenied)), ConnectFailure::Other);
+        assert_eq!(ConnectFailure::Refused.label(), "연결 거부");
+        assert_eq!(ConnectFailure::Dns.label(), "이름 해석 실패");
+    }
+
+    #[test]
+    fn common_kind_needs_one_shared_reason() {
+        use ConnectFailure::*;
+        assert_eq!(common_kind([Refused, Refused].into_iter()), Refused);
+        assert_eq!(common_kind([Refused, Timeout].into_iter()), Other);
+        assert_eq!(common_kind(std::iter::empty::<ConnectFailure>()), Other);
+    }
+
+    /// 닫힌 포트에 연결하면 사유가 '연결 거부'로 분류되고 로그 문구에 그대로 드러난다.
+    #[test]
+    fn refused_port_is_reported_as_refused() {
+        let (tx, _rx) = channel::<String>();
+        let cfg = settings(false);
+        let blocks = no_user_list();
+        let resolver = loopback_resolver();
+        let ctx = Ctx {
+            tag: "test".into(),
+            log: &tx,
+            resolver: &*resolver,
+            settings: &*cfg,
+            blocks: &blocks,
+        };
+        let port = low_port();
+        let (kind, msg) = open_upstream("127.0.0.1", port, &ctx).err().expect("닫힌 포트에 연결됐다");
+        assert_eq!(kind, ConnectFailure::Refused, "{msg}");
+        assert!(msg.starts_with("연결 실패(연결 거부) 127.0.0.1:"), "{msg}");
+    }
+
+    /// 해석기가 실패하면 사유는 `Dns`이고 해석기가 남긴 기록도 함께 담긴다.
+    #[test]
+    fn unresolvable_host_is_reported_as_dns() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let resolver = counting_resolver(calls.clone(), false);
+        let (tx, _rx) = channel::<String>();
+        let cfg = settings(false);
+        let blocks = no_user_list();
+        let ctx = Ctx {
+            tag: "test".into(),
+            log: &tx,
+            resolver: &*resolver,
+            settings: &*cfg,
+            blocks: &blocks,
+        };
+        let (kind, msg) = open_upstream("nowhere.example.test", 443, &ctx).err().expect("해석됐다");
+        assert_eq!(kind, ConnectFailure::Dns, "{msg}");
+        assert!(msg.starts_with("이름 해석 실패 nowhere.example.test: "), "{msg}");
+        assert!(msg.contains("테스트 해석 nowhere.example.test"), "{msg}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// 해석기가 성공했지만 주소를 하나도 주지 않으면 연결을 시도하지 않고 `Dns`로 실패한다.
+    #[test]
+    fn empty_resolver_answer_is_dns_failure() {
+        let resolver: Arc<Resolver> = Arc::new(
+            |_host: &str, _doh: bool, _logs: &mut Vec<String>| -> Result<(Vec<Ipv4Addr>, Source), String> {
+                Ok((Vec::new(), Source::System))
+            },
+        );
+        let (tx, _rx) = channel::<String>();
+        let cfg = settings(false);
+        let blocks = no_user_list();
+        let ctx = Ctx {
+            tag: "test".into(),
+            log: &tx,
+            resolver: &*resolver,
+            settings: &*cfg,
+            blocks: &blocks,
+        };
+        let (kind, msg) = open_upstream("empty.example.test", 443, &ctx).err().expect("주소가 없다");
+        assert_eq!(kind, ConnectFailure::Dns);
+        assert!(msg.contains("주소가 없음 empty.example.test"), "{msg}");
+    }
+
+    #[test]
+    fn activity_left_shrinks_with_idle_and_resets_on_touch() {
+        let act = Activity::new(Duration::from_secs(60));
+        assert!(act.left() > Duration::from_secs(59));
+        act.touch();
+        assert!(act.idle() < Duration::from_secs(1));
+        let short = Activity::new(Duration::from_millis(1));
+        thread::sleep(Duration::from_millis(20));
+        assert!(short.left().is_zero(), "제한을 넘긴 뒤에는 남은 시간이 0이어야 한다");
+    }
+
+    /// 두 방향 모두 조용하면 제한 시간이 지난 뒤 `TimedOut`으로 닫힌다. 상대 소켓은 살아 있다.
+    #[test]
+    fn relay_closes_after_idle_when_both_sides_are_silent() {
+        let _g = serial();
+        let idle = Duration::from_millis(300);
+        let (rx, _peer_c, _peer_u) = spawn_relay(idle);
+        let (elapsed, err) = rx.recv_timeout(Duration::from_secs(10)).expect("유휴 시간 초과로 닫히지 않았다");
+        let err = err.expect("오류 없이 끝났다");
+        assert_eq!(err.kind(), ErrorKind::TimedOut, "{err}");
+        assert!(elapsed + Duration::from_millis(50) >= idle, "제한 시간 전에 닫혔다: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "너무 늦게 닫혔다: {elapsed:?}");
+    }
+
+    /// 업스트림 쪽만 계속 보내면 클라이언트 쪽 읽기는 여러 번 시간이 지나도 연결은 유지된다.
+    #[test]
+    fn relay_stays_open_while_upstream_keeps_sending() {
+        let _g = serial();
+        let idle = Duration::from_millis(600);
+        let (rx, peer_c, mut peer_u) = spawn_relay(idle);
+        for _ in 0..6 {
+            peer_u.write_all(b"chunk").unwrap();
+            thread::sleep(Duration::from_millis(150));
+        }
+        // 900ms가 지났지만 간격이 제한보다 짧아서 아직 열려 있어야 한다.
+        assert!(rx.try_recv().is_err(), "업스트림이 움직이는 동안 닫혔다");
+        // 업스트림을 끊으면 활동이 멈추고, 마지막 데이터 뒤 제한 시간이 지나서 닫힌다.
+        drop(peer_u);
+        let (_, err) = rx.recv_timeout(Duration::from_secs(10)).expect("멈춘 뒤 닫히지 않았다");
+        assert_eq!(err.expect("오류 없이 끝났다").kind(), ErrorKind::TimedOut);
+        drop(peer_c);
+    }
+
+    /// 클라이언트 쪽만 계속 보내는 경우도 같다. 업스트림 쪽 읽기가 시간을 넘겨도 닫히지 않는다.
+    #[test]
+    fn relay_stays_open_while_client_keeps_sending() {
+        let _g = serial();
+        let idle = Duration::from_millis(600);
+        let (rx, mut peer_c, peer_u) = spawn_relay(idle);
+        for _ in 0..6 {
+            peer_c.write_all(b"chunk").unwrap();
+            thread::sleep(Duration::from_millis(150));
+        }
+        assert!(rx.try_recv().is_err(), "클라이언트가 움직이는 동안 닫혔다");
+        drop(peer_c);
+        let (_, err) = rx.recv_timeout(Duration::from_secs(10)).expect("멈춘 뒤 닫히지 않았다");
+        assert_eq!(err.expect("오류 없이 끝났다").kind(), ErrorKind::TimedOut);
+        drop(peer_u);
+    }
+
+    /// 양쪽이 EOF로 끝나면 오류 없이 끝나고, 각 방향으로 보낸 바이트가 통계에 정확히 잡힌다.
+    #[test]
+    fn relay_counts_bytes_each_way_and_ends_on_eof() {
+        let _g = serial();
+        let (rx, mut peer_c, mut peer_u) = spawn_relay(Duration::from_secs(10));
+        let before = stats();
+        peer_c.write_all(&[7u8; 1000]).unwrap();
+        peer_u.write_all(&[9u8; 500]).unwrap();
+        peer_c.shutdown(Shutdown::Write).unwrap();
+        peer_u.shutdown(Shutdown::Write).unwrap();
+        let (_, err) = rx.recv_timeout(Duration::from_secs(10)).expect("EOF로 끝나지 않았다");
+        assert!(err.is_none(), "{err:?}");
+        let after = stats();
+        assert_eq!(after.bytes_up - before.bytes_up, 1000, "위로 보낸 바이트");
+        assert_eq!(after.bytes_down - before.bytes_down, 500, "아래로 받은 바이트");
     }
 
     /// 실제 네트워크 필요. `cargo test -- --ignored`로 실행한다.
