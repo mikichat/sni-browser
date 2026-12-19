@@ -481,6 +481,30 @@ pub const DEFAULT_AD_DOMAINS: &[&str] = &[
     "adroll.com",
     "admob.com",
     "onclickads.net",
+    // 0.11.3 보강: 공개 필터 목록(EasyList)에 있는 팝업·레이어 광고 네트워크 서버 도메인 20개(합계 53개).
+    // 성인 사이트 자체 도메인은 넣지 않았다.
+    // 팝업·팝언더
+    "magsrv.com",
+    "popmyads.com",
+    "clickadu.com",
+    "hilltopads.net",
+    "adcash.com",
+    "ad-maven.com",
+    "adsupply.com",
+    "clickaine.com",
+    "realsrv.com",
+    "exdynsrv.com",
+    "exoclick.com",
+    "tsyndicate.com",
+    // 레이어·네이티브·푸시·디스플레이
+    "adskeeper.com",
+    "pushnami.com",
+    "bidvertiser.com",
+    "zemanta.com",
+    "adyoulike.com",
+    "ligatus.com",
+    "adtechus.com",
+    "lijit.com",
 ];
 
 /// 사용자 차단 목록을 다시 확인하는 간격.
@@ -819,13 +843,41 @@ mod tests {
 
     #[test]
     fn default_list_blocks_ad_hosts_but_not_video_hosts() {
-        assert!((20..=40).contains(&DEFAULT_AD_DOMAINS.len()));
+        assert_eq!(DEFAULT_AD_DOMAINS.len(), 53);
         let now = Instant::now();
         let list = AdBlocklist::new(None, now);
         assert!(list.is_blocked("ad.doubleclick.net", now));
         assert!(list.is_blocked("pagead2.googlesyndication.com", now));
         assert!(!list.is_blocked("www.youtube.com", now));
         assert!(!list.is_blocked("rr3---sn-abc.googlevideo.com", now));
+    }
+
+    /// 0.11.3에 보강한 광고 네트워크 도메인은 하위 도메인까지 막고, 내장 목록을 끄면 적용하지 않는다.
+    #[test]
+    fn new_ad_network_domains_block_subdomains_only_when_builtin_enabled() {
+        let now = Instant::now();
+        let list = AdBlocklist::new(None, now);
+        assert!(DEFAULT_AD_DOMAINS.contains(&"magsrv.com"));
+        // 하위 도메인과 대소문자·끝 점은 정규화해 막는다.
+        assert!(list.is_blocked("a.magsrv.com", now));
+        assert!(list.is_blocked("A.MAGSRV.COM.", now));
+        assert!(list.is_blocked("cdn.popmyads.com", now));
+        assert!(list.is_blocked("delivery.exoclick.com", now));
+        assert!(list.is_blocked("static.adskeeper.com", now));
+        // 이름이 비슷한 다른 도메인은 막지 않는다.
+        assert!(!list.is_blocked("notmagsrv.com", now));
+        assert!(!list.is_blocked("magsrv.com.example.org", now));
+        // 내장 목록은 "광고 도메인 차단"이 꺼지면(builtin=false) 적용하지 않는다.
+        assert!(!list.is_blocked_with("a.magsrv.com", now, false));
+        assert!(!list.is_blocked_with("magsrv.com", now, false));
+        assert!(list.is_blocked_with("a.magsrv.com", now, true));
+        // 기본 목록은 소문자·중복 없음·앞 점 없음이어야 한다.
+        let unique: HashSet<&str> = DEFAULT_AD_DOMAINS.iter().copied().collect();
+        assert_eq!(unique.len(), DEFAULT_AD_DOMAINS.len());
+        for d in DEFAULT_AD_DOMAINS {
+            assert_eq!(*d, d.to_ascii_lowercase().as_str());
+            assert!(!d.is_empty() && !d.starts_with('.'));
+        }
     }
 
     #[test]
