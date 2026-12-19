@@ -27,6 +27,7 @@ mod tabs;
 mod theme;
 mod tls;
 mod webview;
+mod widgets;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
