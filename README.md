@@ -288,7 +288,7 @@ unicorn-https-browser.exe https://example.com/   # 주어진 주소를 연다
 
 ### 제거
 
-Windows 설정 > 앱 > 설치된 앱(또는 제어판 > 프로그램 및 기능)에서 SNI Browser를 고르고 제거한다. 제거할 때 사용자 데이터 삭제 여부를 고를 수 있다. 삭제를 고르면 `%APPDATA%\SNI Browser\`(설정, 북마크, 방문 기록, 기록 파일, 사이트별 설정, 우회 전략 기억, 차단 목록)를 지운다. 제거 후에도 `%LOCALAPPDATA%\UnicornHttpsBrowser\WebView2`(웹뷰 사용자 데이터)는 남을 수 있다. 완전히 지우려면 직접 지운다.
+Windows 설정 > 앱 > 설치된 앱(또는 제어판 > 프로그램 및 기능)에서 SNI Browser를 고르고 제거한다. 제거할 때 사용자 데이터 삭제 여부를 고를 수 있다. 기본 선택은 아니요다. 삭제를 고르면 `%APPDATA%\SNI Browser\`(설정, 북마크, 방문 기록, 기록 파일, 사이트별 설정, 우회 전략 기억, 차단 목록)와 `%LOCALAPPDATA%\UnicornHttpsBrowser\`(웹뷰 사용자 데이터, 쿠키, 로그인 정보) 두 폴더를 모두 지운다. 아니요를 고르면 두 폴더를 그대로 둔다.
 
 ### 직접 빌드
 
@@ -303,9 +303,9 @@ powershell -ExecutionPolicy Bypass -File scripts/build-installer.ps1
 ```
 
 - `<버전>`은 `app/Cargo.toml`의 `version`이다. 지금은 `0.8.0`이다.
-- zip에는 exe와 README.md가 들어간다. LICENSE 파일이 있으면 같이 넣는다.
+- zip에는 exe, README.md, LICENSE, THIRD_PARTY_NOTICES.md가 들어간다.
 - 릴리스 프로필은 `opt-level = 3`, thin LTO, `codegen-units = 1`, 심볼 제거를 쓴다.
-- Windows 빌드에서는 `app/build.rs`가 exe에 아이콘과 버전 정보(제품 이름 SNI Browser)를 넣는다.
+- Windows 빌드에서는 `app/build.rs`가 exe에 아이콘과 버전 정보(제품 이름 SNI Browser, 저작권 Copyright (c) 2026 mikichat)를 넣는다.
 
 ## CLI 옵션
 
@@ -575,3 +575,7 @@ DoH 처리 세부는 다음과 같다.
 
 - 리다이렉트는 최대 5회까지 따라간다. 압축을 요청하지 않고, HTTPS 응답은 8MiB에서 읽기를 멈춘다.
 - 본문은 제목과 텍스트만 추출한다. 이름 엔티티는 `html.rs`의 `named_entity` 목록에 있는 것만 해석하고, 나머지는 원문 그대로 보인다.
+
+## 라이선스
+
+MIT 라이선스로 배포한다. 자세한 내용은 [LICENSE](LICENSE)를 본다.

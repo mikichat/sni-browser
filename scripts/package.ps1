@@ -1,4 +1,4 @@
-﻿# 릴리스 exe를 빌드하고 README와 LICENSE를 묶어 dist/ 아래 배포 zip을 만드는 스크립트
+﻿# 릴리스 exe를 빌드하고 README와 LICENSE, THIRD_PARTY_NOTICES를 묶어 dist/ 아래 배포 zip을 만드는 스크립트
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -33,7 +33,7 @@ $stage = Join-Path ([System.IO.Path]::GetTempPath()) ('sni-package-' + [guid]::N
 New-Item -ItemType Directory -Path $stage | Out-Null
 try {
     Copy-Item $exe (Join-Path $stage "$binName.exe")
-    foreach ($doc in 'README.md', 'LICENSE') {
+    foreach ($doc in 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md') {
         $src = Join-Path $root $doc
         if (Test-Path $src) { Copy-Item $src $stage } else { Write-Host "$doc 이 없어 건너뛴다." }
     }

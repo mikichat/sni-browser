@@ -13,7 +13,8 @@ fn main() {
     let mut res = winresource::WindowsResource::new();
     res.set_icon("assets/app.ico")
         .set("ProductName", "SNI Browser")
-        .set("FileDescription", "SNI Browser");
+        .set("FileDescription", "SNI Browser")
+        .set("LegalCopyright", "Copyright (c) 2026 mikichat");
     res.compile()
         .expect("Windows 리소스(아이콘·버전 정보) 컴파일 실패");
 }

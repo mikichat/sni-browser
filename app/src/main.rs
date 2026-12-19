@@ -2,9 +2,9 @@
 
 //! Simple browser with built-in SNI splitting and encrypted DNS.
 //!
-//! Modelled on the behaviour of the original engine in UnicornHTTPS-core.dll
-//! (see MECHANICS.md). Instead of diverting packets with the WinDivert driver,
-//! this browser splits its own TLS handshake and resolves names over HTTPS.
+//! Modelled on the behaviour of the original engine (see MECHANICS.md).
+//! Instead of diverting packets with the WinDivert driver, this browser splits
+//! its own TLS handshake and resolves names over HTTPS.
 //!
 //! 본문은 WebView2 자식 웹뷰가 맡고, 웹뷰는 앱 안의 로컬 프록시(`proxy.rs`)만 쓴다.
 //! 진단용 텍스트 경로(`fetch`)와 `--selftest`는 그대로 남아 있다.
@@ -2211,7 +2211,8 @@ fn fetch(
         logs.push(format!("{host} → {ip}"));
 
         let request_head = format!(
-            "GET {path} HTTP/1.1\r\nHost: {hostport}\r\nUser-Agent: UnicornHTTPSBrowser/0.1\r\nAccept: text/html,application/xhtml+xml,text/plain\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nHost: {hostport}\r\nUser-Agent: SNIBrowser/{}\r\nAccept: text/html,application/xhtml+xml,text/plain\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+            env!("CARGO_PKG_VERSION")
         );
 
         let raw = if scheme == "https" {

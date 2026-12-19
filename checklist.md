@@ -218,6 +218,20 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 - [x] 검증: `cargo build` 경고 0, `cargo build --examples` 경고 0, `cargo build --release` 경고 0, `cargo test` 425 통과·0 실패·4 무시(1회차에 기존 간헐 실패 `proxy::tests::refused_port_is_reported_as_refused` 1건 발생, 재실행과 verify에서 통과). `scripts/verify.ps1 -Quick` PASS(cargo build 경고 0, examples 경고 0, 테스트 425/0/4, selftest PASS, 프록시 HTTP 200, overlay_check OVERLAY_CHECK_OK; play_check·popup_check는 -Quick으로 생략).
 - [x] 설치 프로그램: `scripts/build-installer.ps1`로 `installer/dist/sni-browser-0.7.2-setup.exe` 생성(4.56MB, 4,779,509바이트, 파일 버전 0.7.2). 설치 실행 금지 지침에 따라 설치 실행은 하지 않았다.
 
+## 라운드 12 — 0.8.0 공개 릴리스 준비 (Haiku 워커 2개 + MCode)
+
+배경: 0.8.0을 첫 공개 GitHub 릴리스로 낼 준비를 한다. 완료 기준: 버전 0.8.0, CHANGELOG·릴리스 노트, 라이선스와 서드파티 고지, readiness 지적 반영, 경고 0·테스트 통과, verify.ps1 -Quick PASS, 0.8.0 설치 프로그램과 SHA256.
+
+- [x] H1 r12-version: 0.8.0 버전 올림(`app/Cargo.toml`, `app/Cargo.lock`, `installer/sni-browser.iss`, README) (`83b2353`, 병합 `f22711a`)
+- [x] H2 r12-changelog: `CHANGELOG.md`(0.1.0~0.8.0)와 `installer/RELEASE_NOTES.md` 초안 (`0ba6ff3`, `7119dea`, 병합 `1c627da`)
+- [x] H3 r12-readiness·r12-verify(읽기 전용): 공개 점검 보고서와 전체 검증 결과를 지휘자가 전달
+- [x] MCode M11 라이선스: 루트 `LICENSE`(MIT, Copyright (c) 2026 mikichat), `app/Cargo.toml`의 `license = "MIT"`, README 라이선스 절, `installer/sni-browser.iss`의 `LicenseFile=..\LICENSE`와 [Files] `LICENSE`·`THIRD_PARTY_NOTICES.md`
+- [x] MCode M11 readiness 반영: iss에 `AppPublisherURL`·`AppSupportURL`·`AppUpdatesURL`(`AppURL`은 Inno Setup 지시어가 아니어서 `AppUpdatesURL`로 대체), `THIRD_PARTY_NOTICES.md`(egui 기본 글꼴 OFL-1.1/UFL-1.0 등 고지 전문과 Rust 의존성 409개 라이선스 요약), `app/Cargo.toml` `description`·`repository`, `build.rs` `LegalCopyright`, `scripts/package.ps1` zip에 세 문서 포함, README 제거 절 정정, CHANGELOG 0.8.0 절 작성
+- [x] MCode M11 저장소 정리: `app/shots/r10-main.png.log`, `app/out.txt`, `app/selftest.log`, `app/shots/now.png`와 `capture/`, `app/MECHANICS.md`, `app/mechanics.json`, `craft.json`, `app/probe_*.rs` 23개를 추적에서 뺐다(`git rm`/`git rm --cached`, 로컬 파일 유지, `.gitignore` 추가). 히스토리 재작성과 git config 변경은 하지 않았다.
+- [x] MCode M11 H4: 진단 요청의 User-Agent를 `SNIBrowser/<버전>`(`env!("CARGO_PKG_VERSION")`)으로 바꿨다. 데이터 폴더 이름 `UnicornHttpsBrowser`는 호환을 위해 유지하고, `main.rs`·`tls.rs` 주석의 원본 DLL 이름을 지웠다.
+- [x] 검증: `cargo build` 경고 0, `cargo build --examples` 경고 0, `cargo test` 425 통과·0 실패·4 무시. `scripts/verify.ps1 -Quick` PASS(cargo build 경고 0, examples 경고 0, 테스트 425/0/4, selftest PASS, 프록시 HTTP 200, overlay_check OVERLAY_CHECK_OK; play_check·popup_check는 -Quick으로 생략).
+- [x] 설치 프로그램: `scripts/build-installer.ps1`로 `installer/dist/sni-browser-0.8.0-setup.exe` 생성(4.56MB, 4,785,824바이트, 파일 버전 0.8.0). `installer/dist/sni-browser-0.8.0-setup.exe.sha256`에 `db27d6ee4d9fedd6e233fe6a4260165e99ee41b16c37a86d3b3d06a98c439a59  sni-browser-0.8.0-setup.exe`를 적고 `installer/RELEASE_NOTES.md`의 SHA256 자리에도 같은 값을 넣었다. 설치 실행은 하지 않았다.
+
 ## 라운드 7 이후
 
 - [ ] 실사용 테스트에서 나온 문제 수정 (라운드마다 추가)

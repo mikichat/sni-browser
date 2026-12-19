@@ -40,12 +40,14 @@ Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 
 
 1. 설정 > 앱 > 설치된 앱에서 SNI Browser를 고르고 제거한다. 제어판 > 프로그램 및 기능에서도 제거할 수 있다. 시작 메뉴의 "SNI 브라우저 제거"를 눌러도 된다.
 2. 제거를 시작하면 사용자 데이터도 지울지 묻는다. 기본 선택은 아니요다.
-   - 예: `%APPDATA%\SNI Browser`(설정, 북마크, 방문 기록, 기록 파일, 사이트별 설정, 우회 전략 기억, 차단 목록)와 `%LOCALAPPDATA%\UnicornHttpsBrowser`(웹 데이터, 쿠키, 로그인 정보)를 지운다.
+   - 예: `%APPDATA%\SNI Browser`(설정, 북마크, 방문 기록, 기록 파일, 사이트별 설정, 우회 전략 기억, 차단 목록)와 `%LOCALAPPDATA%\UnicornHttpsBrowser`(웹 데이터, 쿠키, 로그인 정보) 두 폴더를 모두 지운다.
    - 아니요: 두 폴더를 그대로 둔다.
 
 ## SHA256 확인
 
-받은 설치 파일의 SHA256 값이 릴리스 자산 목록에 적힌 값과 같은지 확인한다. 값이 다르면 설치하지 않는다.
+받은 설치 파일의 SHA256 값이 아래 값과 릴리스 자산 목록에 적힌 값과 같은지 확인한다. 값이 다르면 설치하지 않는다.
+
+- `sni-browser-0.8.0-setup.exe` SHA256: `db27d6ee4d9fedd6e233fe6a4260165e99ee41b16c37a86d3b3d06a98c439a59`
 
 PowerShell에서 다음을 실행한다.
 
@@ -58,3 +60,7 @@ Get-FileHash -Algorithm SHA256 .\sni-browser-0.8.0-setup.exe
 ```bat
 certutil -hashfile sni-browser-0.8.0-setup.exe SHA256
 ```
+
+## 라이선스
+
+SNI Browser는 MIT 라이선스로 배포한다. 설치 폴더에 들어가는 `LICENSE`와 `THIRD_PARTY_NOTICES.md`에서 라이선스 전문과 서드파티 고지를 볼 수 있다.

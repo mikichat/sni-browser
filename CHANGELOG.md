@@ -4,15 +4,24 @@
 
 0.1.0부터 0.7.2까지는 공개 릴리스 없이 개발했다. 공개 GitHub 릴리스는 0.8.0이 처음이다.
 
-## [0.8.0] - 미정
+## [0.8.0] - 2026-12-19
 
 ### 추가됨
 
-- 라운드 12에서 추가한 기능은 병합 뒤 이 절에 적는다.
+- MIT 라이선스(`LICENSE`)와 `THIRD_PARTY_NOTICES.md`(egui 기본 글꼴과 Rust 의존성 고지)를 더했다. 설치 마법사에 라이선스 동의 페이지가 나오고, 설치 폴더와 배포 zip에도 두 파일이 들어간다.
+- `CHANGELOG.md`와 `installer/RELEASE_NOTES.md`를 더했다.
 
 ### 변경됨
 
-- 라운드 12에서 바꾼 동작은 병합 뒤 이 절에 적는다.
+- 버전을 0.8.0으로 올렸다(`app/Cargo.toml`, `app/Cargo.lock`, `installer/sni-browser.iss`, README).
+- 설치 프로그램에 공개 저장소 주소(`AppPublisherURL`, `AppSupportURL`, `AppUpdatesURL`)와 SHA256 안내를 넣었다.
+- `app/Cargo.toml`에 `description`과 `repository`를, exe 버전 정보에 `LegalCopyright`를 넣었다.
+- README 제거 절을 바로잡았다. 제거할 때 데이터 삭제를 고르면 `%APPDATA%\SNI Browser`와 `%LOCALAPPDATA%\UnicornHttpsBrowser` 두 폴더를 모두 지운다.
+
+### 제거됨
+
+- 저장소에 함께 커밋되어 있던 로컬 실행 산출물(`app/shots/r10-main.png.log`, `app/out.txt`, `app/selftest.log`)과 옛 화면 `app/shots/now.png`를 추적에서 뺐다.
+
 
 ## [0.7.2] - 2026-12-19
 

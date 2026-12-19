@@ -2,6 +2,9 @@
 name = "unicorn-https-browser"
 version = "0.8.0"
 edition = "2021"
+license = "MIT"
+description = "SNI 분할 프록시와 DoH를 쓰는 Windows 데스크톱 브라우저"
+repository = "https://github.com/mikichat/sni-browser"
 
 [dependencies]
 eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }

@@ -3,10 +3,9 @@
 //! The interesting part is `handshake`: the TLS ClientHello (the first message
 //! of a TLS connection, which carries the server name in the clear) is written
 //! to the socket in several separate pieces with `TCP_NODELAY`, so the server
-//! name is split across TCP segments. The original engine
-//! (UnicornHTTPS-core.dll) does the same job at the packet level by diverting
-//! the packet with the WinDivert driver; here the browser splits its own
-//! handshake instead.
+//! name is split across TCP segments. The original engine does the same job at
+//! the packet level by diverting the packet with the WinDivert driver; here the
+//! browser splits its own handshake instead.
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};

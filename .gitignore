@@ -3,6 +3,11 @@ app/target/
 
 # 상용 프로그램 분석 자료 (공개 제외)
 investigation.cany/
+capture/
+app/MECHANICS.md
+app/mechanics.json
+craft.json
+app/probe_*.rs
 
 # Craft Anything 대화 기록·로그 (로컬 경로 포함, 공개 제외)
 transcript.json
@@ -13,3 +18,8 @@ inbox/
 pinned/
 .serena/
 dist/
+
+# 로컬 실행 산출물
+*.png.log
+app/out.txt
+app/selftest.log

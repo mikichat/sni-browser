@@ -11,6 +11,10 @@ AppId={{EDC4465C-366A-4702-A7A7-8641F369E787}
 AppName=SNI Browser
 AppVersion={#AppVersion}
 AppPublisher=mikichat
+AppPublisherURL=https://github.com/mikichat/sni-browser
+AppSupportURL=https://github.com/mikichat/sni-browser
+AppUpdatesURL=https://github.com/mikichat/sni-browser
+LicenseFile=..\LICENSE
 DefaultDirName={autopf}\SNI Browser
 DefaultGroupName=SNI Browser
 DisableProgramGroupPage=yes
@@ -83,6 +87,8 @@ Name: "{userappdata}\SNI Browser\logs"
 [Files]
 Source: "{#ExePath}"; DestDir: "{app}"; DestName: "sni-browser.exe"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{cm:SniAppShortcut}"; Filename: "{app}\sni-browser.exe"
