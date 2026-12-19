@@ -27,6 +27,7 @@ mod tabs;
 mod tabstrip;
 mod theme;
 mod tls;
+mod update;
 mod webview;
 mod widgets;
 
