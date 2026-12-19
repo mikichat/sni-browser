@@ -1493,6 +1493,8 @@ fn init_script_with(initial_policy: PopupPolicy, remove_overlays: bool) -> Strin
   var overlayObserver = null;
   // 광고형 id·class 토큰. 단어 경계 단위로만 맞춰 header, download, admin 같은 말이 걸리지 않게 한다.
   var AD_TOKEN = /(^|[^a-z0-9])(ad|ads|advert|banner|popup|promo|msg-im)([^a-z0-9]|$)/i;
+  // 강한 광고 토큰: 광고 네트워크 래퍼나 광고 슬롯 이름. video형 레이어 판정은 이 토큰일 때만 쓴다.
+  var STRONG_AD_TOKEN = /(^|[^a-z0-9])(msg-im|ad-?slot|ad-?unit|adsbygoogle)([^a-z0-9]|$)/i;
   var CONTENT_TAGS = 'img, video, iframe, svg, canvas';
   var TEXT_INPUTS = 'input:not([type]), input[type="text"], input[type="search"], input[type="email"], input[type="password"], input[type="tel"], input[type="url"], input[type="number"], textarea, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]';
 
@@ -1633,6 +1635,13 @@ fn init_script_with(initial_policy: PopupPolicy, remove_overlays: bool) -> Strin
     if (!parts.length) return false;
     return AD_TOKEN.test(parts.join(' '));
   }
+  // 강한 광고 토큰이 요소 자신의 id·class에 있는지 본다.
+  function hasStrongAdToken(el) {
+    try {
+      var cls = el.getAttribute ? el.getAttribute('class') : null;
+      return STRONG_AD_TOKEN.test(String(el.id || '') + ' ' + String(cls || ''));
+    } catch (e) { return false; }
+  }
   function containsBlankFrame(el) {
     try {
       var frames = el.querySelectorAll('iframe');
@@ -1697,9 +1706,48 @@ fn init_script_with(initial_policy: PopupPolicy, remove_overlays: bool) -> Strin
     } catch (e) {}
     return total;
   }
-  // 레이어 광고: 고정 위치, 뷰포트 면적의 60% 미만, srcdoc 또는 about:blank(또는 src 없음) iframe을 품음,
-  // 그리고 (광고형 id·class 토큰 일치 또는 iframe 밖 보이는 텍스트가 20자 미만)일 때만 지운다.
-  // 글자와 버튼이 있는 고정 띠(쿠키 배너, 팝업 메뉴, 안내 띠)는 남긴다.
+  // 레이어 광고의 미디어 광고물: 자기 자신이나 자식에 video, img, canvas, iframe이 있는지 본다.
+  function hasMediaAdChild(el) {
+    try {
+      var t = String(el.tagName || '').toUpperCase();
+      if (t === 'VIDEO' || t === 'IMG' || t === 'CANVAS' || t === 'IFRAME') return true;
+      return !!el.querySelector('video, img, canvas, iframe');
+    } catch (e) { return false; }
+  }
+  // (B) 제외 대상: input·textarea·대화상자(dialog, role=dialog)·텍스트 편집 영역을 품은 요소.
+  function hasInputOrDialog(el) {
+    try {
+      var t = String(el.tagName || '').toUpperCase();
+      if (t === 'INPUT' || t === 'TEXTAREA' || t === 'DIALOG') return true;
+      if (isDialog(el)) return true;
+      if (el.matches && el.matches('[contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]')) return true;
+      if (el.querySelector('input, textarea, dialog')) return true;
+      if (el.querySelector('[contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]')) return true;
+      var roles = el.querySelectorAll('[role]');
+      for (var i = 0; i < roles.length; i++) {
+        if (isDialog(roles[i])) return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+  // (A) 기존 레이어: srcdoc 또는 about:blank(또는 src 없음) iframe을 품고,
+  // 광고형 id·class 토큰이 맞거나 iframe 밖 보이는 텍스트가 20자 미만일 때 지운다. 플레이어 video·입력·대화상자가 있으면 남긴다.
+  function isBlankFrameLayer(el) {
+    if (!containsBlankFrame(el)) return false;
+    if (!(hasAdToken(el) || visibleTextOutsideFrames(el).length < 20)) return false;
+    return !hasProtectedContent(el);
+  }
+  // (B) video형 레이어: 강한 광고 토큰(msg-im, ad-slot, ad-unit, adsbygoogle)이 맞고, 미디어 광고물(video·img·canvas·iframe)을 품고,
+  // 보이는 텍스트가 20자 미만이며, input·textarea·대화상자(role=dialog)가 없을 때 지운다.
+  // 강한 토큰이 없는 고정 미니 플레이어(ad·banner·promo 같은 약한 토큰 포함)는 여기서 걸리지 않는다.
+  function isMediaTokenLayer(el) {
+    if (!hasStrongAdToken(el)) return false;
+    if (!hasMediaAdChild(el)) return false;
+    if (!(visibleTextOutsideFrames(el).length < 20)) return false;
+    return !hasInputOrDialog(el);
+  }
+  // 레이어 광고: 고정 위치, 뷰포트 면적의 60% 미만, 그리고 (A) 기존 조건 또는 (B) video형 조건에 맞을 때 지운다.
+  // 글자와 버튼이 있는 고정 띠(쿠키 배너, 팝업 메뉴, 안내 띠), 토큰 없는 고정 미니 플레이어, 글자가 긴 프로모 배너는 남긴다.
   function isLayer(el) {
     try {
       if (!el || el.nodeType !== 1) return false;
@@ -1714,9 +1762,7 @@ fn init_script_with(initial_policy: PopupPolicy, remove_overlays: bool) -> Strin
       var size = viewportSize();
       if (size.w <= 0 || size.h <= 0) return false;
       if (!(visibleArea(r, size.w, size.h) < size.w * size.h * 0.6)) return false;
-      if (!containsBlankFrame(el)) return false;
-      if (!(hasAdToken(el) || visibleTextOutsideFrames(el).length < 20)) return false;
-      return !hasProtectedContent(el);
+      return isBlankFrameLayer(el) || isMediaTokenLayer(el);
     } catch (e) { return false; }
   }
   function removeCatcher(el) {

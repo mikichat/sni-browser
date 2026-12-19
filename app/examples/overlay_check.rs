@@ -2,7 +2,7 @@
 //
 // 사용법: cargo run --example overlay_check [-- --allow-pending]
 //   시나리오 A(제거 켬): 페이지를 열고 플레이어 Play 버튼의 최상위 문서 좌표에 실제 마우스 메시지를 한 번 보낸다.
-//     기대: 첫 클릭에 재생, 팝업 0, 가림막과 레이어 요소가 DOM에 없음, 헤더·모달 유지,
+//     기대: 첫 클릭에 재생, 팝업 0, 가림막과 레이어 요소(iframe형과 1초 뒤 video가 붙는 video형)가 DOM에 없음, 헤더·모달 유지,
 //           제거 보고에 catcher와 layer가 각각 1개 이상.
 //   시나리오 B(제거 끔, set_remove_overlays(false)): 같은 클릭은 재생되지 않고 팝업이 열리며,
 //     가림막과 레이어가 남고 제거 보고가 없어야 한다. 대조군이다.
@@ -44,7 +44,7 @@ const MEDIA_SECS: u32 = 30;
 /// eframe 창 제목. FindWindowW로 창을 찾을 때 쓴다.
 const WINDOW_TITLE: &str = "overlay check";
 
-/// 최상위 페이지. 헤더(sticky), 플레이어 iframe, 정상 모달, 가림막 두 개(처음부터 있는 것과 1초 뒤 붙는 것), 레이어 광고를 둔다.
+/// 최상위 페이지. 헤더(sticky), 플레이어 iframe, 정상 모달, 가림막 두 개(처음부터 있는 것과 1초 뒤 붙는 것), 레이어 광고 두 개(iframe형과 1초 뒤 video가 붙는 msg-im video형)를 둔다.
 const TOP_HTML: &str = r##"<!DOCTYPE html>
 <html lang="ko"><head><meta charset="utf-8"><title>overlay check</title>
 <style>
@@ -61,10 +61,21 @@ html,body{margin:0;font-family:sans-serif}
 <div id="layer-ad-wrap-q7" style="position:fixed;right:0;bottom:0;width:300px;height:250px;z-index:100;background:#fff">
 <iframe sandbox="allow-scripts" srcdoc='<p>레이어 광고 (sandbox srcdoc)</p>' style="width:300px;height:250px;border:0"></iframe>
 </div>
+<div id="msg-im-container-wrapper-4821" style="position:fixed;left:0;bottom:0;width:300px;height:250px;z-index:100;background:#fff">
+<div id="msg-im-container" style="position:absolute;left:0;top:0;width:300px;height:250px">
+<div id="msg-im-close-button" style="position:absolute;right:4px;top:4px;width:20px;height:20px;z-index:2"></div>
+<div id="msg-im-content" style="position:relative;width:300px;height:250px"></div>
+</div>
+</div>
 <script>
 // 로드 1초 뒤 가림막을 스크립트로 한 번 더 붙인다.
+// 같은 시각에 video형 레이어 광고(msg-im 래퍼) 안에 video·source와 닫기 이미지를 붙인다. 관찰자가 나중에 추가되는 자식에 반응하는지 본다.
 setTimeout(function () {
   document.body.insertAdjacentHTML('beforeend', '<a id="catcher-late" target="_blank" href="#" onclick="window.open(\'/ad\')" style="position:fixed;top:0;left:0;width:100%;height:100%;display:block;z-index:9999999"></a>');
+  var content = document.getElementById('msg-im-content');
+  if (content) content.innerHTML = '<video muted playsinline style="display:block;width:300px;height:250px;background:#000"><source src="/media.wav" type="audio/wav"></video>';
+  var close = document.getElementById('msg-im-close-button');
+  if (close) close.innerHTML = '<img alt="" width="20" height="20" style="display:block;width:20px;height:20px">';
 }, 1000);
 // 플레이어 iframe이 보낸 재생 결과를 최상위 제목으로 옮긴다.
 window.addEventListener('message', function (e) {
@@ -130,7 +141,7 @@ const STATE_JS: &str = r##"(function () {
     + ';hdr=' + (h && h.textContent.indexOf('고정 헤더') >= 0 ? 1 : 0)
     + ';modal=' + (m && m.textContent.indexOf('정상 모달') >= 0 ? 1 : 0)
     + ';catcher=' + document.querySelectorAll('[id^="catcher"]').length
-    + ';layer=' + document.querySelectorAll('[id^="layer-ad-wrap"]').length;
+    + ';layer=' + document.querySelectorAll('[id^="layer-ad-wrap"], [id^="msg-im-container-wrapper"]').length;
 })()"##;
 
 /// 검증 시나리오 한 건. remove는 set_remove_overlays에 넘길 값이다.
@@ -598,8 +609,8 @@ fn off_mismatches(s: &Snapshot, popups: usize, removals: &[OverlayRemoval]) -> V
     if s.catchers == 0 {
         out.push("제거 끔인데 가림막이 없다".to_string());
     }
-    if s.layers == 0 {
-        out.push("제거 끔인데 레이어 광고가 없다".to_string());
+    if s.layers != 2 {
+        out.push(format!("제거 끔인데 레이어 광고가 {}개다(기대 2개: iframe형·video형)", s.layers));
     }
     if !removals.is_empty() {
         out.push(format!("제거 끔인데 제거 보고가 {}건 있다", removals.len()));
