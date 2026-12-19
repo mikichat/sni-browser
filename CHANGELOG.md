@@ -22,7 +22,7 @@
 
 ### 수정됨
 
-- 간헐 실패하던 테스트 `proxy::tests::refused_port_is_reported_as_refused`를 정리했다. 테스트 포트는 동적 포트 범위(49152~65535) 아래에서 실행마다 다른 시작 점으로 고른다. 그래서 발신 연결의 출발 포트나 이전 실행의 TIME_WAIT 연결과 겹치는 일이 줄어든다.
+- 간헐 실패하던 테스트를 정리했다. `proxy::tests::refused_port_is_reported_as_refused`는 다른 프록시 테스트와 직렬로 돌고, 아무도 바인드하지 않는 127.0.0.2의 닫힌 포트로 연결 거부를 확인한다. `proxy::tests::connect_forwards_client_hello_split_after_one_sni_byte`는 루프백 TCP에서 첫 읽기 크기가 합쳐질 수 있어 그 단언을 빼고, `write_pieces`가 분할 구간마다 따로 쓰는지 기록으로 확인하는 테스트(`write_pieces_writes_each_split_range_separately`)를 더했다. `logfile.rs`의 패닉 훅 테스트는 끝나면 원래 훅으로 되돌린다. 전체 `cargo test`를 20회 연속 돌려 모두 통과했다.
 
 ## [0.8.1] - 2026-12-19
 

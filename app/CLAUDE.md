@@ -35,7 +35,7 @@ Windows용 Rust 데스크톱 브라우저다. 본문은 WebView2 자식 웹뷰(w
 - 전략 실험: `cargo run --example dpi_probe -- <인자>`. 인자 형식은 `examples/dpi_probe.rs` 머리 주석을 본다.
 - 회귀 검증: 루트에서 `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1 [-Quick] [-BlockedHost <호스트>]`. `-BlockedHost`를 주면 그 호스트의 TLS 핸드셰이크와 HTTP 상태 코드를 추가로 확인한다.
   - 출력: 주소와 모드마다 `[요약] ... | PLAY_OK 또는 PLAY_FAIL | ...` 줄을 낸다. 마지막 줄은 `RESULT_JSON`이다. 모든 실행이 통과하면 종료 코드 0이다.
-- 테스트: `cargo test`는 427개를 통과하고 4개를 무시한다(0.9.0 버전 올림 뒤, 탭 구현 전에 측정했다. 탭 구현 뒤 다시 잰다). 무시되는 4개는 실제 네트워크가 필요하며 `cargo test -- --ignored`로 실행한다(2026-12-18에 4개 모두 통과).
+- 테스트: `cargo test`는 523개를 통과하고 4개를 무시한다(0.9.0, 탭·IPv6·테스트 정리 뒤). 무시되는 4개는 실제 네트워크가 필요하며 `cargo test -- --ignored`로 실행한다(2026-12-18에 4개 모두 통과).
 
 ## 코드 구조
 

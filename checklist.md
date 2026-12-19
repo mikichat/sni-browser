@@ -247,6 +247,24 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 - [x] 문서 문구: 지휘자 지시에 따라 CHANGELOG·RELEASE_NOTES·README를 "원인 미확정, 시작 직후 최소화 상태를 감지하면 복원하고 진단 기록을 남긴다"로 고쳤다.
 - [x] 검증: `cargo build` 경고 0, `cargo build --examples` 경고 0, `cargo build --release` 경고 0, `cargo test` 427 통과·0 실패·4 무시(첫 회차에 기존 간헐 실패 `proxy::tests::refused_port_is_reported_as_refused` 1건, 재실행 PASS). `scripts/verify.ps1 -Quick` PASS(cargo build 경고 0, examples 경고 0, 테스트 427/0/4, selftest PASS YouTube, 프록시 HTTP 200, overlay_check OVERLAY_CHECK_OK; play_check·popup_check는 -Quick으로 생략).
 - [x] 설치 프로그램: `scripts/build-installer.ps1`로 `installer/dist/sni-browser-0.8.1-setup.exe` 생성(4,789,724바이트, 4.57MB, 파일 버전 0.8.1). `installer/dist/sni-browser-0.8.1-setup.exe.sha256`에 `d871cb0aeec962a3236b4ca3bc0b66e43f1c87eb7ea6b5daa3354cd40c7d24d9  sni-browser-0.8.1-setup.exe`를 적고 `installer/RELEASE_NOTES.md`의 SHA256 자리에도 같은 값을 넣었다. push·태그·릴리스·설치 실행은 하지 않았다.
+## 라운드 14 — 탭 지원·세션 복원·프록시 IPv6 연결·0.9.0 설치 프로그램 (Haiku 워커 5개 + MCode)
+
+배경: 0.9.0에 탭, 세션 복원, 팝업 정책 "새 탭", 프록시 IPv6 연결, 간헐 실패 테스트 정리를 더한다. 완료 기준: 다섯 Haiku r14 브랜치를 `--no-ff`로 병합, main.rs/webview.rs에 탭 UI·세션·단축키·지연 웹뷰·LRU 해제 구현, IPv6 DoH 지연 수정, 경고 0·테스트 전부 통과, verify.ps1 -TimeoutSec 600 전 단계 PASS(popup_check·overlay_check 엄격), README 구현 대조, 0.9.0 설치 프로그램과 SHA256.
+
+- [x] H1 r14-tabs: `app/src/tabs.rs` 탭 목록·활성 탭·닫은 탭 복구 스택(최대 탭 50, 닫은 탭 10) (`8535252`, `130bc2c`, 병합 `e39400b`)
+- [x] H2 r14-session: `app/src/session.rs` `session.json` 저장·불러오기(`about:`·`data:`·빈 주소 제외, 손상 파일 `.bak` 보존) (`075c93a`, 병합 `7157a57`)
+- [x] H3 r14-ipv6: 프록시 업스트림 연결에 간이 happy-eyeballs(IPv4 먼저, 250ms 뒤 반대 계열 병렬, 시도마다 5초, IPv6 로그 `[::1]`), `dns::resolve_addrs_cached` 사용, `::1` 중계·IPv4 거절 뒤 IPv6 폴백 테스트 (`53f1f7f`, 병합 `25b77e6`)
+- [x] H4 r14-docs: 0.9.0 버전 올림과 CHANGELOG·README·RELEASE_NOTES, 구현 대조 목록 23항목 (`545f5ab`, `1090d7d`, 병합 `7de8a8d`)
+- [x] H5 r14-flaky: `proxy::tests::refused_port_is_reported_as_refused`를 직렬 실행 + 127.0.0.2 닫힌 포트로 바꾸고, `connect_forwards_client_hello_split_after_one_sni_byte`의 첫 읽기 크기 단언 제거, 전체 `cargo test` 20회 연속 통과 (`6df35e1`, 병합 `da4ff8a`)
+- [x] MCode M13 구현 (`6d5821b`): main.rs/webview.rs 탭 줄(+ 버튼, 끌어 순서, 가운데 클릭 닫기, 로딩 `◌`, design/toolbar-spec 토큰), 단축키(Ctrl+T·W·Tab·Shift+Tab·Shift+T·1~9, init_script IPC 포함), 웹뷰 지연 생성·`set_visible(false)` 숨김·15개 초과 LRU 해제, 마지막 탭 닫기→빈 새 탭, 닫은 탭 10개, 세션 30초 주기·종료 시 저장과 `restore_session`·명령줄 주소 새 활성 탭, 팝업 정책 `tab`(window.open·target=_blank → 백그라운드 새 탭), egui·사이트별 설정·팝업/가림막 콜백의 활성 탭 뷰 적용, 백그라운드 기록 `[탭 <제목>]` 접두사
+- [x] MCode M13 IPv6 DoH 지연 수정: `dns.rs` `resolve_with`가 A와 AAAA를 `std::thread::scope`로 동시에 질의(`doh_asks_a_and_aaaa_concurrently` 테스트 추가, 기존 순서 단언은 정렬 비교로 변경)
+- [x] MCode M13 후속(`52a93b4`): `write_pieces`를 Write 제네릭으로 바꾸고 분할 구간별 따로 쓰기를 기록으로 확인하는 `write_pieces_writes_each_split_range_separately` 테스트 추가, `logfile.rs` 패닉 훅 테스트가 끝나면 원래 훅으로 복원
+- [x] 대조 목록 23항목 반영: 1 마지막 탭 닫기→빈 새 탭, 2 닫은 탭 10개, 3 init_script 키 목록+UiEvent::Shortcut, 4 Ctrl+n 범위 밖 무시, 5 Shift 예외 일치, 6 탭 줄 위치·+ 버튼 README 기재, 7 가운데 클릭 경로, 8 session.json 항목·경로, 9 restore_session 끔·명령줄 주소 우선순위, 10 settings.json 키로만 문서화, 11 window.open도 새 탭, 12 콤보 "새 탭"·이 사이트 메뉴, 13 play_check/popup_check tab 수용(play_check 옵션 표에 tab), 14~17 프록시가 resolve_addrs_cached·IpAddr 목록·SocketAddr::from 사용, 18 AAAA 테스트 확인, 19~20 flaky 정리·20회 반복, 21 테스트 수 523으로 갱신, 22 SHA256 기입, 23 tabs.rs·session.rs 구조 기재
+- [x] 앱 실행 검증(디버그 exe, 임시 APPDATA·WEBVIEW2): 스크린샷 모드 "세션 복원 없음", 3탭 세션+명령줄 주소 복원과 탭 줄 렌더(shot2.png), 라이브 실행에서 새 탭·탭 전환·닫기·다시 열기·세션 저장 로그와 session.json/settings.json 확인(Alt+F4 정상 종료, 종료 코드 0)
+- [x] IPv6 첫 연결 시간 실측: `--selftest` 4개 호스트 × 4회(총 16회) 구버전(순차 A→AAAA) 중앙값 544ms·평균 549ms, 신버전(동시) 중앙값 534ms·평균 481ms. 네트워크 변동이 커서 차이가 뚜렷하지 않다. 동시 질의는 `doh_asks_a_and_aaaa_concurrently`로 확인(가짜 DoH에서 A가 AAAA 시작을 기다려도 450ms 안에 완료)
+- [x] 검증: `cargo build` 경고 0, `cargo build --examples` 경고 0, `cargo test` 523 통과·0 실패·4 무시. `scripts/verify.ps1 -TimeoutSec 600` 전 단계 PASS(cargo build 경고 0, examples 경고 0, 테스트 523/0/4, selftest PASS YouTube, curl 프록시 HTTP 200, play_check PLAY_OK 재생 시작 1.01초, popup_check 엄격 POPUP_CHECK_OK, overlay_check OVERLAY_CHECK_OK)
+- [x] 설치 프로그램: `scripts/build-installer.ps1`로 `installer/dist/sni-browser-0.9.0-setup.exe` 생성(4.6MB, 4,820,988바이트, 파일 버전 0.9.0). `.sha256`에 `a556ec30071ef7466556490c3371465eb28cc208999678b50adc73166405a52f  sni-browser-0.9.0-setup.exe`를 적고 RELEASE_NOTES SHA256 자리에도 같은 값을 넣었다. push·태그·릴리스·설치 실행은 하지 않았다.
+
 ## 라운드 7 이후
 
 - [ ] 실사용 테스트에서 나온 문제 수정 (라운드마다 추가)

@@ -468,11 +468,11 @@ cargo run --example play_check -- "<url>" --proxy --click "#play-button" --click
 ## 테스트
 
 ```bash
-cargo test                # 427개 통과, 4개 무시
+cargo test                # 523개 통과, 4개 무시
 cargo test -- --ignored   # 실제 네트워크가 필요한 4개 실행, 4개 통과
 ```
 
-간헐 실패하던 `proxy::tests::refused_port_is_reported_as_refused`는 테스트 포트를 `low_listener`로 고치며 정리했다. 동적 포트 범위(49152~65535) 아래의 빈 포트를 고르고, 시작 점을 실행마다 바꾼다. 발신 연결의 출발 포트나 이전 실행의 TIME_WAIT 연결과 겹치는 일을 줄인다.
+간헐 실패하던 두 테스트를 0.9.0에서 정리했다. `proxy::tests::refused_port_is_reported_as_refused`는 다른 테스트와 직렬로 돌고, 아무도 바인드하지 않는 127.0.0.2의 닫힌 포트로 연결해 연결 거부를 확인한다(같은 포트가 다른 리스너에 잡히거나 시간 초과로 끝나지 않게). `proxy::tests::connect_forwards_client_hello_split_after_one_sni_byte`는 루프백 TCP가 두 조각을 한 번에 읽을 수 있어 첫 읽기 크기 대신 `write_pieces`가 조각 구간마다 따로 쓰는지 기록으로 확인한다. 전체 `cargo test`를 20회 연속 돌려 모두 통과했다.
 
 무시되는 네 테스트는 다음과 같다. `dns::tests::real_doh_result_is_cached_with_ttl`(DoH 응답 TTL 캐시), `proxy::tests::real_youtube_handshake_through_proxy`(프록시 경유 YouTube 핸드셰이크), `tls::tests::doh_servers_answer_over_network`(DoH 서버 3곳 질의), `tls::tests::doh_reuses_one_connection_for_ten_hosts`(DoH 연결 재사용).
 
