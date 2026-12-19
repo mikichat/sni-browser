@@ -1301,13 +1301,10 @@ mod tests {
         let mut c = connect_via(proxy_port, &format!("www.example.test:{up_port}"));
         c.write_all(&hello).unwrap();
 
-        let (sizes, got) = upstream.join().unwrap();
+        let (_sizes, got) = upstream.join().unwrap();
         assert_eq!(got, hello, "업스트림이 받은 바이트가 원본과 다르다");
-        assert!(
-            sizes[0] <= sni_at + SNI_HEAD_BYTES,
-            "첫 읽기 {}바이트가 SNI 시작 +1을 넘었다",
-            sizes[0]
-        );
+        // 첫 읽기 크기는 검사하지 않는다. 루프백 TCP는 두 조각을 한 번에 읽을 수 있어 타이밍에 따라 달라진다.
+        // 분할 위치는 아래 로그 요약의 "N번 위치"로 확인한다.
         let summary = wait_log(&rx, "조각");
         assert!(summary.contains(&format!("{sni_at}번 위치")), "{summary}");
     }
@@ -1948,8 +1945,16 @@ mod tests {
     }
 
     /// 닫힌 포트에 연결하면 사유가 '연결 거부'로 분류되고 로그 문구에 그대로 드러난다.
+    /// 127.0.0.2는 이 테스트 말고는 아무도 바인드하지 않아 리스너가 생기지 않는다.
+    /// 127.0.0.1의 낮은 포트는 다른 리스너와 겹쳐 연결이 성공하거나 응답 없이 시간 초과되는 일이 있어 쓰지 않는다.
+    /// 응답이 없으면 다른 포트로 다시 해 본다.
     #[test]
     fn refused_port_is_reported_as_refused() {
+        let _g = serial();
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0) as u64;
         let (tx, _rx) = channel::<String>();
         let cfg = settings(false);
         let blocks = no_user_list();
@@ -1963,10 +1968,20 @@ mod tests {
             strategy: test_strategy(),
             strategy_file: &NO_STRATEGY_FILE,
         };
-        let port = low_port();
-        let (kind, msg) = open_upstream("127.0.0.1", port, &ctx).err().expect("닫힌 포트에 연결됐다");
-        assert_eq!(kind, ConnectFailure::Refused, "{msg}");
-        assert!(msg.starts_with("연결 실패(연결 거부) 127.0.0.1:"), "{msg}");
+        let mut last = String::new();
+        for i in 0..5 {
+            let port = 20_000 + ((seed + i * 7_919) % 20_000) as u16;
+            match open_upstream("127.0.0.2", port, &ctx) {
+                Err((ConnectFailure::Refused, msg)) => {
+                    assert!(msg.starts_with("연결 실패(연결 거부) 127.0.0.2:"), "{msg}");
+                    return;
+                }
+                Err((ConnectFailure::Timeout, msg)) => last = msg,
+                Ok((_, addr, _)) => last = format!("{addr}에 연결됐다"),
+                Err((kind, msg)) => panic!("예상하지 못한 사유 {kind:?}: {msg}"),
+            }
+        }
+        panic!("닫힌 포트에서 연결 거부를 받지 못했다: {last}");
     }
 
     /// 해석기가 실패하면 사유는 `Dns`이고 해석기가 남긴 기록도 함께 담긴다.
