@@ -1,8 +1,5 @@
 //! GitHub 최신 릴리스를 로컬 프록시 경유로 확인하고 설치 파일을 내려받아 SHA256을 검증하는 업데이트 모듈
 
-// main.rs(T2)가 설치 흐름을 연결하기 전까지 새 공개 함수와 내부 도우미를 쓰지 않는다는 경고를 막는다.
-#![allow(dead_code)]
-
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
