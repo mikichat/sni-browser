@@ -167,6 +167,32 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 - **M7 verify.ps1 전 단계 PASS**: cargo build(경고 0), examples(경고 0), test(146/0/4), selftest YouTube, 프록시 HTTP 200, play_check PLAY_OK 재생 시작 1.02초·현재 5.23초, popup_check POPUP_CHECK_OK(84초), overlay_check OVERLAY_CHECK_OK(14.6초).
 - **M7 설치 프로그램**: `installer/dist/sni-browser-0.6.0-setup.exe` (4.45MB, 4,666,425바이트). 설치 실행 금지 지침에 따라 설치 실행은 하지 않았다.
 
+## 라운드 10 — 브라우저 사용성 개선과 배포 (Haiku 워커 13개 + MCode)
+
+배경: 북마크, 방문 기록과 자동완성, 검색어 주소창, 사이트별 설정, 기록 파일, 확대·찾기, 다운로드 목록, 우회 전략 자동 선택, DNS·프록시 개선, 설치 프로그램 개선을 더한다. 완료 기준: 각 모듈 단위 테스트, UI 연결, 경고 0·전체 테스트 통과, verify.ps1 전 단계 PASS, 0.7.0 설치 프로그램 빌드.
+
+- [x] H1 r10-docs: README·app/CLAUDE.md 새 기능 절과 버전 0.7.0 (`0b92f1d`, 병합 `f41e022`)
+- [x] H2 r10-tests: hello·tls 경계값 테스트 보강 (`d97f5f5`, 병합 `6122351`)
+- [x] H3 r10-logfile: `logfile.rs` 기록 파일 회전·패닉 훅 (`23aeccc`, 병합 `af5d283`)
+- [x] H4 r10-history: `history.rs` 방문 기록·자동완성 (`bf78981`, 병합 `d96928c`)
+- [x] H5 r10-downloads: `downloads.rs` (`a9c8a58`, 병합 `9ce75af`)
+- [x] H6 r10-strategy: `strategy.rs` 우회 전략 기억 (`8d46ee2`, 병합 `7362637`)
+- [x] H7 r10-bookmarks: `bookmarks.rs` (`bff3f5c`, 병합 `980db30`)
+- [x] H8 r10-omnibox: `omnibox.rs` (`e4c0108`, 병합 `7ce995f`)
+- [x] H9 r10-pagetools: `page_tools.rs` (`333b7ab`, 병합 `ce05c84`)
+- [x] H10 r10-proxy: `proxy.rs` 통계·유휴 120초·연결 실패 분류 (`d7a2acc`, 병합 `22eec96`)
+- [x] H11 r10-sitesettings: `site_settings.rs` (`bc49005`, 병합 `dca2737`)
+- [x] H12 r10-dns: DoH 경쟁 질의 연결·dns/tls 수정 (`16e4809`, 병합 `cc388be`)
+- [x] H13 r10-installer: 설치 프로그램 0.7.0(제거 데이터 질문, 실행 중 앱 확인, 로그 폴더 바로가기, 버전 일치 검사) (`c1763f0`, 병합 `2424367`)
+- [x] MCode M8: 13개 브랜치 `--no-ff` 병합, `main.rs`·`webview.rs`·`proxy.rs` 연결과 r10-review 반영, 문서 대조 (`fe46afb`)
+
+### 라운드 10 통합 결과 (MCode M8)
+
+- **UI 연결**: 툴바에 ☆/★ 북마크 버튼·배율 표시·"검색:" 콤보·"북마크 N"·"기록 N"·"이 사이트"·"다운로드 N" 메뉴, 주소창 자동완성(↑/↓·Enter), Ctrl+F 찾기 입력줄(즉시 찾기·▲▼·일치 수·Esc 닫기), 하단 패널 머리말 프록시 통계를 붙였다. `drain_engine_events`가 `EngineEvent`를 순서대로 처리하며 LoadStarted·UrlChanged에서 페이지 상태를 비우고 사이트별 설정을 적용한다. 북마크·방문 기록·사이트별 설정·전략·settings.json은 tmp+rename으로 저장하고, `push_log`가 하단 패널과 `logs\sni-browser.log`에 같은 줄을 남기며 `main()`에서 패닉 훅을 심는다.
+- **r10-review 반영**: 가림막은 배경 알파 0·`backdrop-filter` 없음·`a[href]` 범위·z-index 1000 이상·전환 지연 1초로 좁히고 pointerdown 가로채기/합성 click을 삭제했다. 레이어는 blank iframe 필수 + (광고 토큰 또는 iframe 밖 글자 20자 미만)으로 정상 고정 띠·배너를 남긴다. `LoadStarted` 상태 초기화, `blocklist.txt` BOM 디코더 공유, 유휴 120초 양방향 판정, `finish_handshake` 8회 제한 제거, `doh_query` 삭제와 `doh_query_at` 대체, `hello.rs` `find_sni` 범위 검사, IPv6 한계 README 기재를 반영했다.
+- **검증**: `cargo build`·`cargo build --examples` 경고 0, `cargo test` 405 통과·0 실패·4 무시(5회 연속). `overlay_check` `OVERLAY_CHECK_OK`(A: 첫 클릭 재생·가림막 2·레이어 1 제거, B: 유지), `overlay_fp_check` `FP_CHECK_OK`(11/11 유지·제거 보고 0), `popup_check` `POPUP_CHECK_OK`. verify.ps1 전 단계 PASS: selftest YouTube, 프록시 HTTP 200, play_check PLAY_OK 재생 시작 0.99초, popup_check 83.1초, overlay_check 14.4초. 앱 스크린샷 `app/shots/r10-main.png`에서 새 툴바와 통계(연결 7·활성 6·↑20.0 KB ↓2.6 MB·차단 0·실패 0), 임시 APPDATA의 `logs\sni-browser.log`·`strategy.json` 생성을 확인했다.
+- **설치 프로그램**: `installer/dist/sni-browser-0.7.0-setup.exe` (4.55MB, 4,775,711바이트). 설치 실행 금지 지침에 따라 설치 실행은 하지 않았다.
+
 ## 라운드 7 이후
 
 - [ ] 실사용 테스트에서 나온 문제 수정 (라운드마다 추가)
