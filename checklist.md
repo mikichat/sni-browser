@@ -319,6 +319,20 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 - [x] 검증: `cargo build` 경고 0, `cargo build --examples` 경고 0, `cargo test` 687 통과·0 실패·7 무시. `scripts/verify.ps1 -Quick -TimeoutSec 300` 전 단계 PASS(cargo build 경고 0, examples 경고 0, 테스트 687/0/7, selftest PASS YouTube, curl 프록시 HTTP 200, overlay_check OVERLAY_CHECK_OK, play_check·popup_check는 -Quick으로 생략)
 - [x] 설치 프로그램: `scripts/build-installer.ps1`로 `installer/dist/sni-browser-0.11.1-setup.exe` 생성(4.7MB, 4,930,171바이트). `.sha256`에 `6501583b7af6cb02eb0e3d190024d3cf045715d97143b6d079f293428bb53156  sni-browser-0.11.1-setup.exe`를 적고 RELEASE_NOTES SHA256 자리에도 같은 값을 넣었다. push·태그·릴리스·설치 실행은 하지 않았다.
 
+## 라운드 18 — 0.11.1 우클릭 회귀 수정과 0.11.2 설치 프로그램 (Haiku 워커 2개 + MCode)
+
+배경: 0.11.1에서 탭 우클릭 메뉴가 열리지 않던 회귀와 우회 칩 패널 스위치 같은 자리 클릭 문제를 조사 보고로 확인한 실제 원인에 맞게 고치고, 입력 회귀 자동 검사(`input_check`)와 진단 기록을 더해 0.11.2를 낸다. 완료 기준: 창 메시지 가로채기·빠진 클릭 보충 제거(진단 기록은 유지), 오버레이 스크롤바 항상 숨김과 휠 스크롤 유지, 같은 프레임 닫기 회귀 수정과 회귀 테스트, `SNI_INPUT_TRACE=1` 입력·오버레이 기록, `input_check` 정합, 워커 브랜치 `--no-ff` 병합, 경고 0·테스트 통과, verify.ps1 -Quick PASS, 0.11.2 설치 프로그램과 SHA256.
+
+- [x] H1 r18-docs: 0.11.2 버전 올림(`app/Cargo.toml`, `app/Cargo.lock`, `installer/sni-browser.iss`)과 CHANGELOG·RELEASE_NOTES 초안 (`c2dc073`, 병합 `1167de6`)
+- [x] H2 r18-inputcheck: `app/examples/input_check.rs`(PostMessage 배경 클릭 7건: 왼쪽·오른쪽·가운데·더블클릭·드래그·휠·탭 우클릭)와 `scripts/verify.ps1` [9/9] 단계 (`f41b63a`, `371f5ca`, 병합 `f01c039`)
+- [x] r17-samepixel·r18-subclassreview 조사 보고(읽기 전용, 지휘자 전달): 같은 자리 스위치 문제의 실제 원인은 우회 패널 `ScrollArea` 오른쪽 가장자리 스크롤바 띠, 탭 우클릭 회귀의 실제 원인은 r17 "바깥 클릭으로 오버레이 닫기" 블록이 같은 프레임에 들어온 누름·뗌에서 방금 연 메뉴를 닫은 것
+- [x] MCode M17 수정 (`a1c893c`): 0.11.1의 `mouse_clicks` 모듈·`SetWindowSubclass`(`install_mouse_capture`)·`inject_missing_clicks`·`merge_clicks` 테스트 4개 제거. `input_trace_enabled()`(`SNI_INPUT_TRACE=1`)·`pointer_button_kind()`·`input_trace_lines()`가 `raw_input_hook`에서 `입력: <종류> x,y`를 기록 파일에 남김. `update()` 시작에 `overlay_was_open = self.overlay_open() || widgets::any_overlay_open(ctx)`를 잡고, 프레임 시작에 열려 있지 않았거나 `context_menu_rect(ctx)`(egui `BarState`의 `__egui::context_menu` 메뉴 사각형) 안을 누르면 바깥 클릭 닫기를 건너뜀. `overlay_scroll_area(max_height)`로 우회 패널·⋯ 메뉴·북마크 목록·주소창 자동완성 `ScrollArea`에 `scroll_bar_visibility(AlwaysHidden)` 적용(기록 패널은 그대로). 테스트 `context_menu_rect_reports_open_menu_area`·`input_trace_lines_name_each_pointer_event`·`overlay_scroll_regression::right_edge_switch_clicks_twice_and_wheel_still_scrolls` 추가
+- [x] MCode 정합 (`f62c660`): `open_overlay_names`·`trace_overlay_changes`가 `SNI_INPUT_TRACE=1`일 때 `오버레이: 열림 <이름>`/`오버레이: 닫힘 <이름> <이유>`를 기록(이름: 탭 메뉴·더보기 메뉴·우회 패널·북마크 목록·주소창 자동완성·팝업; 이유: 웹뷰 포커스·웹뷰 누름·Escape·전체 화면·바깥 클릭·닫기 등). `input_check.rs`의 종류를 `left-down`/`left-up`/`right-down`/`right-up`/`middle-down`/`middle-up`/`wheel`/`move`로 맞추고 좌표를 논리 egui 포인트로 비교, 탭 우클릭 뒤 0.5초 동안 메뉴 닫힘 줄이 없는지 확인, 단위 테스트 `tab_right_click_expects_right_button_and_kinds_cover_every_input` 추가
+- [x] 문서 문구: CHANGELOG 0.11.2와 RELEASE_NOTES를 실제 원인(같은 프레임 닫기 블록, 패널 오른쪽 스크롤바 띠, 창 메시지 보충 제거, `SNI_INPUT_TRACE`·오버레이 진단, `input_check`)에 맞게 수정
+- [x] 검증: `cargo build` 경고 0, `cargo build --examples` 경고 0, `cargo test` 686 통과·0 실패·7 무시, `cargo test --example input_check` 5 통과. `input_check.exe <release exe>` 6회 연속 `INPUT_CHECK_OK 입력 7 건 모두 기록됨`(종료 코드 0). `scripts/verify.ps1 -Quick -TimeoutSec 300` 전 단계 PASS(cargo build 경고 0, examples 경고 0, 테스트 686/0/7, selftest PASS YouTube, curl 프록시 HTTP 200, overlay_check OVERLAY_CHECK_OK, input_check PASS `INPUT_CHECK_OK 입력 7 건 모두 기록됨`; play_check·popup_check는 -Quick으로 생략)
+- [x] 설치 프로그램: `scripts/build-installer.ps1`로 `installer/dist/sni-browser-0.11.2-setup.exe` 생성(4.7MB, 4,931,702바이트, 파일 버전 0.11.2). `.sha256`에 `86f7c8e96b59e7c106d707ee7aa81950081743bca18d60d8bf25bf184e81762e  sni-browser-0.11.2-setup.exe`를 적고 RELEASE_NOTES SHA256 자리에도 같은 값을 넣었다. push·태그·릴리스·설치 실행은 하지 않았다.
+- [x] 참고: 가운데 클릭 탭 닫기·드래그 순서 바꾸기는 PowerShell PostMessage 실측에서 `WM_MOUSELEAVE`가 뗌 메시지를 버리는 경합으로 로그 확인을 못 했고, 탭 줄 단위 테스트와 `input_check`의 middle-down/up·move·wheel·drag 전달 기록으로 확인했다.
+
 ## 라운드 7 이후
 
 - [ ] 실사용 테스트에서 나온 문제 수정 (라운드마다 추가)
