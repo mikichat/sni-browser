@@ -1,8 +1,10 @@
-# SNI Browser 0.12.0
+# SNI Browser 0.12.1
 
 Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 그리고, 네트워크 연결은 앱 안에서 도는 로컬 프록시(127.0.0.1)가 맡는다. 프록시는 TLS ClientHello의 SNI를 나눠 보내고, 이름은 DNS over HTTPS(DoH)로 해석한다.
 
-이 릴리스는 새 버전을 찾으면 설치 파일을 미리 내려받아 SHA256으로 검증하고, 메뉴에서 누르면 세션을 저장한 뒤 무인 설치와 재실행까지 하는 자동 업데이트를 더한다. 0.11.3의 광고 도메인 목록 보강과 video형 레이어 광고 수정도 들어 있다.
+0.12.1은 앱 아이콘을 새로 만든 릴리스다. 창 제목 표시줄과 작업 표시줄에 eframe 기본 "e" 아이콘이 나오던 것을 고치고, 창·exe·설치 프로그램 아이콘을 툴바 색의 "갈라진 지구" 디자인으로 바꿨다. 0.12.0을 쓰고 있다면 자동 업데이트로 받을 수 있다.
+
+0.12.0은 새 버전을 찾으면 설치 파일을 미리 내려받아 SHA256으로 검증하고, 메뉴에서 누르면 세션을 저장한 뒤 무인 설치와 재실행까지 하는 자동 업데이트를 더한다. 0.11.3의 광고 도메인 목록 보강과 video형 레이어 광고 수정도 들어 있다.
 
 ## 새 기능
 
@@ -32,7 +34,7 @@ Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 
 
 ## 설치 방법
 
-1. `sni-browser-0.12.0-setup.exe`를 실행한다.
+1. `sni-browser-0.12.1-setup.exe`를 실행한다.
 2. 설치 언어를 고른다. 기본은 한국어이고 English도 고를 수 있다.
 3. 설치 위치는 `%LOCALAPPDATA%\Programs\SNI Browser`다. 기본 설치는 현재 사용자만 쓰므로 관리자 권한이 필요 없다.
 4. 바탕 화면 바로가기를 만들지 고른다. 기본값은 체크되어 있다. 시작 메뉴에도 바로가기가 생긴다.
@@ -59,20 +61,20 @@ Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 
 
 ## SHA256 확인
 
-받은 설치 파일의 SHA256 값이 아래 값과 릴리스 자산 목록에 적힌 값과 같은지 확인한다. 값이 다르면 설치하지 않는다. 릴리스 자산에는 `sni-browser-0.12.0-setup.exe`와 같은 해시를 적은 `sni-browser-0.12.0-setup.exe.sha256`을 함께 올린다.
+받은 설치 파일의 SHA256 값이 아래 값과 릴리스 자산 목록에 적힌 값과 같은지 확인한다. 값이 다르면 설치하지 않는다. 릴리스 자산에는 `sni-browser-0.12.1-setup.exe`와 같은 해시를 적은 `sni-browser-0.12.1-setup.exe.sha256`을 함께 올린다.
 
-- `sni-browser-0.12.0-setup.exe` SHA256: `39a146fa39db484e683b94c5ebfdb06b848d67192e4cb36773fac4c8aa01e3df`
+- `sni-browser-0.12.1-setup.exe` SHA256: `cfa0c1ca449faa05816cc292da68f64a5aa4ee9287ad5943260e9a3c98366a50`
 
 PowerShell에서 다음을 실행한다.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\sni-browser-0.12.0-setup.exe
+Get-FileHash -Algorithm SHA256 .\sni-browser-0.12.1-setup.exe
 ```
 
 명령 프롬프트에서는 다음을 실행한다.
 
 ```bat
-certutil -hashfile sni-browser-0.12.0-setup.exe SHA256
+certutil -hashfile sni-browser-0.12.1-setup.exe SHA256
 ```
 
 ## 라이선스
