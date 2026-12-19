@@ -24,6 +24,7 @@ mod session;
 mod site_settings;
 mod strategy;
 mod tabs;
+mod theme;
 mod tls;
 mod webview;
 
