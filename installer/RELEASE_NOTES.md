@@ -57,7 +57,7 @@ Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 
 
 받은 설치 파일의 SHA256 값이 아래 값과 릴리스 자산 목록에 적힌 값과 같은지 확인한다. 값이 다르면 설치하지 않는다.
 
-- `sni-browser-0.11.3-setup.exe` SHA256:
+- `sni-browser-0.11.3-setup.exe` SHA256: `44d88b42bc8099fb3cf7681b9d9a8b861d8dabfd70b27733045d4921469fe0ae`
 
 PowerShell에서 다음을 실행한다.
 
