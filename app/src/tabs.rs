@@ -40,6 +40,7 @@ impl Tabs {
     }
 
     /// 탭을 연다. `after_active`면 활성 탭 바로 뒤, 아니면 목록 끝에 둔다. `background`면 활성 탭을 바꾸지 않는다.
+    /// 일반 탭은 고정 묶음 뒤에 들어가므로 위치가 고정 묶음 안으로 들어가지 않는다.
     /// 목록이 `MAX_TABS`개이면 열지 않고 현재 활성 탭 번호를 돌려준다.
     pub fn open(&mut self, url: &str, background: bool, after_active: bool) -> TabId {
         if self.tabs.len() >= MAX_TABS {
@@ -51,6 +52,7 @@ impl Tabs {
         } else {
             self.tabs.len()
         };
+        let at = at.max(self.pinned_count());
         self.tabs.insert(at, blank_tab(id, url));
         if !background {
             self.active = id;
@@ -78,6 +80,92 @@ impl Tabs {
         Some(self.active)
     }
 
+    /// 번호 목록의 탭을 주어진 순서대로 닫는다. 닫은 탭은 그 순서대로 복구 스택에 쌓인다.
+    /// 활성 탭이 닫히면 `close`와 같은 규칙으로 이웃이 활성이 된다. 번호가 없는 항목은 건너뛴다.
+    /// 하나도 닫지 않았으면 None이고, 닫았으면 마지막으로 정해진 활성 탭 번호를 돌려준다.
+    pub fn close_by_ids(&mut self, ids: &[TabId]) -> Option<TabId> {
+        let mut result = None;
+        for &id in ids {
+            if let Some(active) = self.close(id) {
+                result = Some(active);
+            }
+        }
+        result
+    }
+
+    /// 고정 탭을 뺀 다른 탭을 모두 닫는다. 기준 탭 `id`는 남는다. 활성 탭이 닫히면 `id`가 활성이 된다.
+    /// 닫을 탭이 없거나 `id`가 없으면 None이고 아무것도 바꾸지 않는다.
+    pub fn close_others(&mut self, id: TabId) -> Option<TabId> {
+        self.index_of(id)?;
+        let ids: Vec<TabId> = self
+            .tabs
+            .iter()
+            .filter(|t| t.id != id && !t.pinned)
+            .map(|t| t.id)
+            .collect();
+        self.close_related(id, &ids)
+    }
+
+    /// 기준 탭 `id`보다 오른쪽의 고정이 아닌 탭을 모두 닫는다. 활성 탭 규칙은 `close_others`와 같다.
+    /// 닫을 탭이 없거나 `id`가 없으면 None이고 아무것도 바꾸지 않는다.
+    pub fn close_to_right(&mut self, id: TabId) -> Option<TabId> {
+        let i = self.index_of(id)?;
+        let ids: Vec<TabId> = self.tabs[i + 1..]
+            .iter()
+            .filter(|t| !t.pinned)
+            .map(|t| t.id)
+            .collect();
+        self.close_related(id, &ids)
+    }
+
+    /// 대량 닫기 공통 처리. `keep`은 남기는 기준 탭이고, 활성 탭이 닫히면 `keep`을 활성으로 한다.
+    fn close_related(&mut self, keep: TabId, ids: &[TabId]) -> Option<TabId> {
+        if ids.is_empty() {
+            return None;
+        }
+        if ids.contains(&self.active) {
+            self.active = keep;
+        }
+        self.close_by_ids(ids)
+    }
+
+    /// 탭을 고정한다. 고정 탭은 고정 묶음 끝으로 옮긴다. 이미 고정이면 아무것도 바꾸지 않는다.
+    /// 없는 번호이면 false를 돌려준다.
+    pub fn pin(&mut self, id: TabId) -> bool {
+        self.set_pinned(id, true)
+    }
+
+    /// 고정을 푼다. 풀린 탭은 고정 묶음 바로 뒤, 일반 탭 맨 앞으로 옮긴다. 고정이 아니면 아무것도 바꾸지 않는다.
+    /// 없는 번호이면 false를 돌려준다.
+    pub fn unpin(&mut self, id: TabId) -> bool {
+        self.set_pinned(id, false)
+    }
+
+    /// 번호의 탭을 복제한다. 복제본은 일반 탭이고 원본 바로 뒤(일반 묶음 안)에 새 번호로 넣으며 활성으로 한다.
+    /// 번호가 없거나 목록이 `MAX_TABS`개이면 복제하지 않고 활성 탭 번호를 돌려준다.
+    pub fn duplicate(&mut self, id: TabId) -> TabId {
+        let Some(from) = self.index_of(id) else {
+            return self.active;
+        };
+        if self.tabs.len() >= MAX_TABS {
+            return self.active;
+        }
+        let src = self.tabs[from].clone();
+        let new_id = self.alloc_id();
+        let at = (from + 1).max(self.pinned_count());
+        self.tabs.insert(
+            at,
+            Tab {
+                id: new_id,
+                loading: false,
+                pinned: false,
+                ..src
+            },
+        );
+        self.active = new_id;
+        new_id
+    }
+
     /// 번호의 탭을 활성으로 바꾼다. 없는 번호이면 false를 돌려준다.
     pub fn activate(&mut self, id: TabId) -> bool {
         if self.index_of(id).is_none() {
@@ -101,19 +189,27 @@ impl Tabs {
         self.active = self.tabs[i].id;
     }
 
-    /// 탭을 `to_index` 자리로 옮긴다. 위치는 목록 끝을 넘지 않게 자른다. 활성 탭은 그대로다.
+    /// 탭을 `to_index` 자리로 옮긴다. 위치는 목록 끝을 넘지 않게 자르고, 고정 묶음 경계도 넘지 않게 자른다.
+    /// 고정 탭은 `[0, 고정 수]`, 일반 탭은 `[고정 수, 끝]` 안에서만 움직인다. 활성 탭은 그대로다.
     /// 없는 번호이면 false를 돌려준다.
     pub fn move_tab(&mut self, id: TabId, to_index: usize) -> bool {
         let Some(from) = self.index_of(id) else {
             return false;
         };
+        let pinned = self.tabs[from].pinned;
         let tab = self.tabs.remove(from);
-        let to = to_index.min(self.tabs.len());
-        self.tabs.insert(to, tab);
+        let fixed = self.pinned_count();
+        let (lo, hi) = if pinned {
+            (0, fixed)
+        } else {
+            (fixed, self.tabs.len())
+        };
+        self.tabs.insert(to_index.clamp(lo, hi), tab);
         true
     }
 
     /// 가장 최근에 닫은 탭을 활성 탭 바로 뒤에 새 번호로 다시 열고 활성으로 한다.
+    /// 고정 탭이었으면 고정 묶음 안에, 일반 탭이었으면 일반 묶음 안에 넣는다.
     /// 복구 스택이 비었거나 목록이 `MAX_TABS`개이면 None이고 스택을 건드리지 않는다.
     pub fn reopen_closed(&mut self) -> Option<TabId> {
         if self.closed.is_empty() || self.tabs.len() >= MAX_TABS {
@@ -121,7 +217,13 @@ impl Tabs {
         }
         let old = self.closed.pop()?;
         let id = self.alloc_id();
-        let at = self.active_index() + 1;
+        let fixed = self.pinned_count();
+        let after = self.active_index() + 1;
+        let at = if old.pinned {
+            after.min(fixed)
+        } else {
+            after.max(fixed)
+        };
         self.tabs.insert(
             at,
             Tab {
@@ -182,6 +284,27 @@ impl Tabs {
     /// 탭의 로딩 상태를 바꾼다. 없는 번호이면 false다.
     pub fn set_loading(&mut self, id: TabId, loading: bool) -> bool {
         self.edit(id, |t| t.loading = loading)
+    }
+
+    /// 고정 탭 수. 고정 탭은 항상 목록 앞쪽 `[0, 고정 수)`에 모여 있다.
+    fn pinned_count(&self) -> usize {
+        self.tabs.iter().filter(|t| t.pinned).count()
+    }
+
+    /// 고정 상태를 바꾼다. 빼낸 탭을 남은 탭 기준의 고정 수 자리에 넣는다.
+    /// 고정하면 고정 묶음 끝, 풀면 일반 묶음 맨 앞이 된다. 이미 같은 상태이면 아무것도 바꾸지 않는다.
+    fn set_pinned(&mut self, id: TabId, pinned: bool) -> bool {
+        let Some(from) = self.index_of(id) else {
+            return false;
+        };
+        if self.tabs[from].pinned == pinned {
+            return true;
+        }
+        let mut tab = self.tabs.remove(from);
+        tab.pinned = pinned;
+        let at = self.pinned_count();
+        self.tabs.insert(at, tab);
+        true
     }
 
     fn alloc_id(&mut self) -> TabId {
@@ -666,6 +789,231 @@ mod tests {
         assert_eq!(t.index_of(c), Some(2));
         assert_eq!(t.index_of(999), None);
         assert_eq!(t.iter().count(), t.len());
+    }
+
+    fn pinned_flags(t: &Tabs) -> Vec<bool> {
+        t.iter().map(|x| x.pinned).collect()
+    }
+
+    fn closed_urls(t: &Tabs) -> Vec<&str> {
+        t.closed.iter().map(|x| x.url.as_str()).collect()
+    }
+
+    #[test]
+    fn pin_moves_tab_to_end_of_pinned_group() {
+        let mut t = Tabs::new("a");
+        t.open("b", true, false);
+        let c = t.open("c", true, false);
+        assert!(t.pin(c));
+        assert_eq!(urls(&t), vec!["c", "a", "b"]);
+        let b = t.iter().nth(2).unwrap().id;
+        assert!(t.pin(b));
+        assert_eq!(urls(&t), vec!["c", "b", "a"]);
+        assert_eq!(pinned_flags(&t), vec![true, true, false]);
+    }
+
+    #[test]
+    fn pin_keeps_active_and_unknown_is_false() {
+        let mut t = Tabs::new("a");
+        let a = t.active_id();
+        t.open("b", true, false);
+        assert!(t.pin(a));
+        assert_eq!(t.active_id(), a);
+        assert!(!t.pin(999));
+        assert!(!t.unpin(999));
+    }
+
+    #[test]
+    fn unpin_moves_tab_to_front_of_normal_group() {
+        let mut t = Tabs::new("a");
+        let a = t.active_id();
+        let b = t.open("b", true, false);
+        let c = t.open("c", true, false);
+        t.pin(a);
+        t.pin(b);
+        assert_eq!(urls(&t), vec!["a", "b", "c"]);
+        assert!(t.unpin(a));
+        assert_eq!(urls(&t), vec!["b", "a", "c"]);
+        assert_eq!(pinned_flags(&t), vec![true, false, false]);
+        // 이미 일반 탭인 것을 풀어도 바뀌지 않고 성공이다.
+        assert!(t.unpin(c));
+        assert_eq!(urls(&t), vec!["b", "a", "c"]);
+    }
+
+    #[test]
+    fn move_tab_cannot_cross_pinned_boundary() {
+        let mut t = Tabs::new("p");
+        let p = t.active_id();
+        t.pin(p);
+        let b = t.open("b", true, false);
+        t.open("a", true, false);
+        // 일반 탭을 고정 칸으로 옮기면 일반 묶음 맨 앞에서 멈춘다.
+        assert!(t.move_tab(b, 0));
+        assert_eq!(urls(&t), vec!["p", "b", "a"]);
+        // 고정 탭을 뒤로 옮기면 고정 묶음 끝에서 멈춘다.
+        assert!(t.move_tab(p, 2));
+        assert_eq!(urls(&t), vec!["p", "b", "a"]);
+        assert_eq!(pinned_flags(&t), vec![true, false, false]);
+    }
+
+    #[test]
+    fn open_after_active_stays_out_of_pinned_group() {
+        let mut t = Tabs::new("a");
+        let a = t.active_id();
+        let b = t.open("b", true, false);
+        t.open("c", true, false);
+        t.pin(a);
+        t.pin(b);
+        t.open("x", true, true);
+        assert_eq!(urls(&t), vec!["a", "b", "x", "c"]);
+        assert_eq!(pinned_flags(&t), vec![true, true, false, false]);
+    }
+
+    #[test]
+    fn reopen_pinned_tab_returns_it_to_pinned_group() {
+        let mut t = Tabs::new("a");
+        let a = t.active_id();
+        t.pin(a);
+        t.open("b", true, false);
+        t.open("c", false, false);
+        assert_eq!(t.close(a), Some(t.active_id()));
+        assert_eq!(urls(&t), vec!["b", "c"]);
+        t.reopen_closed();
+        assert_eq!(urls(&t), vec!["a", "b", "c"]);
+        assert!(t.iter().next().unwrap().pinned);
+    }
+
+    #[test]
+    fn duplicate_inserts_copy_after_source_and_activates_it() {
+        let mut t = Tabs::new("https://a.example/");
+        let a = t.active_id();
+        t.set_title(a, "A");
+        t.open("https://b.example/", true, false);
+        let copy = t.duplicate(a);
+        assert_ne!(copy, a);
+        assert_eq!(
+            urls(&t),
+            vec!["https://a.example/", "https://a.example/", "https://b.example/"]
+        );
+        assert_eq!(t.get(copy).unwrap().title, "A");
+        assert_eq!(t.active_id(), copy);
+        assert!(!t.get(copy).unwrap().pinned);
+    }
+
+    #[test]
+    fn duplicate_of_pinned_tab_is_unpinned_copy_after_group() {
+        let mut t = Tabs::new("a");
+        let a = t.active_id();
+        t.pin(a);
+        t.open("b", true, false);
+        let copy = t.duplicate(a);
+        assert_eq!(urls(&t), vec!["a", "a", "b"]);
+        assert_eq!(pinned_flags(&t), vec![true, false, false]);
+        assert_eq!(t.active_id(), copy);
+    }
+
+    #[test]
+    fn duplicate_unknown_or_at_limit_changes_nothing() {
+        let mut t = Tabs::new("0");
+        let active = t.active_id();
+        assert_eq!(t.duplicate(999), active);
+        assert_eq!(t.len(), 1);
+        for i in 1..MAX_TABS {
+            t.open(&i.to_string(), true, false);
+        }
+        assert_eq!(t.duplicate(active), active);
+        assert_eq!(t.len(), MAX_TABS);
+    }
+
+    #[test]
+    fn close_others_keeps_pinned_and_target_and_stacks_in_order() {
+        let mut t = Tabs::new("p");
+        let p = t.active_id();
+        t.pin(p);
+        let a = t.open("a", true, false);
+        t.open("b", true, false);
+        t.open("c", false, false);
+        assert_eq!(t.close_others(a), Some(a));
+        assert_eq!(urls(&t), vec!["p", "a"]);
+        assert_eq!(t.active_id(), a);
+        assert_eq!(closed_urls(&t), vec!["b", "c"]);
+    }
+
+    #[test]
+    fn close_others_returns_none_when_only_pinned_or_target_remain() {
+        let mut t = Tabs::new("p");
+        let p = t.active_id();
+        t.pin(p);
+        let a = t.open("a", true, false);
+        assert_eq!(t.close_others(a), None);
+        assert_eq!(t.close_others(999), None);
+        assert_eq!(urls(&t), vec!["p", "a"]);
+    }
+
+    #[test]
+    fn close_to_right_closes_unpinned_right_side_only() {
+        let mut t = Tabs::new("a");
+        let b = t.open("b", true, false);
+        t.open("c", true, false);
+        t.open("d", false, false);
+        assert_eq!(t.close_to_right(b), Some(b));
+        assert_eq!(urls(&t), vec!["a", "b"]);
+        assert_eq!(t.active_id(), b);
+        assert_eq!(closed_urls(&t), vec!["c", "d"]);
+    }
+
+    #[test]
+    fn close_to_right_of_pinned_tab_keeps_other_pinned_tabs() {
+        let mut t = Tabs::new("p1");
+        let p1 = t.active_id();
+        t.pin(p1);
+        let p2 = t.open("p2", true, false);
+        t.pin(p2);
+        t.open("x", true, false);
+        assert_eq!(t.close_to_right(p1), Some(p1));
+        assert_eq!(urls(&t), vec!["p1", "p2"]);
+    }
+
+    #[test]
+    fn close_to_right_keeps_active_when_active_is_left() {
+        let mut t = Tabs::new("a");
+        let a = t.active_id();
+        let b = t.open("b", true, false);
+        t.open("c", true, false);
+        assert_eq!(t.close_to_right(b), Some(a));
+        assert_eq!(t.active_id(), a);
+        assert_eq!(urls(&t), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn close_by_ids_pushes_in_given_order_and_ignores_unknown() {
+        let mut t = Tabs::new("a");
+        let a = t.active_id();
+        let b = t.open("b", true, false);
+        let c = t.open("c", true, false);
+        assert_eq!(t.close_by_ids(&[c, a, 999]), Some(b));
+        assert_eq!(urls(&t), vec!["b"]);
+        assert_eq!(closed_urls(&t), vec!["c", "a"]);
+    }
+
+    #[test]
+    fn close_by_ids_nothing_closed_is_none() {
+        let mut t = Tabs::new("a");
+        assert_eq!(t.close_by_ids(&[]), None);
+        assert_eq!(t.close_by_ids(&[999]), None);
+        assert_eq!(t.len(), 1);
+    }
+
+    #[test]
+    fn close_by_ids_all_tabs_leaves_blank_tab() {
+        let mut t = Tabs::new("a");
+        let a = t.active_id();
+        let b = t.open("b", true, false);
+        let result = t.close_by_ids(&[a, b]);
+        assert_eq!(t.len(), 1);
+        assert_eq!(result, Some(t.active_id()));
+        assert_eq!(t.active().url, "");
+        assert_eq!(closed_urls(&t), vec!["a", "b"]);
     }
 
     #[test]
