@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use crate::theme::color;
 use egui::{
-    Align, FontId, Frame, Id, Key, Layout, Margin, Painter, Pos2, Rect, Response, RichText, Sense,
-    Stroke, Ui, Vec2,
+    Align, Event, FontId, Frame, Id, Key, Layout, Margin, Painter, PointerButton, Pos2, Rect,
+    Response, RichText, Sense, Stroke, Ui, Vec2,
 };
 
 const CHIP_H: f32 = 24.0;
@@ -77,12 +77,15 @@ pub fn bypass_chip(
     response
 }
 
-/// 30×16 알약 스위치. 클릭하거나 포커스 상태에서 Space, Enter를 누르면 뒤집고 `changed()`가 true가 된다.
+/// 30×16 알약 스위치. 누를 때마다 뒤집고, 값이 달라졌으면 `changed()`가 true가 된다.
 pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> Response {
     let (rect, mut response) =
         ui.allocate_exact_size(Vec2::new(SWITCH_W, SWITCH_H), Sense::click());
-    if activated(ui, &response) {
+    let before = *on;
+    for _ in 0..activations(ui, &response) {
         *on = !*on;
+    }
+    if *on != before {
         response.mark_changed();
     }
     let (track, knob, knob_x) = if *on {
@@ -191,11 +194,45 @@ fn focus_ring(painter: &Painter, rect: Rect, rounding: f32, response: &Response)
     }
 }
 
-/// 클릭했거나, 포커스 상태에서 Space 또는 Enter를 눌렀으면 true.
-fn activated(ui: &Ui, response: &Response) -> bool {
-    response.clicked()
-        || (response.has_focus()
-            && ui.input(|i| i.key_pressed(Key::Space) || i.key_pressed(Key::Enter)))
+/// 이번 프레임에 일어난 뒤집기 요청 수.
+/// egui의 `clicked()`는 프레임당 한 번만 참이라, 프레임 처리가 밀려 두 번 클릭이 한 프레임에 들어오면
+/// 두 번째 클릭이 사라진다. 그래서 `clicked()`가 참인 프레임에서 사각형 안의 누름·뗌 쌍을 직접 센다.
+/// 포커스 상태의 Space 또는 Enter는 한 번으로 친다.
+fn activations(ui: &Ui, response: &Response) -> usize {
+    let key = response.has_focus()
+        && ui.input(|i| i.key_pressed(Key::Space) || i.key_pressed(Key::Enter));
+    let clicks = if response.clicked() {
+        click_pairs_in(ui, response.rect).max(1)
+    } else {
+        0
+    };
+    clicks + usize::from(key)
+}
+
+/// 이번 프레임에서 `rect` 안에서 누르고 `rect` 안에서 뗀 주 버튼 쌍의 수.
+fn click_pairs_in(ui: &Ui, rect: Rect) -> usize {
+    ui.input(|i| {
+        let mut pressed_inside = false;
+        let mut pairs = 0;
+        for event in &i.events {
+            if let Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                ..
+            } = event
+            {
+                let inside = rect.contains(*pos);
+                if *pressed {
+                    pressed_inside = inside;
+                } else if pressed_inside && inside {
+                    pairs += 1;
+                    pressed_inside = false;
+                }
+            }
+        }
+        pairs
+    })
 }
 
 /// 우회 칩 깜박임 상태를 `Id`별로 기억한다. 실패가 새로 생긴 순간의 시각을 저장한다.
@@ -424,5 +461,135 @@ mod tests {
     fn zoom_label_shows_other_levels() {
         assert_eq!(zoom_label(125), Some("125%".to_string()));
         assert_eq!(zoom_label(50), Some("50%".to_string()));
+    }
+
+    mod switch_click {
+        use super::*;
+        use egui::{Context, Modifiers, RawInput};
+
+        /// 헤드리스 프레임 한 번을 주어진 시각과 입력으로 돌리고, 스위치 사각형을 돌려준다.
+        fn run_frame(ctx: &Context, time: f64, events: Vec<Event>, on: &mut bool) -> Rect {
+            let mut rect = Rect::NOTHING;
+            let input = RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rect = toggle_switch(ui, on).rect;
+                });
+            });
+            rect
+        }
+
+        fn press(pos: Pos2, pressed: bool) -> Event {
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }
+        }
+
+        /// 한 프레임에 누르고, 0.05초 뒤 다음 프레임에 뗀다.
+        fn click_at(ctx: &Context, time: f64, pos: Pos2, on: &mut bool) {
+            run_frame(ctx, time, vec![press(pos, true)], on);
+            run_frame(ctx, time + 0.05, vec![press(pos, false)], on);
+        }
+
+        #[test]
+        fn two_clicks_0_1s_apart_toggle_twice() {
+            let ctx = Context::default();
+            let mut on = false;
+            let pos = run_frame(&ctx, 0.0, vec![], &mut on).center();
+            run_frame(&ctx, 0.5, vec![Event::PointerMoved(pos)], &mut on);
+
+            click_at(&ctx, 1.0, pos, &mut on);
+            assert!(on, "첫 클릭에서 켜져야 한다");
+
+            click_at(&ctx, 1.15, pos, &mut on);
+            assert!(!on, "0.1초 뒤 두 번째 클릭에서 꺼져야 한다");
+        }
+
+        #[test]
+        fn two_clicks_in_one_frame_toggle_twice() {
+            let ctx = Context::default();
+            let mut on = false;
+            let pos = run_frame(&ctx, 0.0, vec![], &mut on).center();
+            run_frame(&ctx, 0.5, vec![Event::PointerMoved(pos)], &mut on);
+
+            // 프레임 처리가 밀려 두 번의 누름·뗌이 한 프레임에 같이 들어온 경우.
+            run_frame(
+                &ctx,
+                1.0,
+                vec![
+                    press(pos, true),
+                    press(pos, false),
+                    press(pos, true),
+                    press(pos, false),
+                ],
+                &mut on,
+            );
+            assert!(!on, "한 프레임에 들어온 두 번 클릭은 두 번 토글되어야 한다");
+        }
+
+        /// 앱 우회 패널과 같은 구조(Area → 팝업 틀 → ScrollArea → 가로 행)에 스위치를 놓는다.
+        fn run_panel_frame(ctx: &Context, time: f64, events: Vec<Event>, on: &mut bool) -> Rect {
+            let mut rect = Rect::NOTHING;
+            let input = RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::Area::new(egui::Id::new("test_panel"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(Pos2::new(10.0, 10.0))
+                    .show(ctx, |ui| {
+                        egui::Frame::popup(ui.style())
+                            .inner_margin(egui::Margin::same(11.0))
+                            .show(ui, |ui| {
+                                ui.set_width(300.0);
+                                egui::ScrollArea::vertical()
+                                    .max_height(200.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.label("암호화 DNS");
+                                                ui.label(if *on { "켬" } else { "끔" });
+                                            });
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| rect = toggle_switch(ui, on).rect,
+                                            );
+                                        });
+                                    });
+                            });
+                    });
+            });
+            rect
+        }
+
+        #[test]
+        fn two_clicks_inside_scroll_panel_toggle_twice() {
+            let ctx = Context::default();
+            let mut on = false;
+            // 첫 프레임은 Area 크기가 아직 정해지지 않아 사각형이 한 번 움직이므로 두 번 그린 뒤 잡는다.
+            run_panel_frame(&ctx, 0.0, vec![], &mut on);
+            let pos = run_panel_frame(&ctx, 0.1, vec![], &mut on).center();
+            run_panel_frame(&ctx, 0.5, vec![Event::PointerMoved(pos)], &mut on);
+
+            run_panel_frame(&ctx, 1.0, vec![press(pos, true)], &mut on);
+            run_panel_frame(&ctx, 1.05, vec![press(pos, false)], &mut on);
+            assert!(on, "첫 클릭에서 켜져야 한다");
+
+            run_panel_frame(&ctx, 1.15, vec![press(pos, true)], &mut on);
+            run_panel_frame(&ctx, 1.2, vec![press(pos, false)], &mut on);
+            assert!(!on, "패널 안에서 0.1초 뒤 두 번째 클릭에서 꺼져야 한다");
+        }
     }
 }
