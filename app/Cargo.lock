@@ -3111,12 +3111,13 @@ checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 
 [[package]]
 name = "unicorn-https-browser"
-version = "0.11.3"
+version = "0.12.0"
 dependencies = [
  "eframe",
  "egui",
  "encoding_rs",
  "image",
+ "ring",
  "rustls",
  "webpki-roots 0.26.11",
  "windows",
