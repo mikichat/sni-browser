@@ -26,7 +26,7 @@ pub const SNI_HEAD_BYTES: usize = 1;
 pub const CHUNK: usize = 64;
 
 /// DoH 서버는 1.1.1.1, 1.0.0.1, 8.8.8.8 순서로 시도한다. 서버 이름을 IP로 검증하므로 인증서에 IP SAN이 있어야 한다.
-const DOH_SERVERS: [Ipv4Addr; 3] = [
+pub(crate) const DOH_SERVERS: [Ipv4Addr; 3] = [
     Ipv4Addr::new(1, 1, 1, 1),
     Ipv4Addr::new(1, 0, 0, 1),
     Ipv4Addr::new(8, 8, 8, 8),
@@ -585,7 +585,7 @@ fn doh_exchange(conn: &mut ClientConnection, stream: &mut TcpStream, host: &str,
 
 /// One DoH request to a single server. The connection is not split.
 /// 풀의 연결을 먼저 쓰고, 실패하면 새 연결로 한 번 다시 한다. 그래도 실패하면 Err다. 다음 서버로 넘기는 일은 호출하는 쪽이 한다.
-fn doh_query_at(cfg: &Arc<ClientConfig>, ip: Ipv4Addr, query: &[u8], logs: &mut Vec<String>) -> Result<Vec<u8>, String> {
+pub(crate) fn doh_query_at(cfg: &Arc<ClientConfig>, ip: Ipv4Addr, query: &[u8], logs: &mut Vec<String>) -> Result<Vec<u8>, String> {
     let host = ip.to_string();
     let req = doh_request(&host, query);
     if let Some(mut pooled) = pool_take(ip) {
