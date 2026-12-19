@@ -4,6 +4,23 @@
 
 0.1.0부터 0.7.2까지는 공개 릴리스 없이 개발했다. 공개 GitHub 릴리스는 0.8.0이 처음이다.
 
+## [0.12.0] - 2026-12-20
+
+### 추가됨
+
+- 자동 업데이트를 더했다. 새 버전을 찾으면 릴리스 자산 `sni-browser-<버전>-setup.exe`를 백그라운드에서 `%LOCALAPPDATA%\SNI Browser\update\`에 스트리밍으로 내려받고, 그 자산의 GitHub API `digest`(`sha256:<64 hex>`)와 받은 바이트의 SHA256을 비교해 검증한다. 검증이 끝나면 ⋯ 메뉴 맨 위에 "업데이트 0.x.y 설치하고 다시 시작" 항목을 보인다. 누르면 세션을 저장하고 설치 프로그램을 무인 인자(`/VERYSILENT`, `/SUPPRESSMSGBOXES`, `/NORESTART`, `/RELAUNCH=1`)로 실행한 뒤 앱을 닫는다. 설치 프로그램은 설치가 끝나면 앱을 다시 실행한다.
+- 내려받기는 `https`만 쓰고 호스트를 `github.com`(경로가 `/releases/download/`로 시작할 때만)과 GitHub 자산 호스트(`objects.githubusercontent.com`, `release-assets.githubusercontent.com`)로 제한한다. 리다이렉트는 최대 5회까지 각 단계를 다시 검사하며 따라가고, 로컬 프록시를 거쳐도 TLS 인증서 검증은 그대로 한다. `Content-Length`가 있는 응답만 받고 64 MiB를 넘거나 받은 바이트 수가 `Content-Length`와 다르면 실패로 처리한다.
+- 환경변수 `SNI_UPDATE_TEST_CURRENT`(예: `0.1.0`)를 주면 현재 버전을 그 값으로 보고 하루 1회 간격을 무시하고 확인한다. 해시·호스트·크기 검사는 이 값과 상관없이 그대로 한다.
+
+### 변경됨
+
+- 새 버전이 있지만 자산 이름이 태그 버전과 정확히 맞지 않거나 `digest`가 없거나 다운로드·검증에 실패하면 자동 설치하지 않고 기존처럼 "업데이트 0.x.y 받기" 항목으로 릴리스 페이지를 새 탭에서 연다.
+- 설치 프로그램(`installer/sni-browser.iss`)이 `/RELAUNCH=1`을 받으면 `[Run]`의 재실행 항목을 `skipifsilent`·`postinstall` 없이 실행해 `/VERYSILENT` 설치에서도 앱을 다시 실행한다. 대화형 설치는 기존처럼 마침 화면의 "지금 실행" 체크 항목을 쓰며, `/RELAUNCH=1`이면 두 항목이 겹쳐 실행되지 않는다.
+- 무인 설치의 `PrepareToInstall`에서 실행 중인 `sni-browser.exe`가 끝나기를 500ms 간격으로 최대 15초 기다리고, 그래도 실행 중이면 오류 문자열을 돌려 설치를 멈춘다. 대화형 설치 동작은 바꾸지 않았다.
+- 버전을 0.12.0으로 올렸다(`app/Cargo.toml`, `app/Cargo.lock`, `installer/sni-browser.iss`).
+- README의 업데이트 확인 절을 자동 업데이트(내려받기, SHA256 검증, "설치하고 다시 시작", 설정으로 끄기, 테스트용 `SNI_UPDATE_TEST_CURRENT`)에 맞게 고치고 `installer/RELEASE_NOTES.md`를 0.12.0으로 바꿨다.
+- 릴리스 자산에는 `sni-browser-<버전>-setup.exe`와 그 SHA256을 적은 `sni-browser-<버전>-setup.exe.sha256`을 함께 올린다.
+
 ## [0.11.3] - 2026-12-19
 
 ### 추가됨
