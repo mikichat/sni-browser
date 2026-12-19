@@ -265,6 +265,27 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 - [x] 검증: `cargo build` 경고 0, `cargo build --examples` 경고 0, `cargo test` 523 통과·0 실패·4 무시. `scripts/verify.ps1 -TimeoutSec 600` 전 단계 PASS(cargo build 경고 0, examples 경고 0, 테스트 523/0/4, selftest PASS YouTube, curl 프록시 HTTP 200, play_check PLAY_OK 재생 시작 1.01초, popup_check 엄격 POPUP_CHECK_OK, overlay_check OVERLAY_CHECK_OK)
 - [x] 설치 프로그램: `scripts/build-installer.ps1`로 `installer/dist/sni-browser-0.9.0-setup.exe` 생성(4.6MB, 4,820,988바이트, 파일 버전 0.9.0). `.sha256`에 `a556ec30071ef7466556490c3371465eb28cc208999678b50adc73166405a52f  sni-browser-0.9.0-setup.exe`를 적고 RELEASE_NOTES SHA256 자리에도 같은 값을 넣었다. push·태그·릴리스·설치 실행은 하지 않았다.
 
+## 라운드 15 — 상단 메뉴 재설계와 0.10.0 설치 프로그램 (Haiku 워커 5개 + MCode)
+
+배경: 0.10.0에 `docs/design/toolbar.md` 명세(끝의 지휘자 결정 포함)대로 상단 메뉴를 탭 줄(36px)·탐색 줄(44px) 두 줄로 재설계하고, 체크박스 줄·팝업/검색 콤보·"이 사이트" 버튼을 없애 기능을 우회 칩 패널과 ⋯ 메뉴로 옮긴다. 완료 기준: r15 브랜치 다섯 개 `--no-ff` 병합, theme/widgets/tabstrip의 임시 allow 제거와 색·아이콘 통합, 오버레이 동안 웹뷰 숨김·시작 창 복원·단축키 유지, 720px 최소 폭에서 탐색 줄 안 넘침, 한국어 툴팁, 경고 0·테스트 통과, verify.ps1 -TimeoutSec 600 전 단계 PASS, 스크린샷 3장, 0.10.0 설치 프로그램과 SHA256.
+
+- [x] Haiku r15 브랜치 `--no-ff` 병합: r15-theme(`05fc042`), r15-widgets(`8c052b5`), r15-tabstrip(`9d736ed`), r15-gallery(`9605995`), r15-designdocs(`c5fd200`)
+- [x] `theme.rs`: 임시 `#![allow(dead_code)]` 제거, CHIP·OFF·KNOB_ON·KNOB_OFF 색 추가, `Icon::Minus` 추가와 아이콘 테스트 12개
+- [x] `widgets.rs`: 임시 allow와 private 색 상수 제거→`theme::color`, 미사용 `segmented`·SEG_* 삭제
+- [x] `tabstrip.rs`: 임시 allow 제거, private 색 상수→`theme::{self, color}`, ✕·＋를 `theme::paint_icon`으로 교체, 탭 ✕ "탭 닫기 (Ctrl+W)"·＋ "새 탭 (Ctrl+T)" 툴팁
+- [x] `site_settings.rs`: 팝업 정책 `tab` 허용과 문서·테스트 갱신
+- [x] `main.rs` 구현: `configure_egui`에서 `theme::apply(ctx)` 호출, 탭 줄 36px·탐색 줄 44px(`tabstrip::tab_strip`, 뒤로·앞으로·새로고침/정지 아이콘 버튼 3개), 알약 주소창(우회 칩·차단 수 dim 배지·호스트/경로 색 분리·배율 배지·별·자동완성 ↑↓/Enter), 오른쪽 다운로드(있을 때만+배지)·북마크 목록·⋯ 버튼
+- [x] 우회 칩 패널: 머리 호스트·"이 사이트 설정" 태그·클릭 가능한 "연결 N · 실패 N", SNI/DoH/TLS 스위치와 상태 설명, 가림막·광고 차단 스위치, 팝업 5값 드롭다운(순서: 뒤에서 열기(권장)·새 탭·가짜 열기·차단·같은 화면), 차단된 팝업 인라인 목록(열기·이 도메인 차단), "이 사이트에만 적용"(켜면 가림막·팝업·자동재생 저장, 끄면 규칙 삭제), 들여 쓴 "자동재생 차단", "이 사이트 설정 지우기"
+- [x] ⋯ 메뉴 9항목(새 탭·닫은 탭 다시 열기·방문 기록·다운로드·페이지에서 찾기·확대·축소 인라인 −/100%/+·검색 엔진·패킷 처리 기록 보기·기록 폴더 열기), 북마크 목록 패널, 찾기 줄("이전"·"다음"·"닫기"·일치 상태)
+- [x] 하단 기록 패널 기본 접힘: `Settings.log_panel_open`(기본 false) 추가와 format/parse·"패킷 처리 기록 패널: 펼침/접힘" 저장, ⋯ 메뉴·패널 머리 "연결 N · 실패 N"·접기/펼치기 모두 `toggle_log_panel`
+- [x] 오버레이(우회 패널·⋯ 메뉴·북마크 목록·자동완성)가 열린 동안 웹뷰 숨김 규칙 유지, 전체 화면에서 오버레이 닫기, 바깥 클릭으로 닫기, Esc는 찾기→오버레이→주소창 순서, 시작 창 방어 복원과 단축키 유지
+- [x] 우회 칩 실패 깜박임: `proxy::stats().failures` 증가 감지 시 0.6초(`failure_flash_until`)
+- [x] 스크린샷(디버그 exe, 임시 APPDATA·WEBVIEW2, `--screenshot ... https://example.com/`): 기본 1120×760 `C:/Users/cmy/AppData/Local/Temp/r15-shots/default.png`, 우회 패널 연 상태(`SNI_TEST_PANEL=bypass`) `C:/Users/cmy/AppData/Local/Temp/r15-shots/bypass-panel.png`, 720×480(`SNI_TEST_SIZE=720x480`) `C:/Users/cmy/AppData/Local/Temp/r15-shots/min-720.png`. 추가로 ⋯ 메뉴(`SNI_TEST_PANEL=more`) `more-menu.png` 확인
+- [x] 명세와 다른 점: (1) 팝업 정책은 세그먼트 대신 패널 안 드롭다운 5값(명세 끝 지휘자 결정), 차단된 팝업 목록은 별도 메뉴 대신 패널 안 인라인 목록(같은 결정), (2) "이 사이트에만 적용"은 가림막·팝업·자동재생 세 값만 `sites.json`에 저장하고 SNI/DoH/TLS/광고 도메인 차단은 프록시 전역(`ProxyConfig`)이라 사이트별로 저장하지 않는다, (3) ⋯ 메뉴의 방문 기록·다운로드·검색 엔진 하위 목록과 차단된 팝업 목록은 별도 팝업 대신 메뉴·패널 안에서 펼쳐진다, (4) 찾기 줄은 탐색 줄 아래 별도 줄이며 ▲▼ 대신 "이전"·"다음"·"닫기" 버튼, (5) 스크린샷 검증용 `SNI_TEST_PANEL`·`SNI_TEST_SIZE` 환경변수 추가(스크린샷 모드에서만 동작)
+- [x] 문서: README(0.10.0 새 기능, 화면 구성 절을 실제 구현에 맞춰 다시 쓰고 "구현 상태는 명세와 다를 수 있다" 문구 제거, 옛 툴바 서술 정리, SNI_TEST_* 환경변수, 테스트 570, 프로젝트 구조에 theme/widgets/tabstrip/docs/design), app/CLAUDE.md(설명·구조·테스트 570·알려진 한계), CHANGELOG 0.10.0, RELEASE_NOTES 0.10.0, 버전 0.10.0(Cargo.toml·Cargo.lock·iss)
+- [x] 검증: `cargo build` 경고 0, `cargo build --examples` 경고 0, `cargo test` 570 통과·0 실패·4 무시. `scripts/verify.ps1 -TimeoutSec 600` 전 단계 PASS(cargo build 경고 0, examples 경고 0, 테스트 570/0/4, selftest PASS YouTube, curl 프록시 HTTP 200, play_check PLAY_OK 재생 시작 1.05초, popup_check 엄격 POPUP_CHECK_OK, overlay_check OVERLAY_CHECK_OK)
+- [x] 설치 프로그램: `scripts/build-installer.ps1`로 `installer/dist/sni-browser-0.10.0-setup.exe` 생성(4.61MB, 4,836,162바이트, 파일 버전 0.10.0). `.sha256`에 `c494bd0e91eb58fc722a5409300082d423e15fd98ddb062c1ae5d7422490051e  sni-browser-0.10.0-setup.exe`를 적고 RELEASE_NOTES SHA256 자리에도 같은 값을 넣었다. push·태그·릴리스·설치 실행은 하지 않았다.
+
 ## 라운드 7 이후
 
 - [ ] 실사용 테스트에서 나온 문제 수정 (라운드마다 추가)
