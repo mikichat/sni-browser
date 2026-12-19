@@ -304,6 +304,21 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 - [x] 파비콘 스크린샷: `C:/Users/cmy/AppData/Local/Temp/r16-shots/favicon-tab.png`(1120×760, 임시 APPDATA·WEBVIEW2, `SNI_TEST_SHOT_DELAY_MS=10000`, 일반 공개 사이트). 탭에 16×16 파비콘이 보이고 `favicons/6b1bf3dbc7755d59.png`(936바이트) 캐시 생성 확인
 - [x] 설치 프로그램: `scripts/build-installer.ps1`로 `installer/dist/sni-browser-0.11.0-setup.exe` 생성(4.7MB, 4,923,279바이트, 파일 버전 0.11.0). `.sha256`에 `5454022fdafeda2e2945507bfbb9de7d21f6d66f60945782a2ef62191a9cfb16  sni-browser-0.11.0-setup.exe`를 적고 RELEASE_NOTES SHA256 자리에도 같은 값을 넣었다. push·태그·릴리스·설치 실행은 하지 않았다.
 
+## 라운드 17 — 0.11.0 실측 버그 수정과 0.11.1 설치 프로그램 (Haiku 워커 3개 + 조사 1 + MCode)
+
+배경: 0.11.0 설치 실측에서 찾은 두 버그(탭 우클릭 메뉴가 웹뷰에 가려지고 페이지 클릭으로 닫히지 않음, 우회 칩 패널 스위치를 같은 자리에서 다시 누를 때 무반응)를 고치고 SPA 파비콘 갱신·4·8비트 ICO·상대 경로 리다이렉트를 더해 0.11.1을 낸다. 완료 기준: 브랜치 `--no-ff` 병합, 웹뷰 숨김 판정을 `widgets::any_overlay_open` 하나로 통일, 오버레이 바깥 클릭·웹뷰 포커스 이벤트로 모든 오버레이 닫기, 같은 픽셀 반복 클릭 수정, 경고 0·테스트 통과, verify.ps1 -Quick PASS, 0.11.1 설치 프로그램과 SHA256.
+
+- [x] W1 r17-popuphide: `widgets::any_overlay_open(ctx)`(memory().any_popup_open()·`ctx.is_context_menu_open()`·`mark_overlay` 등록 기록), `widgets::mark_overlay(ctx, id)`, tabstrip 탭 우클릭 메뉴가 열린 동안 `mark_overlay`, 헤드리스 테스트 (`c74809f`, 병합 `2465f48`)
+- [x] W2 r17-favspa: `favicon_script`가 head link MutationObserver·pushState/replaceState·popstate 뒤 300ms 재확인 후 href가 바뀐 때만 보고, `fetch` 상대 경로 Location 최대 3회, 4·8비트 BMP ICO 팔레트+AND 마스크 디코드, 테스트 11개 추가 (`e4c9ba4`, 병합 `5a24c14`)
+- [x] W3 r17-docs: 0.11.1 버전(`Cargo.toml`·`Cargo.lock`·`installer/sni-browser.iss`), CHANGELOG·RELEASE_NOTES 0.11.1(SHA256 칸 비움), README 갱신 (`b0a9643`·`0c91dd4`, 병합 `4c27bdf`)
+- [x] W4 r17-samepixel: 같은 픽셀 반복 클릭 무반응 원인 조사(읽기 전용, 저장소 밖 임시 egui probe와 실제 앱 기준 빌드 실험). 조사 보고가 전달되기 전에 M16이 원인을 직접 확인해 수정함
+- [x] MCode 통합 (`563deba`): `webview_cover_reason(fullscreen, overlay_open)`으로 줄이고 `widgets::any_overlay_open(ctx)`만 사용, `draw_overlays`에서 우회 패널·⋯ 메뉴·북마크 목록·자동완성을 그린 프레임마다 `widgets::mark_overlay`로 등록, `widgets.rs`의 `#[allow(dead_code)]` 제거. 오버레이 바깥 클릭과 `UiEvent::PageFocused`·`PagePressed`(및 Esc)에서 `close_all_overlays`로 자체 오버레이·egui `close_popup()`·egui 컨텍스트 메뉴(`egui::menu::BarState` 기본값)를 모두 닫음
+- [x] 스위치 같은 픽셀 반복 클릭 수정: winit 0.30.13은 직전과 같은 좌표의 `WM_MOUSEMOVE`를 거르고(`event_loop.rs`의 `cursor_moved = last_position != Some(position)`), 실제 커서가 창 밖이면 `WM_MOUSELEAVE`→`CursorLeft`로 egui-winit 0.29.1의 `pointer_pos_in_points`가 지워져 `PointerButton`이 버려진다(`egui-winit/src/lib.rs` `on_mouse_button_input`). 그래서 배경 클릭으로 같은 픽셀을 다시 누르면 반응이 없고 2~4px 옆이면 `CursorMoved`가 나와 동작한다. `win32_window::install_mouse_capture`가 메인 창에 `SetWindowSubclass`로 붙은 `mouse_clicks::record_message`로 버튼 메시지의 클라이언트 좌표를 기록하고, `raw_input_hook`의 `inject_missing_clicks`가 이번 프레임 egui 이벤트와 맞춰 빠진 클릭은 `PointerMoved`+`PointerButton`으로 보충하고 낡은 위치는 바로잡는다(위치가 같은 정상 클릭은 그대로). `merge_clicks` 단위 테스트 4개 추가
+- [x] 실측(실제 앱, 임시 APPDATA·WEBVIEW2_USER_DATA_FOLDER, 일반 공개 사이트, PostMessage 배경 클릭): 기준 0.11.0 빌드(bc6c6fa)는 패널을 연 뒤 스위치 클릭 4번(이동+클릭, 같은 픽셀 클릭 2번, 같은 좌표 이동+클릭)이 모두 무반응이었고, 수정 빌드는 4번 모두 토글됨(`SNI 쪼개기: 끔/켬/끔/켬`)
+- [x] 문서 대조: README·app/CLAUDE.md·CHANGELOG·RELEASE_NOTES의 4·8비트 ICO·SPA 파비콘·상대 경로 리다이렉트 문구와 스위치 문제 원인·수정 설명을 구현에 맞추고, README 테스트 수를 687/7로 고쳤다
+- [x] 검증: `cargo build` 경고 0, `cargo build --examples` 경고 0, `cargo test` 687 통과·0 실패·7 무시. `scripts/verify.ps1 -Quick -TimeoutSec 300` 전 단계 PASS(cargo build 경고 0, examples 경고 0, 테스트 687/0/7, selftest PASS YouTube, curl 프록시 HTTP 200, overlay_check OVERLAY_CHECK_OK, play_check·popup_check는 -Quick으로 생략)
+- [x] 설치 프로그램: `scripts/build-installer.ps1`로 `installer/dist/sni-browser-0.11.1-setup.exe` 생성(4.7MB, 4,930,171바이트). `.sha256`에 `6501583b7af6cb02eb0e3d190024d3cf045715d97143b6d079f293428bb53156  sni-browser-0.11.1-setup.exe`를 적고 RELEASE_NOTES SHA256 자리에도 같은 값을 넣었다. push·태그·릴리스·설치 실행은 하지 않았다.
+
 ## 라운드 7 이후
 
 - [ ] 실사용 테스트에서 나온 문제 수정 (라운드마다 추가)
