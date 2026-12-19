@@ -1,6 +1,6 @@
 ﻿; SNI Browser Windows 설치 프로그램 스크립트: 언어 선택, WebView2 확인, 바로가기, 제거 시 데이터 질문
 #ifndef AppVersion
-  #define AppVersion "0.6.0"
+  #define AppVersion "0.7.0"
 #endif
 #ifndef ExePath
   #define ExePath "..\app\target\release\unicorn-https-browser.exe"
@@ -31,6 +31,13 @@ CloseApplications=yes
 RestartApplications=no
 ; 덮어쓰기 설치 때 이전 설치의 작업 선택(바탕화면 바로가기 포함)을 기본값으로 쓴다
 UsePreviousTasks=yes
+; setup.exe 파일 속성의 자세히 탭에 보이는 버전 정보. VersionInfoVersion은 숫자 4자리여야 한다
+VersionInfoVersion={#AppVersion}.0
+VersionInfoTextVersion={#AppVersion}
+VersionInfoProductName=SNI Browser
+VersionInfoProductTextVersion={#AppVersion}
+VersionInfoCompany=mikichat
+VersionInfoDescription=SNI Browser Setup
 
 [Languages]
 Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
@@ -56,12 +63,22 @@ korean.SniWebView2Missing=이 PC에서 Microsoft WebView2 런타임을 찾지 �
 english.SniWebView2Missing=The Microsoft WebView2 Runtime was not found on this PC. SNI Browser needs it to display web pages.
 korean.SniWebView2Ask=설치는 계속할 수 있다. WebView2 설치 페이지를 지금 여시겠습니까?
 english.SniWebView2Ask=You can continue the installation. Open the WebView2 download page now?
-korean.SniRemoveData=SNI 브라우저의 웹 데이터(%LOCALAPPDATA%\UnicornHttpsBrowser, 쿠키와 로그인 정보 포함)를 삭제하시겠습니까?
-english.SniRemoveData=Delete the SNI Browser web data (%LOCALAPPDATA%\UnicornHttpsBrowser, including cookies and sign-in data)?
+korean.SniRemoveData=사용자 설정과 기록도 삭제할까요?
+english.SniRemoveData=Also delete your settings and history?
+korean.SniRemoveDataPaths=삭제 대상은 %APPDATA%\SNI Browser(설정, 차단 목록, 기록)와 %LOCALAPPDATA%\UnicornHttpsBrowser(웹 데이터, 쿠키, 로그인 정보)다. 아니요를 고르면 두 폴더를 그대로 둔다.
+english.SniRemoveDataPaths=This deletes %APPDATA%\SNI Browser (settings, block list, history) and %LOCALAPPDATA%\UnicornHttpsBrowser (web data, cookies, sign-in data). Choose No to keep both folders.
+korean.SniRunningClose=SNI 브라우저가 실행 중입니다. 창을 닫은 뒤 다시 시도를 누르세요. 설치를 멈추려면 취소를 누르세요.
+english.SniRunningClose=SNI Browser is running. Close its window and click Retry. Click Cancel to stop the installation.
+korean.SniLogsShortcut=SNI Browser 기록 폴더 열기
+english.SniLogsShortcut=Open SNI Browser log folder
 
 [Tasks]
 ; Flags를 두지 않으면 기본으로 체크된다. checkedonce는 이전 버전이 있으면 체크를 끄므로 쓰지 않는다. 덮어쓰기 설치는 UsePreviousTasks가 이전 선택을 따른다
 Name: "desktopicon"; Description: "{cm:SniDesktopIcon}"; GroupDescription: "{cm:SniAdditionalIcons}"
+
+[Dirs]
+; 기록 폴더 바로가기가 빈 폴더를 열지 않도록 설치 때 미리 만든다
+Name: "{userappdata}\SNI Browser\logs"
 
 [Files]
 Source: "{#ExePath}"; DestDir: "{app}"; DestName: "sni-browser.exe"; Flags: ignoreversion
@@ -70,6 +87,7 @@ Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 Name: "{group}\{cm:SniAppShortcut}"; Filename: "{app}\sni-browser.exe"
 Name: "{group}\{cm:SniUninstallShortcut}"; Filename: "{uninstallexe}"
+Name: "{group}\{cm:SniLogsShortcut}"; Filename: "{userappdata}\SNI Browser\logs"
 Name: "{autodesktop}\{cm:SniAppShortcut}"; Filename: "{app}\sni-browser.exe"; Tasks: desktopicon
 
 [Run]
@@ -82,7 +100,7 @@ const
 
 var
   WebView2Missing: Boolean;
-  RemoveWebData: Boolean;
+  RemoveUserData: Boolean;
 
 // EdgeUpdate 클라이언트 키에 pv 값이 있으면 WebView2 런타임이 설치된 것으로 본다
 function HasWebView2Version(RootKey: Integer; const SubKey: String): Boolean;
@@ -125,11 +143,34 @@ begin
       ShellExec('open', WebView2DownloadUrl, '', '', SW_SHOWNORMAL, ewNoWait, ResultCode);
 end;
 
+// tasklist 출력을 find로 거른다. find가 0을 돌려주면 sni-browser.exe가 실행 중이다
+function IsSniRunning(): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := Exec(ExpandConstant('{sys}\cmd.exe'),
+    '/c tasklist /FI "IMAGENAME eq sni-browser.exe" | find /I "sni-browser.exe" >nul',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+end;
+
+// 설치를 시작하기 전에 실행 중인 브라우저를 닫도록 안내한다. 취소하면 설치를 멈춘다
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if CurPageID = wpReady then
+    while Result and IsSniRunning() do
+      if MsgBox(CustomMessage('SniRunningClose'), mbError, MB_RETRYCANCEL) = IDCANCEL then
+        Result := False;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   // 제거 시작 전에 한 번 묻는다. 기본값은 아니요이고, 무인 제거에서는 묻지 않아 데이터를 남긴다
   if (CurUninstallStep = usUninstall) and (not UninstallSilent()) then
-    RemoveWebData := MsgBox(CustomMessage('SniRemoveData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
-  if (CurUninstallStep = usPostUninstall) and RemoveWebData then
+    RemoveUserData := MsgBox(CustomMessage('SniRemoveData') + #13#10 + #13#10 + CustomMessage('SniRemoveDataPaths'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+  if (CurUninstallStep = usPostUninstall) and RemoveUserData then
+  begin
+    DelTree(ExpandConstant('{userappdata}\SNI Browser'), True, True, True);
     DelTree(ExpandConstant('{localappdata}\UnicornHttpsBrowser'), True, True, True);
+  end;
 end;
