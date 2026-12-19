@@ -6,8 +6,8 @@ Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 
 
 ## 수정 사항
 
-- 실행할 때 창이 최소화되거나 숨겨진 상태로 뜨던 문제를 고쳤다. 시작 직후 창을 복원하고 앞으로 가져온다.
-- 창 상태 변화를 기록 파일(`%APPDATA%\SNI Browser\logs\sni-browser.log`)에 남긴다.
+- 실행할 때 창이 최소화된 채 뜨던 문제: 원인은 아직 확정하지 못했다. 시작 직후 최소화 상태를 감지하면 창을 복원하고 앞으로 가져오며, 다음 재현 때 원인을 잡을 수 있도록 진단 기록을 남긴다.
+- 창 상태 변화(최소화·복원·포커스·보임·크기·전체 화면)를 시작 뒤 경과 시간과 함께 기록 파일(`%APPDATA%\SNI Browser\logs\sni-browser.log`)에 남긴다.
 
 ## 주요 기능
 
@@ -52,7 +52,7 @@ Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 
 
 받은 설치 파일의 SHA256 값이 아래 값과 릴리스 자산 목록에 적힌 값과 같은지 확인한다. 값이 다르면 설치하지 않는다.
 
-- `sni-browser-0.8.1-setup.exe` SHA256:
+- `sni-browser-0.8.1-setup.exe` SHA256: `d871cb0aeec962a3236b4ca3bc0b66e43f1c87eb7ea6b5daa3354cd40c7d24d9`
 
 PowerShell에서 다음을 실행한다.
 

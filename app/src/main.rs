@@ -70,6 +70,9 @@ const VIDEO_LOG_STEP: f64 = 10.0;
 /// 설정 파일이 없거나 창 크기 값이 잘못되었을 때 쓰는 창 크기(논리 픽셀).
 const DEFAULT_WINDOW: [f32; 2] = [1120.0, 760.0];
 
+/// 시작 직후 창이 최소화·숨김 상태인지 지켜보며 복원을 시도하는 최대 프레임 수(약 60fps에서 1.5초).
+const STARTUP_RESTORE_FRAMES: u32 = 90;
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let mut screenshot: Option<String> = None;
@@ -719,6 +722,207 @@ fn url_from_web_event(event: &WebEvent) -> Option<&str> {
     }
 }
 
+/// 진단용으로 지켜보는 창 상태.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowState {
+    minimized: bool,
+    focused: bool,
+    visible: bool,
+    fullscreen: bool,
+    /// 창 안쪽 크기(논리 픽셀). 최소화 중에는 크기를 잴 수 없어 None이다.
+    size: Option<(i32, i32)>,
+}
+
+/// 시작 직후 창이 최소화되었거나 보이지 않으면 복원할 이유를 돌려준다.
+/// `frame`은 앱이 만들어진 뒤 지난 프레임 번호(0부터), `restored`는 시작 창 복원을 이미 보냈는지다.
+/// 첫 프레임(0)은 eframe이 첫 그림을 그리기 전까지 창을 숨겨 두는 시점이라 판정하지 않는다.
+/// 관찰 기간(`STARTUP_RESTORE_FRAMES`)이 지났거나 이미 한 번 복원했으면 None이므로
+/// 사용자가 나중에 직접 최소화한 창은 건드리지 않는다.
+fn startup_restore_reason(
+    frame: u32,
+    minimized: Option<bool>,
+    visible: Option<bool>,
+    restored: bool,
+) -> Option<&'static str> {
+    if restored || frame == 0 || frame >= STARTUP_RESTORE_FRAMES {
+        return None;
+    }
+    if minimized == Some(true) {
+        return Some("최소화됨");
+    }
+    if visible == Some(false) {
+        return Some("보이지 않음");
+    }
+    None
+}
+
+/// 직전 창 상태와 지금 창 상태를 견주어 기록 파일에 남길 줄을 만든다.
+/// 최소화되면 "창 상태: 최소화", 최소화가 풀리면 "창 상태: 복원"이고 포커스·보임·전체 화면·크기도 바뀐 대로 남긴다.
+/// 처음 본 상태(`prev`가 None)에서는 드러난 문제(최소화·숨김)만 남긴다.
+fn window_state_changes(prev: Option<WindowState>, now: WindowState) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let Some(prev) = prev else {
+        if now.minimized {
+            lines.push("창 상태: 최소화".to_string());
+        }
+        if !now.visible {
+            lines.push("창 상태: 숨겨짐".to_string());
+        }
+        return lines;
+    };
+    if !prev.minimized && now.minimized {
+        lines.push("창 상태: 최소화".to_string());
+    }
+    if prev.minimized && !now.minimized {
+        lines.push("창 상태: 복원".to_string());
+    }
+    if !prev.focused && now.focused {
+        lines.push("창 상태: 포커스 얻음".to_string());
+    }
+    if prev.focused && !now.focused {
+        lines.push("창 상태: 포커스 잃음".to_string());
+    }
+    if !prev.visible && now.visible {
+        lines.push("창 상태: 보임".to_string());
+    }
+    if prev.visible && !now.visible {
+        lines.push("창 상태: 숨겨짐".to_string());
+    }
+    if !prev.fullscreen && now.fullscreen {
+        lines.push("창 상태: 전체 화면".to_string());
+    }
+    if prev.fullscreen && !now.fullscreen {
+        lines.push("창 상태: 전체 화면 해제".to_string());
+    }
+    if prev.size != now.size {
+        let size = match now.size {
+            Some((w, h)) => format!("{w}x{h}"),
+            None => "없음".to_string(),
+        };
+        lines.push(format!("창 상태: 크기 {size}"));
+    }
+    lines
+}
+
+/// 창 상태 줄 뒤에 붙이는 진단 꼬리표. 시작 뒤 지난 시간과 지금 상태 전부를 적어
+/// 웹뷰 숨김 같은 다른 기록과의 시간 관계를 기록 파일에서 맞춰 볼 수 있게 한다.
+fn window_state_detail(state: WindowState, elapsed_secs: f32) -> String {
+    let size = match state.size {
+        Some((w, h)) => format!("{w}x{h}"),
+        None => "없음".to_string(),
+    };
+    format!(
+        " (시작 후 {elapsed_secs:.2}초, 최소화 {}, 포커스 {}, 보임 {}, 전체 화면 {}, 크기 {size})",
+        onoff(state.minimized),
+        onoff(state.focused),
+        onoff(state.visible),
+        onoff(state.fullscreen)
+    )
+}
+
+/// Win32로 이 프로세스의 최상위 창 상태(최소화·보임)를 읽고 직접 복원한다.
+/// egui 0.29의 `ViewportInfo`에는 visible 항목이 없어 창 보임 여부는 여기서 확인한다.
+#[cfg(windows)]
+mod win32_window {
+    use std::ffi::c_void;
+
+    type Hwnd = *mut c_void;
+
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumWindows(callback: unsafe extern "system" fn(Hwnd, isize) -> i32, lparam: isize) -> i32;
+        fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
+        fn GetWindowTextW(hwnd: Hwnd, buf: *mut u16, max: i32) -> i32;
+        fn IsWindow(hwnd: Hwnd) -> i32;
+        fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        fn IsIconic(hwnd: Hwnd) -> i32;
+        fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
+        fn SetForegroundWindow(hwnd: Hwnd) -> i32;
+    }
+
+    struct Finder<'a> {
+        pid: u32,
+        title: &'a str,
+        hwnd: Hwnd,
+    }
+
+    /// 창 제목이 `expected`와 같은지 본다. GetWindowTextW는 글자 수를 돌려준다.
+    fn title_matches(hwnd: Hwnd, expected: &str) -> bool {
+        let mut buf = [0u16; 256];
+        // SAFETY: buf는 256칸 배열이고 hwnd는 EnumWindows가 준 창 핸들이다.
+        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len <= 0 {
+            return false;
+        }
+        String::from_utf16_lossy(&buf[..len as usize]) == expected
+    }
+
+    unsafe extern "system" fn find_first(hwnd: Hwnd, lparam: isize) -> i32 {
+        // SAFETY: lparam은 find_main_window가 넘긴 Finder 포인터이고 호출 동안 살아 있다.
+        let finder = unsafe { &mut *(lparam as *mut Finder<'_>) };
+        let mut pid = 0u32;
+        // SAFETY: hwnd는 EnumWindows가 준 유효한 창 핸들이고 pid는 지역 변수다.
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid == finder.pid && title_matches(hwnd, finder.title) {
+            finder.hwnd = hwnd;
+            return 0;
+        }
+        1
+    }
+
+    /// 이 프로세스의 최상위 창 중 제목이 `title`인 창 핸들을 찾는다. EnumWindows는 숨긴 창도 찾는다.
+    /// 같은 프로세스의 OpenGL 더미 창(NVOpenGLPbuffer)이나 winit 메시지 창, IME 창을 거르려고 제목을 본다.
+    pub fn find_main_window(title: &str) -> Option<Hwnd> {
+        let mut finder = Finder { pid: std::process::id(), title, hwnd: std::ptr::null_mut() };
+        // SAFETY: finder는 호출이 끝날 때까지 살아 있고 콜백은 lparam을 Finder로만 읽고 쓴다.
+        unsafe { EnumWindows(find_first, &mut finder as *mut Finder<'_> as isize) };
+        if finder.hwnd.is_null() {
+            None
+        } else {
+            Some(finder.hwnd)
+        }
+    }
+
+    /// 핸들이 아직 유효한 창인지 본다. 아니면 None이다.
+    pub fn is_valid(hwnd: usize) -> Option<Hwnd> {
+        let hwnd = hwnd as Hwnd;
+        // SAFETY: IsWindow는 잘못된 핸들에도 0을 돌려주고 창을 바꾸지 않는다.
+        if unsafe { IsWindow(hwnd) } == 0 {
+            None
+        } else {
+            Some(hwnd)
+        }
+    }
+
+    /// 창이 최소화(iconic) 상태인지 본다.
+    pub fn is_iconic(hwnd: Hwnd) -> bool {
+        // SAFETY: hwnd는 이 프로세스의 유효한 창 핸들이다.
+        unsafe { IsIconic(hwnd) != 0 }
+    }
+
+    /// 창이 화면에 보이는 상태(WS_VISIBLE)인지 본다. 최소화된 창도 보임으로 본다.
+    pub fn is_visible(hwnd: Hwnd) -> bool {
+        // SAFETY: hwnd는 이 프로세스의 유효한 창 핸들이다.
+        unsafe { IsWindowVisible(hwnd) != 0 }
+    }
+
+    /// ViewportCommand가 닿지 않는 경우를 대비해 Win32로 직접 창을 복원하고 앞으로 가져온다.
+    pub fn restore(hwnd: Hwnd) {
+        // SAFETY: 이 프로세스의 유효한 창 핸들에만 보내고 반환값은 버린다.
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else if IsWindowVisible(hwnd) == 0 {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+            SetForegroundWindow(hwnd);
+        }
+    }
+}
+
 struct App {
     // 주소창 글자. 웹뷰가 주소를 바꾸면 여기에 반영한다.
     addr: String,
@@ -792,6 +996,15 @@ struct App {
     frames: u32,
     shot_requested: bool,
     shot_saved: bool,
+    // 시작 직후 창 상태를 지켜본 프레임 수와, 시작 창 복원을 이미 보냈는지.
+    startup_frames: u32,
+    startup_restored: bool,
+    // 직전 프레임에 관찰한 창 상태. 바뀔 때만 기록 파일에 남긴다.
+    last_window_state: Option<WindowState>,
+    // 이 프로세스의 최상위 창 핸들. 창 보임 여부를 Win32로 확인할 때 쓴다.
+    main_hwnd: Option<usize>,
+    // 앱이 만들어진 시각. 창 상태 기록에 시작 뒤 경과 시간을 붙인다.
+    started_at: Instant,
 }
 
 impl App {
@@ -878,6 +1091,11 @@ impl App {
             frames: 0,
             shot_requested: false,
             shot_saved: false,
+            startup_frames: 0,
+            startup_restored: false,
+            last_window_state: None,
+            main_hwnd: None,
+            started_at: Instant::now(),
         };
         if let Some(file) = &app.logfile {
             file.write_line(&load_note);
@@ -904,6 +1122,77 @@ impl App {
         let lines: Vec<String> = self.log_rx.try_iter().collect();
         for line in lines {
             self.push_log(line);
+        }
+    }
+
+    /// 시작 직후 창이 최소화·숨김 상태로 떴는지 지켜보고, 그렇다면 한 번만 복원 명령을 보낸다.
+    /// 창 상태(최소화·포커스·보임)가 바뀌면 기록 파일에 남긴다. 스크린샷 모드에서는 건너뛴다.
+    fn watch_window_state(&mut self, ctx: &egui::Context) {
+        if self.screenshot_path.is_some() {
+            return;
+        }
+        let (vp_minimized, focused, fullscreen, size) = ctx.input(|i| {
+            let vp = i.viewport();
+            let size = vp
+                .inner_rect
+                .map(|r| (r.width().round() as i32, r.height().round() as i32));
+            (vp.minimized, vp.focused.unwrap_or(false), vp.fullscreen.unwrap_or(false), size)
+        });
+        let (iconic, visible) = self.window_flags();
+        let minimized = vp_minimized.unwrap_or(iconic);
+        let state = WindowState { minimized, focused, visible, fullscreen, size };
+        let elapsed = self.started_at.elapsed().as_secs_f32();
+        let frame_index = self.startup_frames;
+        self.startup_frames = self.startup_frames.saturating_add(1);
+        // 첫 프레임은 eframe이 첫 그림을 그리기 전까지 창을 숨겨 둔 때라 기준 상태로 삼지 않는다.
+        if frame_index > 0 {
+            let detail = window_state_detail(state, elapsed);
+            for line in window_state_changes(self.last_window_state, state) {
+                self.push_log(format!("{line}{detail}"));
+            }
+            self.last_window_state = Some(state);
+        }
+        if frame_index < STARTUP_RESTORE_FRAMES {
+            ctx.request_repaint();
+        }
+        if let Some(reason) = startup_restore_reason(
+            frame_index,
+            Some(minimized),
+            Some(visible),
+            self.startup_restored,
+        ) {
+            self.startup_restored = true;
+            self.push_log(format!("시작 창 복원: {reason} (시작 후 {elapsed:.2}초)"));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            // egui 명령이 닿지 않는 경우(Win32 수준에서 숨김·최소화가 고정된 경우)를 대비한 직접 복원.
+            #[cfg(windows)]
+            if let Some(hwnd) = self.main_hwnd.and_then(win32_window::is_valid) {
+                win32_window::restore(hwnd);
+            }
+        }
+    }
+
+    /// 이 프로세스의 최상위 창을 찾아 (최소화, 보임) 상태를 Win32에서 읽는다.
+    /// egui 0.29의 `ViewportInfo`에는 visible이 없어 창 보임 여부는 직접 확인한다.
+    /// 창 핸들을 찾지 못하면 (false, true)로 본다.
+    fn window_flags(&mut self) -> (bool, bool) {
+        #[cfg(windows)]
+        {
+            let hwnd = self.main_hwnd.and_then(win32_window::is_valid).or_else(|| {
+                let found = win32_window::find_main_window(APP_NAME);
+                self.main_hwnd = found.map(|h| h as usize);
+                found
+            });
+            match hwnd {
+                Some(h) => (win32_window::is_iconic(h), win32_window::is_visible(h)),
+                None => (false, true),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            (false, true)
         }
     }
 
@@ -1733,6 +2022,7 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.drain_logs();
+        self.watch_window_state(ctx);
         // egui에 포커스가 있을 때의 단축키. 웹뷰에 포커스가 있을 때는 엔진 이벤트의 UiEvent가 처리한다.
         if let Some(sc) = ctx.input(egui_shortcut) {
             self.apply_shortcut(ctx, sc);
@@ -2916,5 +3206,82 @@ mod tests {
         configure_egui(&ctx);
         // 앱 컨텍스트에서는 꺼져 페이지 배율만 바뀐다.
         assert!(!ctx.options(|o| o.zoom_with_keyboard));
+    }
+
+    #[test]
+    fn startup_restore_reason_restores_minimized_or_hidden_window_once() {
+        // 첫 프레임은 eframe이 창을 숨겨 둔 때라 판정하지 않는다.
+        assert_eq!(startup_restore_reason(0, Some(true), Some(true), false), None);
+        // 최소화되었거나 보이지 않으면 이유를 돌려준다.
+        assert_eq!(startup_restore_reason(1, Some(true), Some(true), false), Some("최소화됨"));
+        assert_eq!(startup_restore_reason(1, Some(false), Some(false), false), Some("보이지 않음"));
+        // 둘 다 해당하면 최소화를 먼저 알린다.
+        assert_eq!(startup_restore_reason(5, Some(true), Some(false), false), Some("최소화됨"));
+        // 정상 창과 알 수 없는 상태는 복원하지 않는다.
+        assert_eq!(startup_restore_reason(1, Some(false), Some(true), false), None);
+        assert_eq!(startup_restore_reason(1, None, None, false), None);
+        // 한 번 복원했으면 사용자가 나중에 최소화해도 건드리지 않는다.
+        assert_eq!(startup_restore_reason(2, Some(true), Some(false), true), None);
+        // 관찰 기간이 지나면 최소화·숨김 상태여도 건드리지 않는다.
+        assert_eq!(startup_restore_reason(STARTUP_RESTORE_FRAMES - 1, Some(true), Some(true), false), Some("최소화됨"));
+        assert_eq!(startup_restore_reason(STARTUP_RESTORE_FRAMES, Some(true), Some(false), false), None);
+        assert_eq!(startup_restore_reason(STARTUP_RESTORE_FRAMES + 20, Some(true), Some(false), false), None);
+    }
+
+    #[test]
+    fn window_state_changes_log_minimize_restore_focus_visibility_size_and_fullscreen() {
+        let s = |lines: &[&str]| lines.iter().map(|l| l.to_string()).collect::<Vec<String>>();
+        let normal = WindowState { minimized: false, focused: true, visible: true, fullscreen: false, size: Some((1120, 760)) };
+        let minimized = WindowState { minimized: true, focused: false, visible: true, fullscreen: false, size: None };
+        let hidden = WindowState { minimized: false, focused: false, visible: false, fullscreen: false, size: Some((1120, 760)) };
+        // 처음 본 상태가 정상이면 남길 줄이 없다. 문제가 있으면 드러난 것만 남긴다.
+        assert!(window_state_changes(None, normal).is_empty());
+        assert_eq!(window_state_changes(None, minimized), s(&["창 상태: 최소화"]));
+        assert_eq!(window_state_changes(None, hidden), s(&["창 상태: 숨겨짐"]));
+        // 최소화 진입과 해제. 최소화 중에는 크기를 잴 수 없어 크기 변화도 함께 남는다.
+        assert_eq!(
+            window_state_changes(Some(normal), minimized),
+            s(&["창 상태: 최소화", "창 상태: 포커스 잃음", "창 상태: 크기 없음"])
+        );
+        // 크기가 이미 같으면 복원만 남는다.
+        assert_eq!(
+            window_state_changes(Some(WindowState { focused: true, size: Some((1120, 760)), ..minimized }), normal),
+            s(&["창 상태: 복원"])
+        );
+        assert_eq!(
+            window_state_changes(Some(minimized), normal),
+            s(&["창 상태: 복원", "창 상태: 포커스 얻음", "창 상태: 크기 1120x760"])
+        );
+        // 포커스와 보임 변화.
+        let unfocused = WindowState { focused: false, ..normal };
+        assert_eq!(window_state_changes(Some(normal), unfocused), s(&["창 상태: 포커스 잃음"]));
+        assert_eq!(window_state_changes(Some(unfocused), normal), s(&["창 상태: 포커스 얻음"]));
+        assert_eq!(
+            window_state_changes(Some(normal), hidden),
+            s(&["창 상태: 포커스 잃음", "창 상태: 숨겨짐"])
+        );
+        assert_eq!(
+            window_state_changes(Some(hidden), normal),
+            s(&["창 상태: 포커스 얻음", "창 상태: 보임"])
+        );
+        // 크기와 전체 화면 변화.
+        let resized = WindowState { size: Some((1280, 800)), ..normal };
+        assert_eq!(window_state_changes(Some(normal), resized), s(&["창 상태: 크기 1280x800"]));
+        let full = WindowState { fullscreen: true, focused: false, ..normal };
+        assert_eq!(
+            window_state_changes(Some(normal), full),
+            s(&["창 상태: 포커스 잃음", "창 상태: 전체 화면"])
+        );
+        assert_eq!(window_state_changes(Some(full), normal), s(&["창 상태: 포커스 얻음", "창 상태: 전체 화면 해제"]));
+        // 바뀐 것이 없으면 빈 목록이다.
+        assert!(window_state_changes(Some(normal), normal).is_empty());
+        // 진단 꼬리표에는 시작 뒤 경과 시간과 모든 상태가 들어간다.
+        let detail = window_state_detail(normal, 0.421);
+        assert!(detail.contains("시작 후 0.42초"));
+        assert!(detail.contains("최소화 끔"));
+        assert!(detail.contains("포커스 켬"));
+        assert!(detail.contains("보임 켬"));
+        assert!(detail.contains("전체 화면 끔"));
+        assert!(detail.contains("크기 1120x760"));
     }
 }

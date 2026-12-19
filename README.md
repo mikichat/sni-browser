@@ -271,7 +271,7 @@ unicorn-https-browser.exe https://example.com/   # 주어진 주소를 연다
 
 창은 1120×760으로 열리고 최소 크기는 720×480이다. 다음 동작도 있다.
 
-- 시작 직후 창을 복원하고 앞으로 가져온다. 창 상태 변화는 `%APPDATA%\SNI Browser\logs\sni-browser.log`에 남긴다.
+- 시작 직후 창이 최소화 상태로 감지되면 창을 복원하고 앞으로 가져온다. 창 상태 변화(최소화·복원·포커스·보임·크기·전체 화면)는 시작 뒤 경과 시간과 함께 `%APPDATA%\SNI Browser\logs\sni-browser.log`에 남긴다.
 - `target="_blank"`나 `window.open`으로 여는 새 창 요청은 팝업 정책(`background`, `fake`, `block`, `same`)에 따라 처리한다. 자세한 내용은 "팝업" 절을 본다.
 - 다운로드는 `%USERPROFILE%\Downloads`에 저장한다. 같은 이름이 있으면 `이름 (n).확장자`로 저장한다. 받는 중이거나 받은 파일은 다운로드 목록에서 본다.
 - SPA의 주소 변경(`pushState`, `replaceState`, `popstate`, `hashchange`, `yt-navigate-finish`)을 감지해 주소창과 제목을 갱신한다.

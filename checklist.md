@@ -232,6 +232,21 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 - [x] 검증: `cargo build` 경고 0, `cargo build --examples` 경고 0, `cargo test` 425 통과·0 실패·4 무시. `scripts/verify.ps1 -Quick` PASS(cargo build 경고 0, examples 경고 0, 테스트 425/0/4, selftest PASS, 프록시 HTTP 200, overlay_check OVERLAY_CHECK_OK; play_check·popup_check는 -Quick으로 생략).
 - [x] 설치 프로그램: `scripts/build-installer.ps1`로 `installer/dist/sni-browser-0.8.0-setup.exe` 생성(4.56MB, 4,785,824바이트, 파일 버전 0.8.0). `installer/dist/sni-browser-0.8.0-setup.exe.sha256`에 `db27d6ee4d9fedd6e233fe6a4260165e99ee41b16c37a86d3b3d06a98c439a59  sni-browser-0.8.0-setup.exe`를 적고 `installer/RELEASE_NOTES.md`의 SHA256 자리에도 같은 값을 넣었다. 설치 실행은 하지 않았다.
 
+
+## 라운드 13 — 시작 창 최소화 방어 복원과 0.8.1 설치 프로그램 (Haiku 워커 4개 + MCode)
+
+배경: 설치된 앱을 셸에서 실행했을 때 간헐적으로(4회 중 2회) 창이 최소화된 채 떴다. 완료 기준: 시작 직후 최소화·숨김 상태를 감지해 한 번만 복원하는 방어 코드와 순수 함수 테스트, 창 상태 변화 진단 기록, 두 워커 브랜치 병합, launch-check로 전 실행 방식 확인, 경고 0·테스트 통과, verify.ps1 -Quick PASS, 0.8.1 설치 프로그램과 SHA256.
+
+- [x] H1 r13-docs: 0.8.1 버전 올림(`app/Cargo.toml`, `app/Cargo.lock`, `installer/sni-browser.iss`)과 CHANGELOG·README·RELEASE_NOTES 갱신 (`234e7bc`, 병합 `36908ed`)
+- [x] H2 r13-launchcheck: 실행 방식별 창 상태 점검 스크립트 `scripts/launch-check.ps1` 추가(Start-Process Normal/Minimized/Hidden, CreateProcess SW_SHOWMINNOACTIVE, cmd start /min, 1·3·6초 IsIconic·IsWindowVisible, 임시 APPDATA) (`5bb189e`, 병합 `de5a945`)
+- [x] H3 r13-winit·r13-paths(읽기 전용): STARTUPINFO 가설 기각(winit 0.30.13은 SW_SHOW를 명시 호출, Start-Process Minimized 3/3·Git Bash nohup 3/3 정상, 대조군 cmd 콘솔만 iconic=True), 앱 코드에 메인 창 최소화 경로 없음, 첫 표시는 첫 프레임 뒤 winit `set_visible(true)`의 SW_SHOW
+- [x] MCode M12 복원: `App::update` 초반 `watch_window_state`가 일반 실행에서 첫 90프레임(약 1.5초) 동안 창 상태를 지켜보고, 최소화되었거나 보이지 않으면 한 번만 `ViewportCommand::Visible(true)`·`Minimized(false)`·`Focus`를 보낸다. Win32 `ShowWindow(SW_RESTORE/SW_SHOW)`·`SetForegroundWindow` 직접 복원을 함께 보낸다. 복원 뒤에는 `startup_restored`로 잠겨 사용자가 나중에 최소화한 창을 건드리지 않는다. 판정은 순수 함수 `startup_restore_reason(frame, minimized, visible, restored)`로 분리하고 테스트했다.
+- [x] MCode M12 진단: `window_state_changes`·`window_state_detail`이 최소화·복원·포커스·보임·크기·전체 화면 변화를 `창 상태: ... (시작 후 N.NN초, 최소화 …, 포커스 …, 보임 …, 전체 화면 …, 크기 WxH)`로 기록 패널과 `%APPDATA%\SNI Browser\logs\sni-browser.log`에 남긴다. 복원 줄은 `시작 창 복원: 최소화됨`/`보이지 않음 (시작 후 N.NN초)`다. egui 0.29 `ViewportInfo`에 visible이 없어 Win32 `IsIconic`·`IsWindowVisible`로 읽고, 같은 프로세스의 `NVOpenGLPbuffer`·winit 메시지 창·IME 창을 피하려고 제목이 `SNI Browser`인 최상위 창을 고른다.
+- [x] MCode M12 테스트·실측: 단위 테스트 2개 추가(`startup_restore_reason_restores_minimized_or_hidden_window_once`, `window_state_changes_log_minimize_restore_focus_visibility_size_and_fullscreen`). 임시 스크립트로 시작 0.25초에 강제 `SW_MINIMIZE` → `창 상태: 최소화`·`시작 창 복원: 최소화됨`·0.34초 `창 상태: 복원`·1.5초 뒤 `IsIconic=False` 확인, 관찰 기간(3.39초) 뒤 사용자 최소화는 그대로 `IsIconic=True` 유지 확인. 정상 실행은 상태 줄·복원 없음.
+- [x] `scripts/launch-check.ps1` 결과(release 빌드, 1·3·6초 모두): Start-Process Normal/Minimized/Hidden, CreateProcess SW_SHOWMINNOACTIVE, cmd start /min 다섯 방식 모두 `IsIconic=False`, `IsWindowVisible=True`(정상). Start-Process Minimized도 시작 복원으로 정상이 됐다.
+- [x] 문서 문구: 지휘자 지시에 따라 CHANGELOG·RELEASE_NOTES·README를 "원인 미확정, 시작 직후 최소화 상태를 감지하면 복원하고 진단 기록을 남긴다"로 고쳤다.
+- [x] 검증: `cargo build` 경고 0, `cargo build --examples` 경고 0, `cargo build --release` 경고 0, `cargo test` 427 통과·0 실패·4 무시(첫 회차에 기존 간헐 실패 `proxy::tests::refused_port_is_reported_as_refused` 1건, 재실행 PASS). `scripts/verify.ps1 -Quick` PASS(cargo build 경고 0, examples 경고 0, 테스트 427/0/4, selftest PASS YouTube, 프록시 HTTP 200, overlay_check OVERLAY_CHECK_OK; play_check·popup_check는 -Quick으로 생략).
+- [x] 설치 프로그램: `scripts/build-installer.ps1`로 `installer/dist/sni-browser-0.8.1-setup.exe` 생성(4,789,724바이트, 4.57MB, 파일 버전 0.8.1). `installer/dist/sni-browser-0.8.1-setup.exe.sha256`에 `d871cb0aeec962a3236b4ca3bc0b66e43f1c87eb7ea6b5daa3354cd40c7d24d9  sni-browser-0.8.1-setup.exe`를 적고 `installer/RELEASE_NOTES.md`의 SHA256 자리에도 같은 값을 넣었다. push·태그·릴리스·설치 실행은 하지 않았다.
 ## 라운드 7 이후
 
 - [ ] 실사용 테스트에서 나온 문제 수정 (라운드마다 추가)
