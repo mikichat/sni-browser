@@ -1,11 +1,12 @@
 //! 우회 칩, 스위치, 주소창 알약 틀, 배율 배지 등 상단 메뉴용 위젯 (r15-widgets)
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use crate::theme::color;
 use egui::{
-    Align, Event, FontId, Frame, Id, Key, Layout, Margin, Painter, PointerButton, Pos2, Rect,
-    Response, RichText, Sense, Stroke, Ui, Vec2,
+    Align, Context, Event, FontId, Frame, Id, Key, Layout, Margin, Painter, PointerButton, Pos2,
+    Rect, Response, RichText, Sense, Stroke, Ui, Vec2,
 };
 
 const CHIP_H: f32 = 24.0;
@@ -185,6 +186,46 @@ pub fn zoom_badge(ui: &mut Ui, percent: u32) -> Response {
     painter.galley(rect.center() - galley.size() / 2.0, galley, color::TEXT);
     focus_ring(painter, rect, ZOOM_H / 2.0, &response);
     response
+}
+
+/// 직접 그린 오버레이를 `mark_overlay`로 등록한 기록. 값은 등록한 때의 패스 번호다.
+#[derive(Clone, Default)]
+struct OverlayMarks(HashMap<Id, u64>);
+
+/// 등록만 보고 열린 것으로 판정한 프레임은 이 간격으로 다시 그린다. 닫힌 뒤 웹뷰를 다시 보이게 하려면 한 번 더 판정해야 한다.
+const OVERLAY_RECHECK: Duration = Duration::from_millis(100);
+
+fn overlay_marks_id() -> Id {
+    Id::new("sni-overlay-marks")
+}
+
+/// 열린 오버레이가 있는지 판정한다. 팝업(콤보 드롭다운 포함)과 egui 컨텍스트 메뉴는 egui 상태를 바로 읽는다.
+/// 그 밖의 오버레이(자체 패널 등)는 `mark_overlay`로 등록한 것을 본다. 등록한 패스와 바로 다음 패스 동안 열린 것으로 친다.
+/// `menu_button`의 메뉴 상태는 `ui.id()`마다 따로 저장되어 전부 훑을 수 없다. 그 메뉴를 쓰는 쪽이 `mark_overlay`로 등록해야 한다.
+/// main.rs에 연결하면 이 속성을 지운다.
+#[allow(dead_code)]
+pub fn any_overlay_open(ctx: &Context) -> bool {
+    if ctx.memory(|m| m.any_popup_open()) || ctx.is_context_menu_open() {
+        return true;
+    }
+    let now = ctx.cumulative_pass_nr();
+    let marked = ctx
+        .data(|d| d.get_temp::<OverlayMarks>(overlay_marks_id()))
+        .is_some_and(|marks| marks.0.values().any(|&pass| pass + 1 >= now));
+    if marked {
+        ctx.request_repaint_after(OVERLAY_RECHECK);
+    }
+    marked
+}
+
+/// 열린 오버레이를 이번 프레임에 등록한다. 자체 패널이나 `menu_button`이 열려 있는 프레임마다 부른다.
+pub fn mark_overlay(ctx: &Context, id: Id) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<OverlayMarks>(overlay_marks_id())
+            .0
+            .insert(id, pass);
+    });
 }
 
 /// 포커스가 있으면 1px color::SIGNAL 테두리를 그린다. 키보드 이동을 눈에 보이게 한다.
@@ -590,6 +631,42 @@ mod tests {
             run_panel_frame(&ctx, 1.15, vec![press(pos, true)], &mut on);
             run_panel_frame(&ctx, 1.2, vec![press(pos, false)], &mut on);
             assert!(!on, "패널 안에서 0.1초 뒤 두 번째 클릭에서 꺼져야 한다");
+        }
+    }
+
+    mod overlay_state {
+        use super::*;
+        use egui::RawInput;
+
+        #[test]
+        fn fresh_context_has_no_overlay() {
+            assert!(!any_overlay_open(&Context::default()));
+        }
+
+        #[test]
+        fn open_popup_counts_as_overlay() {
+            let ctx = Context::default();
+            ctx.memory_mut(|m| m.open_popup(Id::new("combo-popup")));
+            assert!(any_overlay_open(&ctx));
+            ctx.memory_mut(|m| m.close_popup());
+            assert!(!any_overlay_open(&ctx));
+        }
+
+        #[test]
+        fn mark_counts_in_its_pass_and_the_next_one_only() {
+            let ctx = Context::default();
+            let id = Id::new("panel");
+            let mut seen = Vec::new();
+            for pass in 0..3 {
+                let _ = ctx.run(RawInput::default(), |ctx| {
+                    if pass == 0 {
+                        mark_overlay(ctx, id);
+                    }
+                    seen.push(any_overlay_open(ctx));
+                });
+            }
+            // 등록한 패스(0)와 다음 패스(1)에는 열려 있고, 그 뒤(2)에는 닫힌다.
+            assert_eq!(seen, vec![true, true, false]);
         }
     }
 }
