@@ -271,6 +271,7 @@ unicorn-https-browser.exe https://example.com/   # 주어진 주소를 연다
 
 창은 1120×760으로 열리고 최소 크기는 720×480이다. 다음 동작도 있다.
 
+- 시작 직후 창을 복원하고 앞으로 가져온다. 창 상태 변화는 `%APPDATA%\SNI Browser\logs\sni-browser.log`에 남긴다.
 - `target="_blank"`나 `window.open`으로 여는 새 창 요청은 팝업 정책(`background`, `fake`, `block`, `same`)에 따라 처리한다. 자세한 내용은 "팝업" 절을 본다.
 - 다운로드는 `%USERPROFILE%\Downloads`에 저장한다. 같은 이름이 있으면 `이름 (n).확장자`로 저장한다. 받는 중이거나 받은 파일은 다운로드 목록에서 본다.
 - SPA의 주소 변경(`pushState`, `replaceState`, `popstate`, `hashchange`, `yt-navigate-finish`)을 감지해 주소창과 제목을 갱신한다.
@@ -302,7 +303,7 @@ powershell -ExecutionPolicy Bypass -File scripts/package.ps1
 powershell -ExecutionPolicy Bypass -File scripts/build-installer.ps1
 ```
 
-- `<버전>`은 `app/Cargo.toml`의 `version`이다. 지금은 `0.8.0`이다.
+- `<버전>`은 `app/Cargo.toml`의 `version`이다. 지금은 `0.8.1`이다.
 - zip에는 exe, README.md, LICENSE, THIRD_PARTY_NOTICES.md가 들어간다.
 - 릴리스 프로필은 `opt-level = 3`, thin LTO, `codegen-units = 1`, 심볼 제거를 쓴다.
 - Windows 빌드에서는 `app/build.rs`가 exe에 아이콘과 버전 정보(제품 이름 SNI Browser, 저작권 Copyright (c) 2026 mikichat)를 넣는다.

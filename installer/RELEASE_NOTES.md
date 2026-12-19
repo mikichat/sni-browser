@@ -1,8 +1,13 @@
-# SNI Browser 0.8.0
+# SNI Browser 0.8.1
 
 Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 그리고, 네트워크 연결은 앱 안에서 도는 로컬 프록시(127.0.0.1)가 맡는다. 프록시는 TLS ClientHello의 SNI를 나눠 보내고, 이름은 DNS over HTTPS(DoH)로 해석한다.
 
-이 릴리스는 공개 GitHub 릴리스의 첫 버전이다.
+이 릴리스는 0.8.0의 수정 릴리스다. 기능은 0.8.0과 같다.
+
+## 수정 사항
+
+- 실행할 때 창이 최소화되거나 숨겨진 상태로 뜨던 문제를 고쳤다. 시작 직후 창을 복원하고 앞으로 가져온다.
+- 창 상태 변화를 기록 파일(`%APPDATA%\SNI Browser\logs\sni-browser.log`)에 남긴다.
 
 ## 주요 기능
 
@@ -18,7 +23,7 @@ Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 
 
 ## 설치 방법
 
-1. `sni-browser-0.8.0-setup.exe`를 실행한다.
+1. `sni-browser-0.8.1-setup.exe`를 실행한다.
 2. 설치 언어를 고른다. 기본은 한국어이고 English도 고를 수 있다.
 3. 설치 위치는 `%LOCALAPPDATA%\Programs\SNI Browser`다. 기본 설치는 현재 사용자만 쓰므로 관리자 권한이 필요 없다.
 4. 바탕 화면 바로가기를 만들지 고른다. 기본값은 체크되어 있다. 시작 메뉴에도 바로가기가 생긴다.
@@ -47,18 +52,18 @@ Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 
 
 받은 설치 파일의 SHA256 값이 아래 값과 릴리스 자산 목록에 적힌 값과 같은지 확인한다. 값이 다르면 설치하지 않는다.
 
-- `sni-browser-0.8.0-setup.exe` SHA256: `db27d6ee4d9fedd6e233fe6a4260165e99ee41b16c37a86d3b3d06a98c439a59`
+- `sni-browser-0.8.1-setup.exe` SHA256:
 
 PowerShell에서 다음을 실행한다.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\sni-browser-0.8.0-setup.exe
+Get-FileHash -Algorithm SHA256 .\sni-browser-0.8.1-setup.exe
 ```
 
 명령 프롬프트에서는 다음을 실행한다.
 
 ```bat
-certutil -hashfile sni-browser-0.8.0-setup.exe SHA256
+certutil -hashfile sni-browser-0.8.1-setup.exe SHA256
 ```
 
 ## 라이선스
