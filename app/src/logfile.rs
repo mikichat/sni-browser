@@ -498,6 +498,9 @@ mod tests {
     #[test]
     fn panic_hook_writes_crash_file_and_calls_previous_hook() {
         let dir = temp_dir("panic");
+        // 전역 패닉 훅을 바꾸므로 끝나면 원래 훅으로 되돌린다. 되돌리지 않으면 이 테스트가 도는 동안
+        // 다른 테스트의 패닉 메시지가 출력되지 않는다.
+        let saved = std::panic::take_hook();
         // 기존 훅을 먼저 바꿔 두면 install_panic_hook이 그것을 이어서 부르는지 확인할 수 있다.
         std::panic::set_hook(Box::new(|_| {
             PREVIOUS_HOOK_CALLS.fetch_add(1, Ordering::SeqCst);
@@ -506,6 +509,7 @@ mod tests {
         let result = std::panic::catch_unwind(|| {
             panic!("r10-패닉-표식");
         });
+        std::panic::set_hook(saved);
         assert!(result.is_err());
         assert!(PREVIOUS_HOOK_CALLS.load(Ordering::SeqCst) >= 1);
         let mut found = false;

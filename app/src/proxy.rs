@@ -832,7 +832,7 @@ fn plan_first(
 }
 
 /// 구간마다 따로 쓴다. 조각 사이에 `PIECE_GAP`을 쉬어 별도 TCP 세그먼트가 되게 한다.
-fn write_pieces(up: &mut TcpStream, bytes: &[u8], ranges: &[Range<usize>]) -> Result<(), String> {
+fn write_pieces<W: Write>(up: &mut W, bytes: &[u8], ranges: &[Range<usize>]) -> Result<(), String> {
     for (i, r) in ranges.iter().enumerate() {
         up.write_all(&bytes[r.start..r.end])
             .map_err(|e| format!("업스트림 쓰기 실패: {e}"))?;
@@ -1307,6 +1307,52 @@ mod tests {
         // 분할 위치는 아래 로그 요약의 "N번 위치"로 확인한다.
         let summary = wait_log(&rx, "조각");
         assert!(summary.contains(&format!("{sni_at}번 위치")), "{summary}");
+    }
+
+    /// 쓴 조각을 그대로 모아 두는 가짜 업스트림.
+    struct RecordingWriter {
+        writes: Vec<Vec<u8>>,
+    }
+
+    impl Write for RecordingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.writes.push(buf.to_vec());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// 분할 계획의 구간마다 write_pieces가 따로 쓰는지 본다. 루프백 상대는 조각을 한 번에 읽을 수 있어
+    /// 첫 읽기 크기로는 확인할 수 없으므로, 쓰기 호출 자체를 기록해 확인한다.
+    #[test]
+    fn write_pieces_writes_each_split_range_separately() {
+        let hello = client_hello("www.example.test");
+        let (at, _) = find_sni(&hello).unwrap();
+        let (bytes, ranges, _) = plan_first(&hello, true, false, true);
+        let mut w = RecordingWriter { writes: Vec::new() };
+        write_pieces(&mut w, &bytes, &ranges).unwrap();
+        assert_eq!(w.writes.len(), ranges.len());
+        assert!(w.writes.len() >= 2, "분할 조각이 하나뿐이다");
+        assert_eq!(
+            w.writes[0].len(),
+            at + SNI_HEAD_BYTES,
+            "첫 조각은 SNI 첫 바이트까지여야 한다"
+        );
+        for (piece, range) in w.writes.iter().zip(&ranges) {
+            assert_eq!(piece.as_slice(), &bytes[range.clone()]);
+        }
+        assert_eq!(w.writes.concat(), bytes);
+        // 레코드 분할을 켜면 조각 수가 더 늘고 첫 조각은 이름 앞까지다.
+        let (bytes2, ranges2, _) = plan_first(&hello, true, true, true);
+        let mut w2 = RecordingWriter { writes: Vec::new() };
+        write_pieces(&mut w2, &bytes2, &ranges2).unwrap();
+        assert_eq!(w2.writes.len(), ranges2.len());
+        assert!(w2.writes.len() > w.writes.len());
+        assert_eq!(w2.writes[0].len(), at);
+        assert_eq!(w2.writes.concat(), bytes2);
     }
 
     #[test]
