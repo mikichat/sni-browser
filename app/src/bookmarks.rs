@@ -47,7 +47,7 @@ pub fn load(path: &Path) -> Bookmarks {
 
 /// 주소를 비교용 키로 정규화한다. 방문 기록과 북마크가 이 규칙을 같이 쓴다.
 /// 앞뒤 공백과 `#` 뒤의 프래그먼트를 떼고, 스킴과 호스트를 소문자로 바꾸고, 스킴의 기본 포트(https 443, http 80)를 뺀다.
-/// 경로 끝의 `/`는 모두 지운다(경로가 `/`뿐이면 빈 경로가 된다). 쿼리(`?` 뒤)는 그대로 둔다.
+/// 경로 끝의 `/`는 모두 지운다(경로가 `/`뿐이면 빈 경로가 된다). 쿼리(`?` 뒤)는 그대로 두되 빈 `?`는 지운다.
 pub fn normalize_url(url: &str) -> String {
     let without_fragment = url.trim().split('#').next().unwrap_or("");
     let Some((scheme, rest)) = without_fragment.split_once("://") else {
@@ -61,6 +61,8 @@ pub fn normalize_url(url: &str) -> String {
         Some(i) => tail.split_at(i),
         None => (tail, ""),
     };
+    // 빈 쿼리(`?`만 남은 경우)는 경로와 같은 페이지로 본다. 쿼리 안의 글자와 `/`는 그대로 둔다.
+    let query = if query == "?" { "" } else { query };
     format!(
         "{scheme}://{}{}{query}",
         normalize_authority(&scheme, authority),
@@ -502,6 +504,19 @@ mod tests {
         assert_eq!(normalize_url("https://[::1]:443"), "https://[::1]");
         assert_eq!(normalize_url("http://[::1]:80/"), "http://[::1]");
         assert_eq!(normalize_url("https://User@Host.com:443/"), "https://User@host.com");
+    }
+
+    #[test]
+    fn normalize_drops_empty_query_and_keeps_slashes_inside_query() {
+        // 빈 `?`는 없는 것과 같은 페이지다.
+        assert_eq!(normalize_url("https://example.com/?"), normalize_url("https://example.com/"));
+        assert_eq!(normalize_url("https://example.com/?#top"), "https://example.com");
+        assert_eq!(normalize_url("https://a.com/path/?"), "https://a.com/path");
+        // 쿼리 안의 `/`는 끝 슬래시로 지우지 않는다.
+        assert_eq!(normalize_url("https://a.com/?q=1/"), "https://a.com?q=1/");
+        assert_ne!(normalize_url("https://a.com/?q=1/"), normalize_url("https://a.com/?q=1"));
+        // 경로의 끝 슬래시는 쿼리 앞에서만 지운다.
+        assert_eq!(normalize_url("https://a.com/dir/?q=1"), "https://a.com/dir?q=1");
     }
 
     #[test]

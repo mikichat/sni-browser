@@ -205,6 +205,19 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 - [x] 검증: `cargo build`·`cargo build --examples` 경고 0, `cargo test` 407 통과·0 실패·4 무시. `scripts/verify.ps1 -Quick` PASS(cargo build 경고 0, examples 경고 0, 테스트 407/0/4, selftest PASS, 프록시 HTTP 200, overlay_check OVERLAY_CHECK_OK; play_check·popup_check는 -Quick으로 생략). 첫 verify 실행에서 기존 `proxy::tests::refused_port_is_reported_as_refused`가 간헐 실패(406/1/4)했으나 재실행 `cargo test`와 verify 모두 407/0/4로 통과했다.
 - [x] 설치 프로그램: `scripts/build-installer.ps1`로 `installer/dist/sni-browser-0.7.1-setup.exe` 생성(4.56MB, 4,776,320바이트, 파일 버전 0.7.1). 설치 실행 금지 지침에 따라 설치 실행은 하지 않았다.
 
+## M10 — 0.7.1 키보드 실측 버그 수정과 0.7.2 설치 프로그램 (MCode)
+
+배경: 0.7.1 실측에서 (A) Ctrl+=/-를 누르면 페이지 배율과 함께 egui 툴바 UI까지 커져 오른쪽 콤보가 잘림, (B) 주소창 자동완성에 같은 페이지가 두 번 나옴, (C) 찾기 막대를 Esc로 닫은 직후 북마크된 페이지의 별이 ☆로 보임을 찾았다. 완료 기준: (A)(B)(C) 수정과 순수 함수 단위 테스트, 경고 0·전체 테스트 통과, verify.ps1 -Quick PASS, 0.7.2 설치 프로그램 빌드.
+
+- [x] H1 r11-normalize: `bookmarks::normalize_url`을 스킴·호스트 소문자, 기본 포트(https 443, http 80), 끝 슬래시, `#` 프래그먼트 제거 규칙으로 넓히고 `history`가 같은 키를 쓰도록 통일, `history::same_page` 추가 (`ce7fcf2`, 병합 `a94c9ae`)
+- [x] H2 r11-docs: README 0.7.2 수정 절과 버전 0.7.2 (`0e7d2b1`, `5e9b584`, 병합 `7694d64`)
+- [x] H3 r11-zoom·r11-star(읽기 전용 조사): egui 0.29.1 `Options::zoom_with_keyboard` 기본 true와 `end_pass` 소비 위치 확인, 별 상태는 `current_url` 비교이며 LoadStarted 덮어쓰기·정규화 잔여 예외가 원인 후보임을 확인
+- [x] MCode M10 (A): 앱 컨텍스트 설정 `configure_egui`에서 `ctx.options_mut(|o| o.zoom_with_keyboard = false)`로 egui 키보드 확대를 끈다. 앱의 Ctrl+=/-/0은 `egui_shortcut`과 웹뷰 JS가 계속 처리해 페이지 배율만 바꾼다. `app_egui_context_turns_off_keyboard_zoom` 테스트.
+- [x] MCode M10 (B): `update_suggestions`가 순수 함수 `merge_suggestions`로 기록·북마크 후보를 `bookmarks::normalize_url` 키로 합친다. 겹치면 기록 순서의 그 자리에서 ★ 북마크 항목으로 바꾸고, 기록에 없는 북마크는 뒤에 붙여 8개로 자른다. 테스트 5개.
+- [x] MCode M10 (C): 별 상태를 `star_is_on(&self.current_url, 북마크 주소들)`로 판정한다(주소창 편집값 `addr` 사용 안 함, `history::same_page` 정규화 비교, 빈 주소·about:는 ☆). r11-star 지적 반영: `current_url` 초기값을 빈 문자열로, `LoadStarted`의 `view.url()` 덮어쓰기 제거(UrlChanged에서만 갱신, 사이트 설정 적용도 UrlChanged), `normalize_url`이 빈 `?`를 지우고 쿼리 안 `/`를 보존. 순수 함수 `bookmarkable_url`·`url_from_web_event`와 테스트 4개.
+- [x] 검증: `cargo build` 경고 0, `cargo build --examples` 경고 0, `cargo build --release` 경고 0, `cargo test` 425 통과·0 실패·4 무시(1회차에 기존 간헐 실패 `proxy::tests::refused_port_is_reported_as_refused` 1건 발생, 재실행과 verify에서 통과). `scripts/verify.ps1 -Quick` PASS(cargo build 경고 0, examples 경고 0, 테스트 425/0/4, selftest PASS, 프록시 HTTP 200, overlay_check OVERLAY_CHECK_OK; play_check·popup_check는 -Quick으로 생략).
+- [x] 설치 프로그램: `scripts/build-installer.ps1`로 `installer/dist/sni-browser-0.7.2-setup.exe` 생성(4.56MB, 4,779,509바이트, 파일 버전 0.7.2). 설치 실행 금지 지침에 따라 설치 실행은 하지 않았다.
+
 ## 라운드 7 이후
 
 - [ ] 실사용 테스트에서 나온 문제 수정 (라운드마다 추가)

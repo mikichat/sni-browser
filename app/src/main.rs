@@ -163,7 +163,7 @@ fn main() -> eframe::Result<()> {
         "unicorn-https-browser",
         options,
         Box::new(move |cc| {
-            install_fonts(&cc.egui_ctx);
+            configure_egui(&cc.egui_ctx);
             Ok(Box::new(App::new(
                 screenshot,
                 start_url.unwrap_or_else(|| HOME_URL.to_owned()),
@@ -181,6 +181,14 @@ fn attach_parent_console() {
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
     }
+}
+
+/// 앱의 egui 컨텍스트를 설정한다. 글꼴을 등록하고 egui 기본 키보드 확대를 끈다.
+/// 키보드 확대를 켜 두면 Ctrl+=/-/0이 페이지 배율과 함께 툴바 UI 배율까지 바꿔 오른쪽 콤보가 잘린다.
+/// 앱의 Ctrl+=/-/0 단축키는 페이지 배율만 바꾸고 툴바 UI 크기는 그대로 둔다.
+fn configure_egui(ctx: &egui::Context) {
+    install_fonts(ctx);
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
 }
 
 fn install_fonts(ctx: &egui::Context) {
@@ -624,6 +632,93 @@ fn menu_is_open_in(ui: &egui::Ui) -> bool {
     egui::menu::BarState::load(ui.ctx(), ui.id()).is_some()
 }
 
+/// 자동완성 후보의 표시 글자를 만든다. 북마크 후보는 제목이 없어도 ★를 붙인다.
+fn suggestion_label(title: &str, url: &str, bookmark: bool) -> String {
+    let title = title.trim();
+    if bookmark {
+        if title.is_empty() {
+            format!("★ {url}")
+        } else {
+            format!("★ {title} — {url}")
+        }
+    } else if title.is_empty() {
+        url.to_string()
+    } else {
+        format!("{title} — {url}")
+    }
+}
+
+/// 방문 기록 후보와 북마크 후보를 정규화 주소 키로 합친다.
+/// 기록 후보의 순서를 지키고, 같은 페이지가 북마크에 있으면 그 자리에서 북마크(★) 후보로 바꾼다.
+/// 기록에 없는 북마크는 뒤에 붙이고, 겹치는 후보는 버린 뒤 `limit`개로 줄인다.
+fn merge_suggestions(
+    history_hits: &[(String, String)],
+    bookmark_hits: &[(String, String)],
+    limit: usize,
+) -> Vec<(String, String)> {
+    use std::collections::HashMap;
+    // 정규화 키로 북마크를 먼저 찾을 수 있게 표로 둔다. 같은 키가 둘이면 먼저 것만 쓴다.
+    let mut marks: HashMap<String, &(String, String)> = HashMap::new();
+    for mark in bookmark_hits {
+        let key = bookmarks::normalize_url(&mark.0);
+        if !key.is_empty() {
+            marks.entry(key).or_insert(mark);
+        }
+    }
+    let mut list: Vec<(String, String)> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    for visit in history_hits {
+        let key = bookmarks::normalize_url(&visit.0);
+        if key.is_empty() || keys.contains(&key) {
+            continue;
+        }
+        keys.push(key.clone());
+        match marks.get(&key) {
+            Some(mark) => list.push((mark.0.clone(), suggestion_label(&mark.1, &mark.0, true))),
+            None => list.push((visit.0.clone(), suggestion_label(&visit.1, &visit.0, false))),
+        }
+    }
+    for mark in bookmark_hits {
+        let key = bookmarks::normalize_url(&mark.0);
+        if key.is_empty() || keys.contains(&key) {
+            continue;
+        }
+        keys.push(key);
+        list.push((mark.0.clone(), suggestion_label(&mark.1, &mark.0, true)));
+    }
+    list.truncate(limit);
+    list
+}
+
+/// 북마크할 수 있는 페이지 주소면 다듬은 주소를 준다.
+/// 빈 주소(첫 UrlChanged 전)와 about: 주소는 북마크 대상이 아니므로 None이다.
+fn bookmarkable_url(url: &str) -> Option<&str> {
+    let url = url.trim();
+    if url.is_empty() || url.to_ascii_lowercase().starts_with("about:") {
+        None
+    } else {
+        Some(url)
+    }
+}
+
+/// 툴바 별(★)을 켤지 정한다. 주소창 편집값이 아니라 현재 페이지 주소를 북마크 목록과
+/// 같은 페이지 비교(`history::same_page`)로 판정한다. 페이지 주소가 비었거나 about: 주소면 ☆다.
+fn star_is_on<'a>(page_url: &str, bookmark_urls: impl IntoIterator<Item = &'a str>) -> bool {
+    let Some(page) = bookmarkable_url(page_url) else {
+        return false;
+    };
+    bookmark_urls.into_iter().any(|url| history::same_page(page, url))
+}
+
+/// 웹 사건 하나가 현재 페이지 주소를 바꾸는지 판정한다. UrlChanged만 새 주소를 주고,
+/// LoadStarted·LoadFinished·TitleChanged는 주소를 바꾸지 않는다(None).
+fn url_from_web_event(event: &WebEvent) -> Option<&str> {
+    match event {
+        WebEvent::UrlChanged(url) => Some(url.as_str()),
+        _ => None,
+    }
+}
+
 struct App {
     // 주소창 글자. 웹뷰가 주소를 바꾸면 여기에 반영한다.
     addr: String,
@@ -759,7 +854,8 @@ impl App {
             proxy_port,
             view: None,
             view_error,
-            current_url: start_url.clone(),
+            // 첫 UrlChanged 전까지는 현재 페이지 주소를 비워 둔다(별은 ☆, 북마크 불가).
+            current_url: String::new(),
             applied_site_host: None,
             suggestions: Vec::new(),
             suggest_for: String::new(),
@@ -919,18 +1015,23 @@ impl App {
         };
         for event in events {
             match event {
-                EngineEvent::Web(web) => match web {
-                    WebEvent::UrlChanged(url) => {
-                        self.current_url = url.clone();
+                EngineEvent::Web(web) => {
+                    // 현재 페이지 주소는 UrlChanged 사건에서만 갱신한다. LoadStarted에서 웹뷰 주소를 다시 읽어
+                    // 덮어쓰면 dedupe가 뒤따르는 같은 UrlChanged를 버릴 때 최종 주소가 아닌 값이 남을 수 있다.
+                    if let Some(url) = url_from_web_event(&web) {
+                        self.current_url = url.to_string();
                         self.reset_page_state();
                         if !self.addr_focused {
-                            self.addr = url.clone();
+                            self.addr = url.to_string();
                             self.suggestions.clear();
                             self.suggest_index = None;
                             self.suggest_for.clear();
                         }
-                        self.apply_site_for_url(&url);
+                        // 사이트별 설정도 주소가 바뀌는 UrlChanged에서 적용한다.
+                        self.apply_site_for_url(url);
                     }
+                    match web {
+                    WebEvent::UrlChanged(_) => {}
                     WebEvent::TitleChanged(title) => {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
                             "{title} - {APP_NAME}"
@@ -947,10 +1048,7 @@ impl App {
                         self.loading = true;
                         // 같은 주소를 다시 불러올 때도 이전 페이지의 보고가 새 상태를 더럽히지 않게 한다.
                         self.reset_page_state();
-                        if let Some(url) = self.view.as_ref().and_then(|v| v.url()) {
-                            self.current_url = url.clone();
-                            self.apply_site_for_url(&url);
-                        }
+                        // current_url과 사이트별 설정은 UrlChanged에서만 다룬다(여기서 view.url()로 덮어쓰지 않는다).
                         self.push_log("페이지 불러오기 시작");
                     }
                     WebEvent::LoadFinished => {
@@ -973,7 +1071,8 @@ impl App {
                             self.run_find(true);
                         }
                     }
-                },
+                    }
+                }
                 EngineEvent::Ui(ui_event) => match ui_event {
                     UiEvent::Shortcut(sc) => self.apply_shortcut(ctx, sc),
                     UiEvent::PageFocused => self.release_address_focus(ctx),
@@ -1056,11 +1155,10 @@ impl App {
 
     /// 북마크를 넣거나 뺀다. 툴바 ☆ 버튼과 Ctrl+D가 부른다.
     fn toggle_bookmark(&mut self) {
-        let url = self.current_url.trim().to_string();
-        if url.is_empty() || url.to_ascii_lowercase().starts_with("about:") {
+        let Some(url) = bookmarkable_url(&self.current_url).map(str::to_string) else {
             self.push_log("이 페이지는 북마크에 넣을 수 없습니다");
             return;
-        }
+        };
         if self.bookmarks.contains(&url) {
             self.bookmarks.remove(&url);
             if let Err(e) = self.bookmarks.save() {
@@ -1114,35 +1212,20 @@ impl App {
             self.suggest_for = query.clone();
             self.suggest_index = None;
         }
-        let mut list: Vec<(String, String)> = Vec::new();
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for visit in self.history.suggest(&query, 6) {
-            if !seen.insert(visit.url.clone()) {
-                continue;
-            }
-            let label = if visit.title.trim().is_empty() {
-                visit.url.clone()
-            } else {
-                format!("{} — {}", visit.title, visit.url)
-            };
-            list.push((visit.url.clone(), label));
-        }
-        for mark in self.bookmarks.search(&query) {
-            if list.len() >= 8 {
-                break;
-            }
-            if !seen.insert(mark.url.clone()) {
-                continue;
-            }
-            let label = if mark.title.trim().is_empty() {
-                mark.url.clone()
-            } else {
-                format!("★ {} — {}", mark.title, mark.url)
-            };
-            list.push((mark.url.clone(), label));
-        }
-        list.truncate(8);
-        self.suggestions = list;
+        // 후보는 (주소, 제목)으로 모아 정규화 키로 합친다. 북마크와 겹치면 ★ 표시를 남긴다.
+        let history_hits: Vec<(String, String)> = self
+            .history
+            .suggest(&query, 6)
+            .into_iter()
+            .map(|v| (v.url.clone(), v.title.clone()))
+            .collect();
+        let bookmark_hits: Vec<(String, String)> = self
+            .bookmarks
+            .search(&query)
+            .into_iter()
+            .map(|b| (b.url.clone(), b.title.clone()))
+            .collect();
+        self.suggestions = merge_suggestions(&history_hits, &bookmark_hits, 8);
         if self.suggest_index.is_some_and(|i| i >= self.suggestions.len()) {
             self.suggest_index = None;
         }
@@ -1725,7 +1808,11 @@ impl eframe::App for App {
                     if ui.button("■").clicked() {
                         self.stop_loading();
                     }
-                    let marked = self.bookmarks.contains(&self.current_url);
+                    // 별 상태는 주소창 편집값이 아니라 현재 페이지 주소를 정규화 비교해 정한다.
+                    let marked = star_is_on(
+                        &self.current_url,
+                        self.bookmarks.list().iter().map(|b| b.url.as_str()),
+                    );
                     let star = if marked { "★" } else { "☆" };
                     if ui
                         .button(star)
@@ -2707,5 +2794,126 @@ mod tests {
         // 전체 화면에서는 툴바를 그리지 않으므로 웹뷰를 가리는 팝업도 없다.
         assert_eq!(webview_cover_reason(true, true, true, true), None);
         assert_eq!(webview_cover_reason(true, false, true, false), None);
+    }
+
+    /// (주소, 제목) 쌍 목록을 만든다.
+    fn hits(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(u, t)| (u.to_string(), t.to_string())).collect()
+    }
+
+    #[test]
+    fn suggestions_merge_same_page_by_normalized_key() {
+        // 기록은 끝 슬래시가 있고 북마크는 없어도 같은 페이지로 보고 한 줄만 남긴다.
+        let history = hits(&[("https://example.com/", "Example")]);
+        let marks = hits(&[("https://example.com", "Example Bookmark")]);
+        let list = merge_suggestions(&history, &marks, 8);
+        assert_eq!(list.len(), 1);
+        // 겹치면 북마크(★) 표시를 남기고 북마크 주소를 쓴다.
+        assert_eq!(list[0].0, "https://example.com");
+        assert_eq!(list[0].1, "★ Example Bookmark — https://example.com");
+    }
+
+    #[test]
+    fn suggestions_merge_ignores_trailing_slash_fragment_case_and_default_port() {
+        let history = hits(&[
+            ("https://example.com/", "A"),
+            ("https://example.com/#top", "A"),
+            ("https://EXAMPLE.com:443", "A"),
+            ("http://example.com:80/", "B"),
+        ]);
+        let marks = hits(&[
+            ("https://example.com", "A mark"),
+            ("http://example.com", "B mark"),
+        ]);
+        let list = merge_suggestions(&history, &marks, 8);
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().all(|(_, label)| label.starts_with('★')));
+        assert_eq!(list[0].0, "https://example.com");
+        assert_eq!(list[1].0, "http://example.com");
+    }
+
+    #[test]
+    fn suggestions_keep_history_order_then_append_bookmarks_within_limit() {
+        let history = hits(&[("https://a.example/", "A"), ("https://b.example/", "")]);
+        let marks = hits(&[
+            ("https://c.example", "C mark"),
+            ("https://a.example/", "A mark"),
+            ("https://d.example", ""),
+        ]);
+        let list = merge_suggestions(&history, &marks, 3);
+        // 기록 순서를 지키고, 겹치는 북마크는 제자리에서 ★로 바뀐다.
+        assert_eq!(list[0].0, "https://a.example/");
+        assert_eq!(list[0].1, "★ A mark — https://a.example/");
+        // 제목이 없는 기록은 주소만 보인다.
+        assert_eq!(list[1], ("https://b.example/".to_string(), "https://b.example/".to_string()));
+        // 기록에 없는 북마크는 뒤에 붙고, 세 번째에서 자른다.
+        assert_eq!(list[2].0, "https://c.example");
+        assert_eq!(list[2].1, "★ C mark — https://c.example");
+        assert_eq!(list.len(), 3);
+    }
+
+    #[test]
+    fn suggestions_do_not_merge_different_query_or_path() {
+        let history = hits(&[("https://example.com/?a=1", "A"), ("https://example.com/x", "X")]);
+        let marks = hits(&[("https://example.com/?a=2", "A2"), ("https://example.com", "Root")]);
+        let list = merge_suggestions(&history, &marks, 8);
+        assert_eq!(list.len(), 4);
+    }
+
+    #[test]
+    fn suggestions_with_empty_limit_return_nothing() {
+        let history = hits(&[("https://example.com/", "A")]);
+        assert!(merge_suggestions(&history, &[], 0).is_empty());
+        assert!(merge_suggestions(&[], &[], 8).is_empty());
+    }
+
+    #[test]
+    fn star_is_on_uses_page_url_and_normalized_comparison() {
+        // 페이지 주소의 끝 슬래시·프래그먼트·대소문자·기본 포트를 무시하고 북마크 와 비교한다.
+        assert!(star_is_on("https://example.com/", ["https://example.com"]));
+        assert!(star_is_on("https://EXAMPLE.com:443/#top", ["https://example.com"]));
+        assert!(star_is_on("http://example.com:80/", ["http://example.com"]));
+        // 쿼리가 다르면 다른 페이지다.
+        assert!(!star_is_on("https://example.com/?a=1", ["https://example.com/?a=2"]));
+        // 빈 쿼리(`?`만 붙음)는 같은 페이지로 본다. 쿼리 값이 다르면 다른 페이지다.
+        assert!(star_is_on("https://example.com/?", ["https://example.com"]));
+        assert!(!star_is_on("https://example.com/?q=1/", ["https://example.com/?q=1"]));
+        // 목록에 없거나 빈 주소·about: 주소면 ☆다.
+        assert!(!star_is_on("https://example.com/", ["https://other.example"]));
+        assert!(!star_is_on("", ["https://example.com"]));
+        assert!(!star_is_on("about:blank", ["about:blank"]));
+        assert!(!star_is_on("https://example.com/", std::iter::empty()));
+    }
+
+    #[test]
+    fn current_url_changes_only_on_url_changed_event() {
+        assert_eq!(
+            url_from_web_event(&WebEvent::UrlChanged("https://example.com/".to_string())),
+            Some("https://example.com/")
+        );
+        // 로드 시작·완료·제목 사건은 현재 페이지 주소를 바꾸지 않는다.
+        assert_eq!(url_from_web_event(&WebEvent::LoadStarted), None);
+        assert_eq!(url_from_web_event(&WebEvent::LoadFinished), None);
+        assert_eq!(url_from_web_event(&WebEvent::TitleChanged("제목".to_string())), None);
+    }
+
+    #[test]
+    fn bookmarkable_url_rejects_empty_and_about_urls() {
+        // 첫 UrlChanged 전(빈 current_url)과 about: 주소는 북마크할 수 없다.
+        assert_eq!(bookmarkable_url(""), None);
+        assert_eq!(bookmarkable_url("   "), None);
+        assert_eq!(bookmarkable_url("about:blank"), None);
+        assert_eq!(bookmarkable_url("ABOUT:config"), None);
+        assert_eq!(bookmarkable_url("  https://example.com/  "), Some("https://example.com/"));
+    }
+
+    #[test]
+    fn app_egui_context_turns_off_keyboard_zoom() {
+        let ctx = egui::Context::default();
+        // egui 0.29의 기본값은 키보드로 UI 배율까지 바꾸는 기능이 켜져 있다.
+        assert!(ctx.options(|o| o.zoom_with_keyboard));
+        configure_egui(&ctx);
+        // 앱 컨텍스트에서는 꺼져 페이지 배율만 바뀐다.
+        assert!(!ctx.options(|o| o.zoom_with_keyboard));
     }
 }
