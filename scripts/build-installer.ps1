@@ -1,4 +1,8 @@
 ﻿# SNI Browser 설치 프로그램(setup.exe)을 만든다: release 빌드 후 Inno Setup(ISCC)으로 컴파일
+param(
+    # Cargo.toml과 iss 버전이 달라도 계속한다(버전을 올리는 중의 테스트 빌드용)
+    [switch]$SkipVersionCheck
+)
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -10,6 +14,16 @@ $cargoToml = Join-Path $app 'Cargo.toml'
 $versionMatch = Select-String -Path $cargoToml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
 if (-not $versionMatch) { throw "Cargo.toml에서 version을 찾지 못했다: $cargoToml" }
 $version = $versionMatch.Matches[0].Groups[1].Value
+
+# 설치 프로그램 스크립트의 AppVersion이 같은 버전인지 확인한다. 다르면 빌드를 멈춘다
+$issMatch = Select-String -Path $iss -Pattern '^\s*#define\s+AppVersion\s+"([^"]+)"' | Select-Object -First 1
+if (-not $issMatch) { throw "iss에서 AppVersion을 찾지 못했다: $iss" }
+$issVersion = $issMatch.Matches[0].Groups[1].Value
+if ($issVersion -ne $version) {
+    $mismatch = "버전이 다르다. Cargo.toml: $version, iss: $issVersion. 두 곳을 맞춘다."
+    if (-not $SkipVersionCheck) { throw "$mismatch (검사를 건너뛰려면 -SkipVersionCheck를 준다)" }
+    Write-Warning "$mismatch -SkipVersionCheck로 검사를 건너뛰고 계속한다."
+}
 
 # 산출물 경로: CARGO_TARGET_DIR가 있으면 그 아래 release, 없으면 app/target/release
 $targetRoot = $env:CARGO_TARGET_DIR
