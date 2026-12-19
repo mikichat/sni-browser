@@ -207,3 +207,10 @@
 - 검증: `cargo build` 경고 0, `cargo build --examples` 경고 0, `cargo test` 686 통과·0 실패·7 무시, `cargo test --example input_check` 5 통과. `input_check.exe <release exe>` 6회 연속 `INPUT_CHECK_OK 입력 7 건 모두 기록됨`(종료 코드 0). `scripts/verify.ps1 -Quick -TimeoutSec 300` 전 단계 PASS(cargo build 경고 0, examples 경고 0, 테스트 686/0/7, selftest PASS YouTube, curl 프록시 HTTP 200, overlay_check OVERLAY_CHECK_OK, input_check PASS `INPUT_CHECK_OK 입력 7 건 모두 기록됨`, play_check·popup_check는 -Quick으로 생략).
 - 설치 프로그램: `installer/dist/sni-browser-0.11.2-setup.exe`(4.7MB, 4,931,702바이트, 파일 버전 0.11.2), SHA256 `86f7c8e96b59e7c106d707ee7aa81950081743bca18d60d8bf25bf184e81762e`. `.sha256`와 RELEASE_NOTES에 같은 값을 적었다. push·태그·릴리스·설치 실행은 하지 않았다.
 - 참고: 가운데 클릭 탭 닫기·드래그 순서 바꾸기는 PowerShell PostMessage 실측에서 `WM_MOUSELEAVE`가 뗌 메시지를 버리는 경합으로 로그 확인을 못 했고, 탭 줄 단위 테스트와 `input_check`의 middle-down/up·move·wheel·drag 전달 기록으로 확인했다.
+
+## 라운드 20 — 자동 업데이트 결정
+
+- 기대 해시는 GitHub releases API 자산의 `digest`(`sha256:...`)를 쓴다. 별도 `.sha256` 자산을 받는 것보다 요청이 하나 적고, API 응답은 이미 TLS로 검증된다. 해시가 없으면 자동 설치하지 않고 릴리스 페이지 열기로 돌아간다.
+- 완전 무인 자동 설치 대신 "자동 다운로드 + 사용자가 누르면 설치하고 다시 시작"으로 했다. 사용 중인 탭을 갑자기 닫지 않기 위해서다.
+- 다운로드 호스트는 github.com과 GitHub 자산 호스트로 제한하고, 로컬 프록시 경유라도 rustls 인증서 검증은 그대로 둔다.
+- 실제 흐름 검증은 `SNI_UPDATE_TEST_CURRENT=0.1.0`으로 현재 버전을 낮춰 공개된 최신 릴리스로 업데이트되는지 본다.

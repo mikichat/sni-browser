@@ -336,3 +336,13 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 ## 라운드 7 이후
 
 - [ ] 실사용 테스트에서 나온 문제 수정 (라운드마다 추가)
+
+## 라운드 20 — 자동 업데이트 (0.12.0, MCode 3 + Haiku 1)
+
+새 버전을 찾으면 설치 파일을 백그라운드로 내려받아 GitHub 자산 digest로 SHA256을 검증하고, 메뉴 "설치하고 다시 시작"으로 무인 설치 후 앱을 다시 실행한다.
+
+- [ ] r20-core (MCode): `update.rs` 다운로드(리다이렉트·호스트 제한·크기 상한), SHA256 검증, 무인 설치 실행, `ring` 의존성, 버전 0.12.0
+- [ ] r20-ui (MCode): `main.rs` 자동 다운로드 상태, 메뉴 항목, `SNI_UPDATE_TEST_CURRENT` 테스트 경로
+- [ ] r20-installer (MCode): iss `/RELAUNCH=1` 재실행, 무인 설치 시 앱 종료 대기, 문서
+- [ ] r20-review (Haiku): 보안·무인 업그레이드 위험 점검
+- [ ] 병합, 테스트, 0.12.0 설치 프로그램, deskcrew 설치 확인, `SNI_UPDATE_TEST_CURRENT`로 실제 자동 업데이트 확인
