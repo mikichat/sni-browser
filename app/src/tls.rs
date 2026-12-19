@@ -1091,4 +1091,189 @@ mod tests {
             assert_eq!(cuts, vec![0], "sni {sni:?}");
         }
     }
+
+    /// 확장 하나를 만든다: 타입(2바이트) + 데이터 길이(2바이트) + 데이터.
+    fn ext(kind: u16, data: &[u8]) -> Vec<u8> {
+        let mut v = kind.to_be_bytes().to_vec();
+        v.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        v.extend_from_slice(data);
+        v
+    }
+
+    /// server_name 확장을 만든다: 목록 길이(2) + 이름 타입 0(1) + 이름 길이(2) + 이름.
+    fn sni_ext(host: &str) -> Vec<u8> {
+        let mut data = ((host.len() + 3) as u16).to_be_bytes().to_vec();
+        data.push(0);
+        data.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        data.extend_from_slice(host.as_bytes());
+        ext(0x0000, &data)
+    }
+
+    /// 세션 ID 없이 ClientHello 레코드를 손으로 만든다. `ext_block`이 None이면 확장 블록을 뺀다.
+    fn hand_hello(ext_block: Option<&[u8]>) -> Vec<u8> {
+        let mut body = vec![0x03, 0x03]; // client_version
+        body.extend_from_slice(&[0x5a; 32]); // random
+        body.push(0); // session_id 길이
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // cipher_suites: 하나
+        body.extend_from_slice(&[0x01, 0x00]); // compression_methods: null 하나
+        if let Some(exts) = ext_block {
+            body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+            body.extend_from_slice(exts);
+        }
+        let mut hs = vec![0x01];
+        hs.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        hs.extend_from_slice(&body);
+        let mut rec = vec![0x16, 0x03, 0x01];
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+        rec
+    }
+
+    /// 길이 253자(DNS 이름 최대)인 호스트 이름. 라벨은 63자 이하다.
+    fn host_253() -> String {
+        format!("{}.{}.{}.{}", "a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(61))
+    }
+
+    /// SNI 뒤에 패딩 확장을 붙여 레코드 길이 필드가 `target`이 되게 한다.
+    fn hello_with_record_len(host: &str, target: usize) -> Vec<u8> {
+        let base = hand_hello(Some(&sni_ext(host)));
+        let pad = target - (base.len() - 5) - 4;
+        hand_hello(Some(&[sni_ext(host), ext(0x0015, &vec![0u8; pad])].concat()))
+    }
+
+    #[test]
+    fn fragment_empty_input_has_no_output_and_no_cuts() {
+        assert_eq!(fragment_hello_records_with_cuts(&[], Some((10, 5))), (Vec::new(), Vec::new()));
+        assert_eq!(fragment_hello_records_with_cuts(&[], None), (Vec::new(), Vec::new()));
+        // 레코드 헤더(5바이트)보다 짧은 입력은 그대로 둔다.
+        let short = [0x16, 0x03, 0x01, 0x00];
+        assert_eq!(fragment_hello_records_with_cuts(&short, Some((6, 2))), (short.to_vec(), vec![0]));
+    }
+
+    #[test]
+    fn fragment_leaves_truncated_record_alone_at_every_length() {
+        let host = "test.example";
+        let hello = hand_hello(Some(&sni_ext(host)));
+        let at = find_sub(&hello, host.as_bytes()).unwrap();
+        // 레코드가 덜 왔으면 이름이 버퍼 안에 있어도 나누지 않는다.
+        for n in 0..hello.len() {
+            let part = &hello[..n];
+            let (out, cuts) = fragment_hello_records_with_cuts(part, Some((at, host.len())));
+            assert_eq!(out, part, "길이 {n}");
+            assert_eq!(cuts, if n == 0 { vec![] } else { vec![0] }, "길이 {n}");
+        }
+    }
+
+    #[test]
+    fn name_length_boundaries_one_to_eight() {
+        // 길이 1은 나누지 않는다. 2~7은 레코드 2개, 8부터 이름 중간에 경계를 하나 더 둔다.
+        for (len, records) in [(1usize, 1usize), (2, 2), (7, 2), (8, 3)] {
+            let host = "x".repeat(len);
+            let hello = hand_hello(Some(&sni_ext(&host)));
+            let at = find_sub(&hello, host.as_bytes()).unwrap();
+            let (out, _) = fragment_hello_records_with_cuts(&hello, Some((at, len)));
+            assert_eq!(count_records(&out), records, "이름 길이 {len}");
+        }
+    }
+
+    #[test]
+    fn fragment_long_name_253_splits_into_three_records() {
+        let host = host_253();
+        let hello = hand_hello(Some(&sni_ext(&host)));
+        let at = find_sub(&hello, host.as_bytes()).unwrap();
+        let (out, cuts) = fragment_hello_records_with_cuts(&hello, Some((at, 253)));
+        let mid = at + 253 / 2;
+        let records = parse_records(&out);
+        let starts: Vec<usize> = records.iter().map(|(s, _)| *s).collect();
+        assert_eq!(starts, vec![0, at + 1, mid + 5]);
+        assert_eq!(find_sub(&out, host.as_bytes()), None, "이름이 한 덩어리로 남으면 안 된다");
+        let joined: Vec<u8> = records.iter().flat_map(|(_, b)| b.iter().copied()).collect();
+        assert_eq!(joined, hello[5..].to_vec());
+        assert!(cuts.windows(2).all(|w| w[0] < w[1]), "{cuts:?}");
+        assert!(cuts.iter().all(|&c| c < out.len()), "{cuts:?}");
+        assert!(cuts.contains(&at) && cuts.contains(&(at + 1)) && cuts.contains(&(mid + 5)), "{cuts:?}");
+    }
+
+    #[test]
+    fn fragment_long_name_followed_by_padding_gets_chunk_cuts_after_name() {
+        let host = host_253();
+        let hello = hand_hello(Some(&[sni_ext(&host), ext(0x0015, &[0u8; 150])].concat()));
+        let at = find_sub(&hello, host.as_bytes()).unwrap();
+        let (out, cuts) = fragment_hello_records_with_cuts(&hello, Some((at, 253)));
+        let records = parse_records(&out);
+        // 세 번째 레코드는 이름 중간(at+126)에서 시작한다. 이름 끝은 그 레코드 본문 127바이트 지점이다.
+        let name_end_out = records[2].0 + 5 + 127;
+        assert!(cuts.contains(&name_end_out), "{cuts:?}");
+        assert!(cuts.contains(&(name_end_out + 64)), "이름 뒤 CHUNK 조각: {cuts:?}");
+        assert!(cuts.iter().all(|&c| c < out.len()), "{cuts:?}");
+    }
+
+    #[test]
+    fn fragment_keeps_length_fields_exact_near_record_maximum() {
+        let host = "test.example";
+        for target in [0x4000usize, 0x4001, 0xffff] {
+            let hello = hello_with_record_len(host, target);
+            assert_eq!(u16::from_be_bytes([hello[3], hello[4]]) as usize, target, "입력 레코드 길이");
+            let at = find_sub(&hello, host.as_bytes()).unwrap();
+            let (out, cuts) = fragment_hello_records_with_cuts(&hello, Some((at, host.len())));
+            // parse_records가 각 길이 필드가 버퍼 안에 맞는지 확인한다.
+            let records = parse_records(&out);
+            assert_eq!(records.len(), 3, "레코드 길이 {target}");
+            assert_eq!(out.len(), hello.len() + 10, "레코드 헤더 2개가 늘어야 한다");
+            let joined: Vec<u8> = records.iter().flat_map(|(_, b)| b.iter().copied()).collect();
+            assert_eq!(joined, hello[5..].to_vec(), "레코드 길이 {target}");
+            assert!(cuts.windows(2).all(|w| w[0] < w[1]), "{cuts:?}");
+            assert!(cuts.iter().all(|&c| c < out.len()), "{cuts:?}");
+            let plan = first_flight_plan(&hello, true, true);
+            assert_eq!(plan.records, 3, "레코드 길이 {target}");
+            assert_eq!(plan.sni, Some((at, host.len())), "레코드 길이 {target}");
+        }
+    }
+
+    #[test]
+    fn split_plan_empty_input_is_empty_even_with_sni() {
+        assert!(split_plan(&[], Some((0, 1)), true).is_empty());
+    }
+
+    #[test]
+    fn split_plan_name_edges_do_not_panic_or_overflow() {
+        let hello = vec![0u8; 100];
+        assert_eq!(split_plan(&hello, Some((50, 500)), true), vec![0..51, 51..100], "이름이 버퍼를 넘침");
+        assert_eq!(split_plan(&hello, Some((50, 0)), true), vec![0..50, 50..100], "이름 길이 0");
+        assert_eq!(split_plan(&hello, Some((100, 5)), true), vec![0..100], "이름 시작이 버퍼 끝");
+        assert_eq!(split_plan(&hello, Some((usize::MAX, usize::MAX)), true), vec![0..100], "덧셈 넘침");
+        assert_eq!(split_plan(&[0u8], Some((0, 1)), true), vec![0..1], "한 바이트");
+    }
+
+    #[test]
+    fn split_plan_chunk_edges_at_multiples_and_record_maximum() {
+        assert_eq!(split_plan(&[0u8; 65], Some((0, 1)), true), vec![0..1, 1..65]);
+        assert_eq!(split_plan(&[0u8; 66], Some((0, 1)), true), vec![0..1, 1..65, 65..66]);
+        // 레코드 최대 길이 근처(65540바이트)도 조각이 빠짐없이 이어진다.
+        let big = vec![0u8; 65540];
+        let plan = split_plan(&big, Some((100, 300)), true);
+        assert_eq!(plan[0], 0..101);
+        assert_eq!(plan.len(), 1 + (65540 - 101 + 63) / 64);
+        assert_eq!(plan.last().unwrap().end, 65540);
+        assert!(plan[1..].iter().all(|r| r.len() <= 64));
+    }
+
+    #[test]
+    fn dechunk_truncated_and_size_only_bodies() {
+        assert!(dechunk(b"3\r\n").is_empty(), "크기 줄만 있음");
+        assert_eq!(dechunk(b"3\r\nab"), b"ab", "데이터가 덜 옴");
+        assert_eq!(dechunk(b"3\r\nabc"), b"abc", "CRLF 없이 끝남");
+        assert_eq!(dechunk(b"3\r\nabc\r\n5\r\n"), b"abc", "다음 청크 데이터가 없음");
+    }
+
+    #[test]
+    fn dechunk_hex_case_and_large_size_values() {
+        assert_eq!(dechunk(b"A\r\n0123456789\r\n0\r\n\r\n"), b"0123456789", "대문자 16진수");
+        assert_eq!(dechunk(b"7fffffffffffffff\r\nabc"), b"abc", "끝을 넘는 큰 크기");
+    }
+
+    #[test]
+    fn dechunk_data_that_looks_like_terminator_is_kept() {
+        assert_eq!(dechunk(b"5\r\n0\r\n\r\n\r\n0\r\n\r\n"), b"0\r\n\r\n");
+    }
 }
