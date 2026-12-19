@@ -1,7 +1,7 @@
 // 가림막·레이어 광고 제거가 지우면 안 되는 정상 고정 요소를 지우는지 검사하는 예제
 //
 // 사용법: cargo run --example overlay_fp_check
-// 로컬 HTTP 페이지 세 개를 차례로 연다. 각 페이지의 data-keep 요소는 지워지면 안 된다.
+// 로컬 HTTP 페이지 네 개를 차례로 연다. 각 페이지의 data-keep 요소는 지워지면 안 된다.
 // 3초 뒤 evaluate_script로 요소가 남아 있고 보이는지 보고, 페이지 안의 MutationObserver가 data-keep 요소가 DOM에서 빠지면 IPC(제목 메시지)로 알린다.
 // 결과는 FP_CHECK_OK 또는 FP_CHECK_FAIL이다. 실패하면 지워진 요소 이름을 먼저 내고 종료 코드 1로 끝난다.
 // poll_overlay_removals 결과는 검사가 끝날 때 함께 낸다. 같은 출처의 iframe 안 data-keep 요소도 본다.
@@ -35,8 +35,9 @@ struct Page {
     keep: &'static [&'static str],
 }
 
-/// 검사 대상 페이지. 고정 헤더·쿠키 배너·반투명 모달, 로딩 스피너·드래그 오버레이·video 전체 화면, 채팅 위젯(고정 위치 + 같은 서버 iframe)이다.
-const PAGES: [Page; 3] = [
+/// 검사 대상 페이지. 고정 헤더·쿠키 배너·반투명 모달, 로딩 스피너·드래그 오버레이·video 전체 화면, 채팅 위젯(고정 위치 + 같은 서버 iframe),
+/// 토큰 없는 고정 미니 플레이어와 긴 글자의 고정 프로모 배너다.
+const PAGES: [Page; 4] = [
     Page {
         path: "header.html",
         body: HEADER_BODY,
@@ -51,6 +52,11 @@ const PAGES: [Page; 3] = [
         path: "chat.html",
         body: CHAT_BODY,
         keep: &["chat-widget", "chat-iframe", "chat-frame-body"],
+    },
+    Page {
+        path: "promo.html",
+        body: PROMO_BODY,
+        keep: &["mini-player", "ad-player", "promo-banner"],
     },
 ];
 
@@ -71,6 +77,13 @@ const PLAYER_BODY: &str = r##"<div data-keep="video-fullscreen" style="position:
 
 const CHAT_BODY: &str = r#"<p>채팅 위젯 검사 페이지</p>
 <div data-keep="chat-widget" style="position:fixed;right:16px;bottom:16px;width:300px;height:250px;background:#fff;border:1px solid #888;z-index:100"><iframe data-keep="chat-iframe" src="chat-frame.html" width="300" height="250" style="border:0;display:block"></iframe></div>"#;
+
+/// 오탐 방지 페이지. 광고 토큰이 없는 고정 미니 플레이어(video+controls+짧은 제목 글자), 약한 토큰(ad)만 있고 글자 없는 video 미니 플레이어와
+/// 광고 토큰(promo·banner)은 있지만 보이는 글자가 20자 이상인 고정 프로모 배너를 둔다. 둘 다 남아야 한다.
+const PROMO_BODY: &str = r#"<p>미니 플레이어·프로모 배너 검사 페이지</p>
+<div data-keep="mini-player" style="position:fixed;right:12px;bottom:12px;width:320px;height:180px;background:#000;color:#fff;z-index:70"><video controls style="display:block;width:320px;height:140px;background:#000"></video><div style="padding:4px 8px">미니 플레이어</div></div>
+<div data-keep="ad-player" class="ad-player" style="position:fixed;right:12px;top:12px;width:240px;height:135px;background:#000;z-index:70"><video muted playsinline style="display:block;width:240px;height:135px;background:#000"></video></div>
+<div data-keep="promo-banner" id="promo-banner" style="position:fixed;left:12px;bottom:12px;width:320px;height:96px;display:flex;align-items:center;gap:10px;padding:10px;box-sizing:border-box;background:#fff3c4;border:1px solid #e0a800;z-index:70"><img alt="" width="56" height="56" style="display:block;width:56px;height:56px;background:#f80"><span>오늘만 특가! 신규 가입 회원에게 첫 달 요금을 50% 할인해 드립니다. 지금 바로 확인해 보세요.</span></div>"#;
 
 /// 최상위 페이지에 넣는 감시 스크립트. data-keep 요소가 DOM에서 빠지면 IPC 제목 메시지로 알린다.
 /// iframe 안의 제거는 이 스크립트가 보지 못하므로 evaluate_script 검사가 맡는다.
