@@ -1,6 +1,6 @@
 [package]
 name = "unicorn-https-browser"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2021"
 license = "MIT"
 description = "SNI 분할 프록시와 DoH를 쓰는 Windows 데스크톱 브라우저"
