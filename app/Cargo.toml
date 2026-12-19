@@ -1,6 +1,6 @@
 [package]
 name = "unicorn-https-browser"
-version = "0.11.3"
+version = "0.12.0"
 edition = "2021"
 license = "MIT"
 description = "SNI 분할 프록시와 DoH를 쓰는 Windows 데스크톱 브라우저"
@@ -12,6 +12,7 @@ egui = "0.29"
 image = { version = "0.25", default-features = false, features = ["png"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "0.26"
+ring = "0.17"
 encoding_rs = "0.8"
 wry = "0.58"
 windows = { version = "0.62", features = ["Win32_System_Console"] }
