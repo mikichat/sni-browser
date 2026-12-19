@@ -90,6 +90,12 @@ const MAX_TAB_VIEWS: usize = 15;
 /// 세션을 주기적으로 저장하는 간격(초).
 const SESSION_SAVE_SECS: u64 = 30;
 
+/// 앱을 시작하고 업데이트 확인을 처음 시도하기까지 기다리는 시간(초).
+const UPDATE_CHECK_DELAY_SECS: u64 = 30;
+
+/// 백그라운드 업데이트 확인 스레드가 보내는 결과.
+type UpdateMsg = Result<update::Release, String>;
+
 /// 탭 줄 높이. 설계 명세의 두 줄(36 + 44 = 80px)을 이룬다.
 const TAB_ROW_H: f32 = 36.0;
 /// 탐색 줄 높이.
@@ -272,6 +278,10 @@ struct Settings {
     restore_session: bool,
     /// 하단 패킷 처리 기록 패널을 펼쳤는지. 기본은 접힘이다.
     log_panel_open: bool,
+    /// 업데이트 확인. 시작 30초 뒤와 하루 1회 GitHub 최신 릴리스를 조회한다. 기본은 켬이다.
+    check_updates: bool,
+    /// 마지막 업데이트 확인 시각(유닉스 초). 0이면 한 번도 확인하지 않았다.
+    last_update_check: u64,
 }
 
 impl Default for Settings {
@@ -287,6 +297,8 @@ impl Default for Settings {
             window: DEFAULT_WINDOW,
             restore_session: true,
             log_panel_open: false,
+            check_updates: true,
+            last_update_check: 0,
         }
     }
 }
@@ -464,7 +476,7 @@ fn save_settings(s: &Settings) -> Result<(), String> {
 /// 설정 값을 JSON 텍스트로 만든다. 값이 bool, 숫자, 문자열뿐이라 직접 쓴다.
 fn format_settings(s: &Settings) -> String {
     format!(
-        "{{\n  \"split_sni\": {},\n  \"use_doh\": {},\n  \"tls_record_split\": {},\n  \"popup_policy\": \"{}\",\n  \"block_ads\": {},\n  \"remove_overlays\": {},\n  \"restore_session\": {},\n  \"log_panel_open\": {},\n  \"search_engine\": \"{}\",\n  \"window_width\": {},\n  \"window_height\": {}\n}}\n",
+        "{{\n  \"split_sni\": {},\n  \"use_doh\": {},\n  \"tls_record_split\": {},\n  \"popup_policy\": \"{}\",\n  \"block_ads\": {},\n  \"remove_overlays\": {},\n  \"restore_session\": {},\n  \"log_panel_open\": {},\n  \"check_updates\": {},\n  \"last_update_check\": {},\n  \"search_engine\": \"{}\",\n  \"window_width\": {},\n  \"window_height\": {}\n}}\n",
         s.split_sni,
         s.use_doh,
         s.tls_record_split,
@@ -473,6 +485,8 @@ fn format_settings(s: &Settings) -> String {
         s.remove_overlays,
         s.restore_session,
         s.log_panel_open,
+        s.check_updates,
+        s.last_update_check,
         s.search_engine.key(),
         s.window[0],
         s.window[1]
@@ -518,6 +532,10 @@ fn parse_settings(text: &str) -> Settings {
         window: [size("window_width", d.window[0]), size("window_height", d.window[1])],
         restore_session: flag("restore_session", d.restore_session),
         log_panel_open: flag("log_panel_open", d.log_panel_open),
+        check_updates: flag("check_updates", d.check_updates),
+        last_update_check: json_raw(text, "last_update_check")
+            .and_then(|v| v.trim().trim_matches('"').parse::<u64>().ok())
+            .unwrap_or(d.last_update_check),
     }
 }
 
@@ -1314,6 +1332,14 @@ struct App {
     fullscreen: bool,
     // 기록 패널을 펼쳤는지. 기본은 접힘이며 설정 파일에 저장한다.
     log_open: bool,
+    // 설정 check_updates. 켜면 시작 30초 뒤와 하루 1회 백그라운드에서 새 버전을 확인한다.
+    check_updates: bool,
+    // 마지막 업데이트 확인 시각(유닉스 초). 설정 파일에 저장한다.
+    last_update_check: u64,
+    // 백그라운드 업데이트 확인 스레드의 결과 수신기. 확인 중이 아니면 None이다.
+    update_rx: Option<Receiver<UpdateMsg>>,
+    // 새 버전이 있으면 그 릴리스. ⋯ 버튼의 점과 메뉴 맨 위 항목에 쓴다.
+    update_available: Option<update::Release>,
     // 프록시와 공유하는 설정. 체크박스가 바로 바꾼다.
     settings: Arc<ProxyConfig>,
     // 마지막으로 연 창의 안쪽 크기. 전체 화면이 아닐 때 갱신하고 종료할 때 저장한다.
@@ -1480,6 +1506,10 @@ impl App {
             webview_hidden_reason: None,
             fullscreen: false,
             log_open: saved.log_panel_open,
+            check_updates: saved.check_updates,
+            last_update_check: saved.last_update_check,
+            update_rx: None,
+            update_available: None,
             settings,
             window: saved.window,
             popup_policy: saved.popup_policy,
@@ -1688,6 +1718,124 @@ impl App {
             }
         }
         self.push_log(format!("탭 닫음: {label}"));
+    }
+
+    /// 탭의 웹뷰를 새로고침한다. 아직 웹뷰가 없는 백그라운드 탭은 활성화될 때 새로 불러온다.
+    fn reload_tab(&mut self, id: TabId) {
+        let Some(tab) = self.tabs.get(id) else {
+            return;
+        };
+        let label = tabs::display_title(tab, 24);
+        if let Some(view) = self.views.get(&id) {
+            if let Err(e) = view.reload() {
+                self.push_log(format!("탭 새로고침 실패: {label}: {e}"));
+                return;
+            }
+        }
+        self.push_log(format!("탭 새로고침: {label}"));
+    }
+
+    /// 탭을 복제해 원본 바로 뒤에 새 탭으로 열고 활성화한다. 복제본은 고정하지 않은 일반 탭이다.
+    fn duplicate_tab(&mut self, id: TabId) {
+        if self.tabs.get(id).is_none() {
+            return;
+        }
+        if self.tabs.len() >= tabs::MAX_TABS {
+            self.push_log(format!("탭이 가득 찼습니다 (최대 {}개)", tabs::MAX_TABS));
+            return;
+        }
+        let old = self.tabs.active_id();
+        self.park_active_tab();
+        let new_id = self.tabs.duplicate(id);
+        if let Some(view) = self.views.get(&old) {
+            let _ = view.set_visible(false);
+        }
+        self.load_active_tab(new_id);
+        self.touch_tab(new_id);
+        let label = self.tab_label(new_id);
+        self.push_log(format!("탭 복제: {label}"));
+        self.evict_tab_views();
+    }
+
+    /// 탭을 고정하거나 고정을 푼다. 고정 상태는 세션 파일에 바로 저장한다.
+    fn set_tab_pinned(&mut self, id: TabId, pin: bool) {
+        let Some(tab) = self.tabs.get(id) else {
+            return;
+        };
+        if tab.pinned == pin {
+            return;
+        }
+        let label = tabs::display_title(tab, 24);
+        let changed = if pin {
+            self.tabs.pin(id)
+        } else {
+            self.tabs.unpin(id)
+        };
+        if changed {
+            self.push_log(format!(
+                "탭 {}: {label}",
+                if pin { "고정" } else { "고정 해제" }
+            ));
+            self.save_session_now(true);
+        }
+    }
+
+    /// 기준 탭을 빼고 고정 탭이 아닌 다른 탭을 모두 닫는다.
+    fn close_other_tabs(&mut self, id: TabId) {
+        if self.tabs.get(id).is_none() {
+            return;
+        }
+        let targets: Vec<TabId> = self
+            .tabs
+            .iter()
+            .filter(|t| t.id != id && !t.pinned)
+            .map(|t| t.id)
+            .collect();
+        self.close_tab_targets(&targets);
+    }
+
+    /// 기준 탭 오른쪽의 고정이 아닌 탭을 모두 닫는다.
+    fn close_tabs_to_right(&mut self, id: TabId) {
+        let Some(i) = self.tabs.index_of(id) else {
+            return;
+        };
+        let targets: Vec<TabId> = self
+            .tabs
+            .iter()
+            .skip(i + 1)
+            .filter(|t| !t.pinned)
+            .map(|t| t.id)
+            .collect();
+        self.close_tab_targets(&targets);
+    }
+
+    /// 여러 탭을 순서대로 닫고 닫은 탭의 웹뷰와 상태를 정리한다. 활성 탭이 닫혔으면 새 활성 탭을 불러온다.
+    fn close_tab_targets(&mut self, targets: &[TabId]) {
+        if targets.is_empty() {
+            return;
+        }
+        let active_before = self.tabs.active_id();
+        let labels: Vec<String> = targets.iter().map(|id| self.tab_label(*id)).collect();
+        let Some(next) = self.tabs.close_by_ids(targets) else {
+            return;
+        };
+        for id in targets {
+            self.views.remove(id);
+            self.view_used.remove(id);
+            self.tab_state.remove(id);
+            if self.visibility_for == Some(*id) {
+                self.visibility_for = None;
+            }
+        }
+        for label in &labels {
+            self.push_log(format!("탭 닫음: {label}"));
+        }
+        if self.tabs.active_id() != active_before {
+            let next_id = self.tabs.active_id();
+            let _ = next;
+            self.load_active_tab(next_id);
+            self.touch_tab(next_id);
+        }
     }
 
     /// 가장 최근에 닫은 탭을 다시 연다. 그 탭의 웹뷰는 활성화되면 그 주소로 새로 만든다.
@@ -2439,21 +2587,95 @@ impl App {
         self.save_current_settings();
     }
 
+    /// 기록 파일에만 조용히 한 줄 남긴다. 업데이트 확인 실패처럼 패널에 띄우지 않을 기록에 쓴다.
+    fn logfile_only(&self, line: &str) {
+        if let Some(file) = &self.logfile {
+            file.write_line(line);
+        }
+    }
+
+    /// 업데이트 확인 때가 되면 백그라운드 스레드에서 최신 릴리스를 조회한다.
+    /// 시작 30초가 지났고, 설정 check_updates가 켜져 있고, 마지막 확인에서 하루가 지났을 때만 한 번 시작한다.
+    fn maybe_start_update_check(&mut self, ctx: &egui::Context) {
+        if !self.check_updates || self.update_rx.is_some() || self.update_available.is_some() {
+            return;
+        }
+        if self.started_at.elapsed() < std::time::Duration::from_secs(UPDATE_CHECK_DELAY_SECS) {
+            return;
+        }
+        let Some(port) = self.proxy_port else {
+            return;
+        };
+        let now = history::now_unix();
+        if !update::should_check(self.last_update_check, now) {
+            return;
+        }
+        self.last_update_check = now;
+        self.save_current_settings();
+        let (tx, rx) = channel::<UpdateMsg>();
+        self.update_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = update::fetch_latest(port).and_then(|json| {
+                update::parse_latest(&json)
+                    .ok_or_else(|| "릴리스 응답을 해석하지 못했습니다".to_string())
+            });
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    /// 백그라운드 업데이트 확인 결과를 반영한다. 새 버전이면 ⋯ 버튼의 점과 메뉴 항목이 생기고,
+    /// 최신이거나 실패하면 아무것도 보이지 않는다. 실패는 기록 파일에만 남긴다.
+    fn poll_update_check(&mut self) {
+        let Some(rx) = &self.update_rx else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(_) => return,
+        };
+        self.update_rx = None;
+        let current = env!("CARGO_PKG_VERSION");
+        match result {
+            Ok(release) => {
+                if update::is_newer(current, release.version) {
+                    self.logfile_only(&format!(
+                        "업데이트 확인: 새 버전 {} (현재 {})",
+                        release.tag, current
+                    ));
+                    self.update_available = Some(release);
+                } else {
+                    self.update_available = None;
+                    self.logfile_only(&format!(
+                        "업데이트 확인: 최신 {} (현재 {})",
+                        release.tag, current
+                    ));
+                }
+            }
+            Err(e) => {
+                self.logfile_only(&format!("업데이트 확인 실패: {e}"));
+            }
+        }
+    }
+
     /// 상단 두 줄(탭 줄 36px + 탐색 줄 44px)과 필요하면 찾기 줄을 그린다.
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let active_id = self.tabs.active_id();
-        let titled: Vec<(TabId, String, bool)> = self
+        let titled: Vec<(TabId, String, bool, bool)> = self
             .tabs
             .iter()
-            .map(|tab| (tab.id, tabs::display_title(tab, 200), tab.loading))
+            .map(|tab| (tab.id, tabs::display_title(tab, 200), tab.loading, tab.pinned))
             .collect();
         let views: Vec<TabView> = titled
             .iter()
-            .map(|(id, title, loading)| TabView {
+            .map(|(id, title, loading, pinned)| TabView {
                 id: *id,
                 title: title.as_str(),
                 loading: *loading,
                 active: *id == active_id,
+                pinned: *pinned,
+                favicon: None,
             })
             .collect();
         let actions = tabstrip::tab_strip(ui, &views, TAB_ROW_H);
@@ -2481,6 +2703,12 @@ impl App {
                         }
                     }
                 }
+                TabAction::Reload(id) => self.reload_tab(id),
+                TabAction::Duplicate(id) => self.duplicate_tab(id),
+                TabAction::Pin(id) => self.set_tab_pinned(id, true),
+                TabAction::Unpin(id) => self.set_tab_pinned(id, false),
+                TabAction::CloseOthers(id) => self.close_other_tabs(id),
+                TabAction::CloseToRight(id) => self.close_tabs_to_right(id),
             }
         }
         self.nav_row(ui);
@@ -2535,6 +2763,14 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let more = theme::icon_button(ui, Icon::More, "더보기 메뉴", true);
                     self.more_rect = more.rect;
+                    // 새 버전이 있으면 ⋯ 버튼 오른쪽 위에 SIGNAL 점을 찍는다.
+                    if self.check_updates && self.update_available.is_some() {
+                        ui.painter().circle_filled(
+                            egui::pos2(more.rect.right() - 8.0, more.rect.top() + 8.0),
+                            3.0,
+                            color::SIGNAL,
+                        );
+                    }
                     if more.clicked() {
                         let was = self.more_open;
                         self.close_overlays();
@@ -3038,6 +3274,7 @@ impl App {
         let mut new_record: Option<bool> = None;
         let mut new_overlays: Option<bool> = None;
         let mut new_block_ads: Option<bool> = None;
+        let mut new_check_updates: Option<bool> = None;
         let mut new_popup: Option<PopupPolicy> = None;
         let mut new_site_only: Option<bool> = None;
         let mut new_autoplay: Option<bool> = None;
@@ -3116,6 +3353,19 @@ impl App {
         let mut v = block_ads;
         if widgets::switch_row(ui, "광고 도메인 차단", None, &mut v) {
             new_block_ads = Some(v);
+        }
+        let mut v = self.check_updates;
+        if widgets::switch_row(
+            ui,
+            "업데이트 확인",
+            Some(if self.check_updates {
+                "켬: 하루 1회 새 버전 확인"
+            } else {
+                "끔: 확인하지 않음"
+            }),
+            &mut v,
+        ) {
+            new_check_updates = Some(v);
         }
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("팝업").size(13.0).color(color::TEXT));
@@ -3262,6 +3512,22 @@ impl App {
             self.settings.block_ads.store(on, Ordering::Relaxed);
             self.on_setting_changed("광고 도메인 차단", on);
         }
+        if let Some(on) = new_check_updates {
+            self.check_updates = on;
+            if !on {
+                self.update_available = None;
+            }
+            self.push_log(format!(
+                "업데이트 확인: {}. {}",
+                onoff(on),
+                if on {
+                    "하루 1회 GitHub 최신 릴리스를 확인합니다."
+                } else {
+                    "조회하지 않습니다."
+                }
+            ));
+            self.save_current_settings();
+        }
         if toggle_blocked_list {
             self.blocked_list_open = !self.blocked_list_open;
         }
@@ -3399,7 +3665,22 @@ impl App {
         let mut clear_finished = false;
         let mut open_dl_path: Option<PathBuf> = None;
         let mut set_engine: Option<SearchEngine> = None;
+        let mut open_update: Option<String> = None;
 
+        // 새 버전이 있으면 메뉴 맨 위에 "업데이트 0.x.y 받기" 항목을 둔다. 누르면 릴리스 페이지를 새 탭으로 연다.
+        if self.check_updates {
+            if let Some(release) = &self.update_available {
+                let version = release.tag.trim_start_matches(['v', 'V']);
+                let label = format!("업데이트 {version} 받기");
+                if menu_row(ui, &label, None)
+                    .on_hover_text("릴리스 페이지를 새 탭으로 엽니다")
+                    .clicked()
+                {
+                    open_update = Some(release.html_url.clone());
+                }
+                ui.separator();
+            }
+        }
         if menu_row(ui, "새 탭", Some("Ctrl+T")).clicked() {
             new_tab = true;
         }
@@ -3472,7 +3753,11 @@ impl App {
             open_logs = true;
         }
 
-        if new_tab {
+        if let Some(url) = open_update {
+            self.open_tab(&url, false, true);
+            self.push_log(format!("업데이트 페이지 열기: {url}"));
+            self.close_overlays();
+        } else if new_tab {
             self.open_tab(HOME_URL, false, true);
             self.close_overlays();
         } else if reopen {
@@ -3854,6 +4139,8 @@ impl App {
             window: self.window,
             restore_session: self.restore_session,
             log_panel_open: self.log_open,
+            check_updates: self.check_updates,
+            last_update_check: self.last_update_check,
         }
     }
 }
@@ -3881,6 +4168,9 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.drain_logs();
         self.watch_window_state(ctx);
+        // 백그라운드 업데이트 확인 결과를 반영하고, 조건이 되면 새 확인을 시작한다.
+        self.poll_update_check();
+        self.maybe_start_update_check(ctx);
         // 30초마다 열린 탭 세션을 저장한다. 스크린샷 모드는 세션 파일을 건드리지 않는다.
         if self.last_session_save.elapsed() >= std::time::Duration::from_secs(SESSION_SAVE_SECS) {
             self.last_session_save = Instant::now();
@@ -4311,6 +4601,8 @@ mod tests {
             window: [900.5, 640.0],
             restore_session: false,
             log_panel_open: true,
+            check_updates: false,
+            last_update_check: 1_700_000_000,
         };
         let text = format_settings(&s);
         assert!(text.contains("\"popup_policy\": \"block\""));
