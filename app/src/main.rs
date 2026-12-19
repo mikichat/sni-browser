@@ -9,11 +9,19 @@
 //! 본문은 WebView2 자식 웹뷰가 맡고, 웹뷰는 앱 안의 로컬 프록시(`proxy.rs`)만 쓴다.
 //! 진단용 텍스트 경로(`fetch`)와 `--selftest`는 그대로 남아 있다.
 
+mod bookmarks;
 mod dns;
 mod doh;
+mod downloads;
 mod hello;
+mod history;
 mod html;
+mod logfile;
+mod omnibox;
+mod page_tools;
 mod proxy;
+mod site_settings;
+mod strategy;
 mod tls;
 mod webview;
 
