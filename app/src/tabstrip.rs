@@ -1,20 +1,12 @@
 //! 탭 줄 위젯: 탭 그리기, 클릭·가운데 클릭·✕·드래그 판정, 가로 스크롤, 탭 폭과 제목 말줄임 계산 (r15-tabstrip)
-#![allow(dead_code)]
 
 use std::f32::consts::{PI, TAU};
 use std::time::Duration;
 
+use crate::theme::{self, color};
 use eframe::egui::{
     Align2, Color32, FontId, Mesh, Painter, Pos2, Rect, Rounding, Sense, Shape, Stroke, Ui, Vec2,
 };
-
-// 색 토큰은 toolbar-spec.md의 값이다. 다른 모듈과 공유하게 되면 한 곳으로 모은다.
-const CHROME: Color32 = Color32::from_rgb(0x20, 0x25, 0x2D);
-const SURFACE: Color32 = Color32::from_rgb(0x2A, 0x30, 0x39);
-const LINE: Color32 = Color32::from_rgb(0x36, 0x3D, 0x48);
-const TEXT: Color32 = Color32::from_rgb(0xDC, 0xE3, 0xEA);
-const DIM: Color32 = Color32::from_rgb(0x8A, 0x95, 0xA3);
-const SIGNAL: Color32 = Color32::from_rgb(0xF0, 0xB2, 0x3A);
 
 const TAB_W_MAX: f32 = 220.0;
 const TAB_W_MIN: f32 = 120.0;
@@ -31,8 +23,6 @@ const CLOSE_SIZE: f32 = 18.0;
 const CLOSE_GAP: f32 = 6.0; // ✕와 제목 사이 여백. ✕ 자리는 항상 비워 둬서 hover해도 제목이 움직이지 않는다.
 const NEW_SIZE: f32 = 28.0;
 const NEW_MARGIN_BOTTOM: f32 = 2.0;
-const ICON_STROKE: f32 = 1.8;
-const ICON_HALF: f32 = 4.5;
 const FADE_W: f32 = 16.0; // 양 끝 흐림 그라데이션 폭
 const DRAG_ALPHA: f32 = 0.55; // 끌리는 탭의 불투명도 배수
 const DROP_LINE_W: f32 = 2.0;
@@ -149,7 +139,7 @@ pub fn tab_strip(ui: &mut Ui, tabs: &[TabView], height: f32) -> Vec<TabAction> {
     let mut actions = Vec::new();
     let (strip, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
     let painter = ui.painter().clone();
-    painter.rect_filled(strip, 0.0, CHROME);
+    painter.rect_filled(strip, 0.0, color::CHROME);
 
     let n = tabs.len();
     let tab_h = TAB_H.min(height);
@@ -215,8 +205,10 @@ pub fn tab_strip(ui: &mut Ui, tabs: &[TabView], height: f32) -> Vec<TabAction> {
         let resp = ui.interact(vis, ui.id().with(("tab", tab.id)), Sense::click_and_drag());
         let show_close = tab.active || resp.hovered();
         let close_vis = close_rect(*rect).intersect(view);
-        let close = (show_close && close_vis.is_positive())
-            .then(|| ui.interact(close_vis, ui.id().with(("close", tab.id)), Sense::click()));
+        let close = (show_close && close_vis.is_positive()).then(|| {
+            ui.interact(close_vis, ui.id().with(("close", tab.id)), Sense::click())
+                .on_hover_text("탭 닫기 (Ctrl+W)")
+        });
         let close_hover = close.as_ref().is_some_and(|c| c.hovered());
         let close_clicked = close.as_ref().is_some_and(|c| c.clicked());
         if tab.loading {
@@ -245,7 +237,7 @@ pub fn tab_strip(ui: &mut Ui, tabs: &[TabView], height: f32) -> Vec<TabAction> {
         }
     }
 
-    // 끌리는 탭은 포인터를 따라 가로로 움직이고 반투명하게 그린다. 놓일 자리에는 SIGNAL 세로선을 긋는다.
+    // 끌리는 탭은 포인터를 따라 가로로 움직이고 반투명하게 그린다. 놓일 자리에는 color::SIGNAL 세로선을 긋는다.
     if let Some((i, style, pointer)) = dragging {
         if let (Some(p), Some(origin)) = (pointer, ui.input(|inp| inp.pointer.press_origin())) {
             let moved = rects[i].translate(Vec2::new(p.x - origin.x, 0.0));
@@ -265,7 +257,7 @@ pub fn tab_strip(ui: &mut Ui, tabs: &[TabView], height: f32) -> Vec<TabAction> {
                         Pos2::new(line_x + DROP_LINE_W / 2.0, strip.bottom()),
                     ),
                     0.0,
-                    SIGNAL,
+                    color::SIGNAL,
                 );
             }
         }
@@ -283,11 +275,17 @@ pub fn tab_strip(ui: &mut Ui, tabs: &[TabView], height: f32) -> Vec<TabAction> {
         );
     }
 
-    let plus_resp = ui.interact(plus, ui.id().with("new-tab"), Sense::click());
+    let plus_resp = ui.interact(plus, ui.id().with("new-tab"), Sense::click())
+        .on_hover_text("새 탭 (Ctrl+T)");
     if plus_resp.hovered() {
-        painter.rect_filled(plus, 6.0, LINE);
+        painter.rect_filled(plus, 6.0, color::LINE);
     }
-    paint_plus(&painter, plus.center(), DIM);
+    theme::paint_icon(
+        &painter,
+        Rect::from_center_size(plus.center(), Vec2::splat(16.0)),
+        theme::Icon::Plus,
+        color::DIM,
+    );
     if plus_resp.clicked() {
         actions.push(TabAction::New);
     }
@@ -313,7 +311,7 @@ fn draw_tab(ui: &Ui, painter: &Painter, rect: Rect, tab: &TabView, style: TabSty
         painter.rect_filled(
             rect,
             Rounding { nw: TAB_RADIUS, ne: TAB_RADIUS, sw: 0.0, se: 0.0 },
-            SURFACE.gamma_multiply(a),
+            color::SURFACE.gamma_multiply(a),
         );
     }
 
@@ -323,7 +321,7 @@ fn draw_tab(ui: &Ui, painter: &Painter, rect: Rect, tab: &TabView, style: TabSty
         left += SPIN_SLOT;
     }
     let font = FontId::proportional(13.0);
-    let base = if tab.active { TEXT } else { DIM };
+    let base = if tab.active { color::TEXT } else { color::DIM };
     let text_color = base.gamma_multiply(a);
     let max_w = (rect.right() - PAD_X - CLOSE_SIZE - CLOSE_GAP - left).max(0.0);
     let shown = ellipsize(tab.title, max_w, |s| {
@@ -334,10 +332,15 @@ fn draw_tab(ui: &Ui, painter: &Painter, rect: Rect, tab: &TabView, style: TabSty
     if style.show_close {
         let c = close_rect(rect);
         if style.close_hover {
-            painter.rect_filled(c, 4.0, LINE.gamma_multiply(a));
+            painter.rect_filled(c, 4.0, color::LINE.gamma_multiply(a));
         }
-        let icon = if style.close_hover { TEXT } else { DIM };
-        paint_x(painter, c.center(), icon.gamma_multiply(a));
+        let icon = if style.close_hover { color::TEXT } else { color::DIM };
+        theme::paint_icon(
+            painter,
+            Rect::from_center_size(c.center(), Vec2::splat(16.0)),
+            theme::Icon::Close,
+            icon.gamma_multiply(a),
+        );
     }
 }
 
@@ -351,10 +354,10 @@ fn paint_spinner(painter: &Painter, center: Pos2, time: f64, alpha: f32) {
             center + Vec2::new(a.cos(), a.sin()) * SPIN_R
         })
         .collect();
-    painter.add(Shape::line(points, Stroke::new(2.0_f32, SIGNAL.gamma_multiply(alpha))));
+    painter.add(Shape::line(points, Stroke::new(2.0_f32, color::SIGNAL.gamma_multiply(alpha))));
 }
 
-/// 가장자리 흐림. `opaque_left`면 왼쪽 끝이 CHROME이고 오른쪽 끝으로 갈수록 투명해진다.
+/// 가장자리 흐림. `opaque_left`면 왼쪽 끝이 color::CHROME이고 오른쪽 끝으로 갈수록 투명해진다.
 fn paint_fade(painter: &Painter, rect: Rect, opaque_left: bool) {
     let (near, far) = if opaque_left {
         (rect.left(), rect.right())
@@ -363,29 +366,13 @@ fn paint_fade(painter: &Painter, rect: Rect, opaque_left: bool) {
     };
     let mut mesh = Mesh::default();
     // 색 값은 premultiplied로 보간되므로 투명 끝은 (0, 0, 0, 0)으로 둔다.
-    mesh.colored_vertex(Pos2::new(near, rect.top()), CHROME);
-    mesh.colored_vertex(Pos2::new(near, rect.bottom()), CHROME);
+    mesh.colored_vertex(Pos2::new(near, rect.top()), color::CHROME);
+    mesh.colored_vertex(Pos2::new(near, rect.bottom()), color::CHROME);
     mesh.colored_vertex(Pos2::new(far, rect.top()), Color32::TRANSPARENT);
     mesh.colored_vertex(Pos2::new(far, rect.bottom()), Color32::TRANSPARENT);
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(1, 2, 3);
     painter.add(Shape::mesh(mesh));
-}
-
-/// ✕ 아이콘. 글리프 대신 두 선으로 그린다.
-fn paint_x(painter: &Painter, c: Pos2, color: Color32) {
-    let d = ICON_HALF;
-    let stroke = Stroke::new(ICON_STROKE, color);
-    painter.line_segment([c + Vec2::new(-d, -d), c + Vec2::new(d, d)], stroke);
-    painter.line_segment([c + Vec2::new(d, -d), c + Vec2::new(-d, d)], stroke);
-}
-
-/// + 아이콘. 글리프 대신 두 선으로 그린다.
-fn paint_plus(painter: &Painter, c: Pos2, color: Color32) {
-    let d = ICON_HALF;
-    let stroke = Stroke::new(ICON_STROKE, color);
-    painter.line_segment([c + Vec2::new(-d, 0.0), c + Vec2::new(d, 0.0)], stroke);
-    painter.line_segment([c + Vec2::new(0.0, -d), c + Vec2::new(0.0, d)], stroke);
 }
 
 #[cfg(test)]

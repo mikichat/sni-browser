@@ -42,7 +42,10 @@ use rustls::ClientConfig;
 
 use omnibox::{Interpretation, SearchEngine};
 use proxy::ProxyConfig;
-use tabs::{Tab, TabId, Tabs};
+use tabstrip::{TabAction, TabView};
+use tabs::{TabId, Tabs};
+use theme::color;
+use theme::Icon;
 use webview::{
     BackgroundPopupEvent, BrowserView, EngineEvent, OverlayRemoval, PopupPolicy, Shortcut, UiEvent,
     VideoStatus, WebEvent, HIDDEN_POPUP_TTL_SECS,
@@ -86,8 +89,20 @@ const MAX_TAB_VIEWS: usize = 15;
 /// 세션을 주기적으로 저장하는 간격(초).
 const SESSION_SAVE_SECS: u64 = 30;
 
-/// 탭 줄에 보여 주는 탭 제목의 최대 글자 수.
-const TAB_TITLE_CHARS: usize = 18;
+/// 탭 줄 높이. 설계 명세의 두 줄(36 + 44 = 80px)을 이룬다.
+const TAB_ROW_H: f32 = 36.0;
+/// 탐색 줄 높이.
+const NAV_ROW_H: f32 = 44.0;
+/// 찾기 입력줄 높이.
+const FIND_ROW_H: f32 = 36.0;
+/// 우회 칩 패널 바깥 폭.
+const PANEL_W: f32 = 300.0;
+/// 더보기 메뉴 바깥 폭.
+const MENU_W: f32 = 240.0;
+/// 북마크 목록 패널 바깥 폭.
+const BOOKMARKS_W: f32 = 280.0;
+/// 오버레이가 탐색 줄 아래로 겹쳐 붙는 거리.
+const OVERLAY_TOP_OVERLAP: f32 = 4.0;
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -141,7 +156,7 @@ fn main() -> eframe::Result<()> {
     }
 
     // 설정 파일을 읽는다. 실패하면 기본값을 쓰고, 그 사실을 기록 패널 첫 줄에 남긴다.
-    let (saved, load_note) = match load_settings() {
+    let (mut saved, load_note) = match load_settings() {
         Ok(s) => {
             let note = format!(
                 "설정 불러옴: SNI 쪼개기 {}, 암호화 DNS {}, TLS 레코드 분할 {}, 팝업 {}, 광고 도메인 차단 {}, 가림막·레이어 광고 제거 {}, 창 {}×{}",
@@ -158,6 +173,13 @@ fn main() -> eframe::Result<()> {
         }
         Err(e) => (Settings::default(), format!("설정을 읽지 못해 기본값을 씁니다: {e}")),
     };
+
+    // 스크린샷 모드에서는 테스트용 창 크기 환경변수(예: 720x480)로 첫 창 크기를 바꿀 수 있다.
+    if screenshot.is_some() {
+        if let Some([w, h]) = std::env::var("SNI_TEST_SIZE").ok().as_deref().and_then(parse_shot_size) {
+            saved.window = [w, h];
+        }
+    }
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size(saved.window)
@@ -207,6 +229,7 @@ fn attach_parent_console() {
 /// 앱의 Ctrl+=/-/0 단축키는 페이지 배율만 바꾸고 툴바 UI 크기는 그대로 둔다.
 fn configure_egui(ctx: &egui::Context) {
     install_fonts(ctx);
+    theme::apply(ctx);
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
 }
 
@@ -246,6 +269,8 @@ struct Settings {
     window: [f32; 2],
     /// 종료할 때와 30초마다 session.json에 저장하고, 시작할 때 탭을 복원한다. 기본은 켬이다.
     restore_session: bool,
+    /// 하단 패킷 처리 기록 패널을 펼쳤는지. 기본은 접힘이다.
+    log_panel_open: bool,
 }
 
 impl Default for Settings {
@@ -260,6 +285,7 @@ impl Default for Settings {
             search_engine: SearchEngine::Google,
             window: DEFAULT_WINDOW,
             restore_session: true,
+            log_panel_open: false,
         }
     }
 }
@@ -310,10 +336,10 @@ fn parse_popup_policy(value: &str) -> Option<PopupPolicy> {
 /// 팝업 정책 선택 목록. 툴바 콤보와 '이 사이트' 메뉴가 같은 순서로 보여 준다.
 const POPUP_POLICIES: [PopupPolicy; 5] = [
     PopupPolicy::Background,
+    PopupPolicy::Tab,
     PopupPolicy::FakeOpen,
     PopupPolicy::Block,
     PopupPolicy::SameView,
-    PopupPolicy::Tab,
 ];
 
 /// 차단된 주소 목록에 `url`을 넣고, 가장 오래된 것부터 버려 `BLOCKED_LIMIT`개만 남긴다.
@@ -437,7 +463,7 @@ fn save_settings(s: &Settings) -> Result<(), String> {
 /// 설정 값을 JSON 텍스트로 만든다. 값이 bool, 숫자, 문자열뿐이라 직접 쓴다.
 fn format_settings(s: &Settings) -> String {
     format!(
-        "{{\n  \"split_sni\": {},\n  \"use_doh\": {},\n  \"tls_record_split\": {},\n  \"popup_policy\": \"{}\",\n  \"block_ads\": {},\n  \"remove_overlays\": {},\n  \"restore_session\": {},\n  \"search_engine\": \"{}\",\n  \"window_width\": {},\n  \"window_height\": {}\n}}\n",
+        "{{\n  \"split_sni\": {},\n  \"use_doh\": {},\n  \"tls_record_split\": {},\n  \"popup_policy\": \"{}\",\n  \"block_ads\": {},\n  \"remove_overlays\": {},\n  \"restore_session\": {},\n  \"log_panel_open\": {},\n  \"search_engine\": \"{}\",\n  \"window_width\": {},\n  \"window_height\": {}\n}}\n",
         s.split_sni,
         s.use_doh,
         s.tls_record_split,
@@ -445,6 +471,7 @@ fn format_settings(s: &Settings) -> String {
         s.block_ads,
         s.remove_overlays,
         s.restore_session,
+        s.log_panel_open,
         s.search_engine.key(),
         s.window[0],
         s.window[1]
@@ -489,6 +516,7 @@ fn parse_settings(text: &str) -> Settings {
         search_engine: engine,
         window: [size("window_width", d.window[0]), size("window_height", d.window[1])],
         restore_session: flag("restore_session", d.restore_session),
+        log_panel_open: flag("log_panel_open", d.log_panel_open),
     }
 }
 
@@ -679,52 +707,139 @@ fn webview_cover_reason(
     }
 }
 
-/// 지금 호출한 `ui.menu_button`이 속한 메뉴 바에 열린 메뉴가 있는지 판정한다.
-/// egui 0.29의 `menu_button` 반환값은 메뉴가 닫히는 프레임에만 Some이므로 BarState를 직접 읽는다.
-fn menu_is_open_in(ui: &egui::Ui) -> bool {
-    egui::menu::BarState::load(ui.ctx(), ui.id()).is_some()
+/// 스크린샷용 창 크기 문자열(`720x480` 또는 `720X480`)을 읽는다. 값은 200~10000 범위여야 한다.
+fn parse_shot_size(text: &str) -> Option<[f32; 2]> {
+    let lower = text.trim().to_ascii_lowercase();
+    let (w, h) = lower.split_once('x')?;
+    let w: f32 = w.trim().parse().ok()?;
+    let h: f32 = h.trim().parse().ok()?;
+    ((200.0..=10000.0).contains(&w) && (200.0..=10000.0).contains(&h)).then_some([w, h])
 }
 
-/// 상단 재설계(toolbar-spec)의 탭 줄 색 토큰. 라운드 15에서 theme.rs로 옮길 때까지 여기 둔다.
-const TAB_CHROME: egui::Color32 = egui::Color32::from_rgb(0x20, 0x25, 0x2D);
-const TAB_SURFACE: egui::Color32 = egui::Color32::from_rgb(0x2A, 0x30, 0x39);
-const TAB_LINE: egui::Color32 = egui::Color32::from_rgb(0x36, 0x3D, 0x48);
-const TAB_DIM: egui::Color32 = egui::Color32::from_rgb(0x8A, 0x95, 0xA3);
-const TAB_TEXT: egui::Color32 = egui::Color32::from_rgb(0xDC, 0xE3, 0xEA);
+/// 오버레이 왼쪽 x를 화면 안에 맞춘다. 오른쪽 정렬이면 호출하는 쪽이 `오른쪽 끝 - 폭`을 넘긴다.
+/// 창 폭이 좁아도(최소 720px) 패널이나 메뉴가 화면 밖으로 나가지 않게 한다.
+fn overlay_x(anchor_x: f32, width: f32, screen: egui::Rect) -> f32 {
+    let min = screen.left() + 8.0;
+    let max = (screen.right() - 8.0 - width).max(min);
+    anchor_x.clamp(min, max)
+}
 
-/// 탭 줄 탭 하나의 높이(설계 명세).
-const TAB_HEIGHT: f32 = 30.0;
+/// 다운로드 버튼 오른쪽 위에 개수 배지를 그린다. 바탕은 SIGNAL, 글자는 어두운 색이다.
+fn paint_download_badge(painter: &egui::Painter, button: egui::Rect, count: usize) {
+    let galley = painter.layout_no_wrap(
+        count.to_string(),
+        egui::FontId::proportional(10.0),
+        color::KNOB_ON,
+    );
+    let w = (galley.size().x + 6.0).max(14.0);
+    let badge = egui::Rect::from_min_size(
+        egui::pos2(button.right() - 2.0 - w, button.top() + 2.0),
+        egui::vec2(w, 14.0),
+    );
+    painter.rect_filled(badge, 7.0, color::SIGNAL);
+    painter.galley(badge.center() - galley.size() / 2.0, galley, color::KNOB_ON);
+}
 
-/// 탭 줄의 탭 하나를 그린다. 누르면 선택, 가운데 버튼으로 닫기, 끌면 순서 바꾸기가 모두 이 응답으로 온다.
-/// egui 기본 선택 라벨은 누르기만 받으므로 끌기 감지(Sense::click_and_drag)를 포함해 직접 그린다.
-/// 활성 탭은 SURFACE 배경에 위쪽 모서리 반경 8, 비활성 탭은 배경 없이 DIM 글자다.
-fn tab_widget(ui: &mut egui::Ui, text: &str, selected: bool, width: f32) -> egui::Response {
-    let font = egui::TextStyle::Button.resolve(ui.style());
+/// ⋯ 메뉴와 패널의 한 줄(높이 32). 누르면 hover 배경을 칠하고 응답을 돌려준다.
+fn menu_row(ui: &mut egui::Ui, label: &str, right: Option<&str>) -> egui::Response {
     let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(width, TAB_HEIGHT), egui::Sense::click_and_drag());
-    if ui.is_rect_visible(rect) {
-        let top_round = egui::Rounding {
-            nw: 8.0,
-            ne: 8.0,
-            sw: 0.0,
-            se: 0.0,
-        };
-        if selected {
-            ui.painter().rect_filled(rect, top_round, TAB_SURFACE);
-        } else if response.hovered() {
-            ui.painter().rect_filled(rect, top_round, TAB_LINE);
-        }
-        let color = if selected { TAB_TEXT } else { TAB_DIM };
-        let clip = rect.shrink2(egui::vec2(6.0, 0.0));
-        ui.painter().with_clip_rect(clip).text(
-            rect.left_center() + egui::vec2(8.0, 0.0),
-            egui::Align2::LEFT_CENTER,
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+    let painter = ui.painter();
+    if response.hovered() {
+        painter.rect_filled(rect, 6.0, color::LINE);
+    }
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect.shrink(0.5),
+            6.0,
+            egui::Stroke::new(1.0_f32, color::SIGNAL),
+        );
+    }
+    let font = egui::FontId::proportional(13.0);
+    painter.text(
+        egui::pos2(rect.left() + 10.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font.clone(),
+        color::TEXT,
+    );
+    if let Some(text) = right {
+        painter.text(
+            egui::pos2(rect.right() - 10.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
             text,
             font,
-            color,
+            color::DIM,
         );
     }
     response
+}
+
+/// 메뉴 안의 하위 목록 한 줄(높이 26). 들여 쓰고 글자를 조금 작게 그린다.
+/// `active`면 글자를 SIGNAL로 칠한다. 긴 글자는 오른쪽 표기 자리를 남기고 잘린다.
+fn menu_sub_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    right: Option<&str>,
+    active: bool,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
+    let painter = ui.painter();
+    if response.hovered() {
+        painter.rect_filled(rect, 5.0, color::LINE);
+    }
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect.shrink(0.5),
+            5.0,
+            egui::Stroke::new(1.0_f32, color::SIGNAL),
+        );
+    }
+    let font = egui::FontId::proportional(12.0);
+    let reserve = right
+        .map(|r| {
+            let w = painter
+                .layout_no_wrap(r.to_string(), font.clone(), color::DIM)
+                .size()
+                .x;
+            w + 18.0
+        })
+        .unwrap_or(8.0);
+    let left_clip = egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2((rect.right() - reserve).max(rect.left() + 18.0), rect.max.y),
+    );
+    painter.with_clip_rect(left_clip).text(
+        egui::pos2(rect.left() + 18.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font.clone(),
+        if active { color::SIGNAL } else { color::TEXT },
+    );
+    if let Some(text) = right {
+        painter.text(
+            egui::pos2(rect.right() - 8.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            text,
+            font,
+            color::DIM,
+        );
+    }
+    response
+}
+
+/// 하위 목록이 비었을 때 보여 주는 흐린 안내 줄.
+fn menu_empty_row(ui: &mut egui::Ui, text: &str) {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::hover());
+    ui.painter().text(
+        egui::pos2(rect.left() + 18.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::proportional(12.0),
+        color::DIM,
+    );
 }
 
 /// 자동완성 후보의 표시 글자를 만든다. 북마크 후보는 제목이 없어도 ★를 붙인다.
@@ -1161,9 +1276,24 @@ struct App {
     visibility_for: Option<TabId>,
     // 마지막으로 창 제목에 보낸 문구. 탭 전환 때도 창 제목을 맞추려고 기억한다.
     window_title: String,
-    // 탭 줄 드래그로 순서를 바꿀 때 끌고 있는 탭과 놓을 탭.
-    tab_drag: Option<TabId>,
-    tab_drop: Option<TabId>,
+    // 상단 메뉴 오버레이(우회 칩 패널, 더보기 메뉴, 북마크 목록)와 하위 목록의 열림 상태.
+    bypass_panel_open: bool,
+    more_open: bool,
+    bookmarks_open: bool,
+    blocked_list_open: bool,
+    more_history_open: bool,
+    more_downloads_open: bool,
+    more_search_open: bool,
+    // 마지막 프레임에 그린 버튼·주소창 위치. 오버레이를 이 아래에 붙이고 바깥 클릭을 판정한다.
+    chip_rect: egui::Rect,
+    omnibox_rect: egui::Rect,
+    nav_bottom: f32,
+    more_rect: egui::Rect,
+    bookmarks_rect: egui::Rect,
+    download_rect: egui::Rect,
+    // 우회 칩 실패 깜박임: 마지막으로 본 실패 수와 깜박임이 끝나는 egui 시각.
+    last_failures: u64,
+    failure_flash_until: f64,
     // 마지막으로 세션을 저장한 시각.
     last_session_save: Instant,
     // 주소창 글자. 웹뷰가 주소를 바꾸면 여기에 반영한다.
@@ -1181,7 +1311,7 @@ struct App {
     webview_hidden_reason: Option<&'static str>,
     // 전체 화면이면 툴바와 기록 패널을 숨긴다. 웹뷰가 창 전체를 쓴다.
     fullscreen: bool,
-    // 기록 패널을 펼쳤는지. 기본은 펼침이다.
+    // 기록 패널을 펼쳤는지. 기본은 접힘이며 설정 파일에 저장한다.
     log_open: bool,
     // 프록시와 공유하는 설정. 체크박스가 바로 바꾼다.
     settings: Arc<ProxyConfig>,
@@ -1309,6 +1439,12 @@ impl App {
             format!("세션 복원 없음: 시작 주소로 첫 탭을 엽니다")
         };
 
+        // 스크린샷 모드에서는 테스트용 환경변수(SNI_TEST_PANEL=bypass|more|bookmarks)로 패널을 열어 둔다.
+        let test_panel = if screenshot_path.is_some() {
+            std::env::var("SNI_TEST_PANEL").unwrap_or_default()
+        } else {
+            String::new()
+        };
         let app = Self {
             tabs,
             views: HashMap::new(),
@@ -1317,8 +1453,21 @@ impl App {
             tab_state: HashMap::new(),
             visibility_for: None,
             window_title: APP_NAME.to_owned(),
-            tab_drag: None,
-            tab_drop: None,
+            bypass_panel_open: test_panel == "bypass",
+            more_open: test_panel == "more",
+            bookmarks_open: test_panel == "bookmarks",
+            blocked_list_open: false,
+            more_history_open: false,
+            more_downloads_open: false,
+            more_search_open: false,
+            chip_rect: egui::Rect::NOTHING,
+            omnibox_rect: egui::Rect::NOTHING,
+            nav_bottom: 0.0,
+            more_rect: egui::Rect::NOTHING,
+            bookmarks_rect: egui::Rect::NOTHING,
+            download_rect: egui::Rect::NOTHING,
+            last_failures: proxy::stats().failures,
+            failure_flash_until: 0.0,
             last_session_save: Instant::now(),
             addr: active_tab.url.clone(),
             addr_focused: false,
@@ -1329,7 +1478,7 @@ impl App {
             web_rect: egui::Rect::NOTHING,
             webview_hidden_reason: None,
             fullscreen: false,
-            log_open: true,
+            log_open: saved.log_panel_open,
             settings,
             window: saved.window,
             popup_policy: saved.popup_policy,
@@ -1531,10 +1680,6 @@ impl App {
         self.views.remove(&id);
         self.view_used.remove(&id);
         self.tab_state.remove(&id);
-        if self.tab_drag == Some(id) {
-            self.tab_drag = None;
-            self.tab_drop = None;
-        }
         if was_active {
             if let Some(next_id) = next {
                 self.load_active_tab(next_id);
@@ -2267,40 +2412,1162 @@ impl App {
         self.web_cmd(|v| v.eval(&js));
     }
 
-    /// 툴바의 북마크 메뉴. 항목을 누르면 이동하고 삭제를 누르면 목록에서 뺀다.
-    /// 반환값은 이번 프레임에 메뉴가 열려 있었는지다.
-    fn bookmarks_menu(&mut self, ui: &mut egui::Ui) -> bool {
-        let mut open_url: Option<String> = None;
-        let mut remove_url: Option<String> = None;
-        ui.menu_button(format!("북마크 {}", self.bookmarks.list().len()), |ui| {
-            if self.bookmarks.list().is_empty() {
-                ui.add_enabled(false, egui::Button::new("북마크가 없습니다"));
+    /// 상단 오버레이(우회 패널·더보기 메뉴·북마크 목록) 중 하나라도 열려 있는지.
+    fn overlay_open(&self) -> bool {
+        self.bypass_panel_open || self.more_open || self.bookmarks_open
+    }
+
+    /// 열린 상단 오버레이와 하위 목록을 모두 닫는다.
+    fn close_overlays(&mut self) {
+        self.bypass_panel_open = false;
+        self.more_open = false;
+        self.bookmarks_open = false;
+        self.blocked_list_open = false;
+        self.more_history_open = false;
+        self.more_downloads_open = false;
+        self.more_search_open = false;
+    }
+
+    /// 하단 패킷 처리 기록 패널을 접거나 펴고 설정 파일에 저장한다.
+    fn toggle_log_panel(&mut self) {
+        self.log_open = !self.log_open;
+        self.push_log(format!(
+            "패킷 처리 기록 패널: {}",
+            if self.log_open { "펼침" } else { "접힘" }
+        ));
+        self.save_current_settings();
+    }
+
+    /// 상단 두 줄(탭 줄 36px + 탐색 줄 44px)과 필요하면 찾기 줄을 그린다.
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let active_id = self.tabs.active_id();
+        let titled: Vec<(TabId, String, bool)> = self
+            .tabs
+            .iter()
+            .map(|tab| (tab.id, tabs::display_title(tab, 200), tab.loading))
+            .collect();
+        let views: Vec<TabView> = titled
+            .iter()
+            .map(|(id, title, loading)| TabView {
+                id: *id,
+                title: title.as_str(),
+                loading: *loading,
+                active: *id == active_id,
+            })
+            .collect();
+        let actions = tabstrip::tab_strip(ui, &views, TAB_ROW_H);
+        for action in actions {
+            match action {
+                TabAction::Activate(id) => {
+                    if id != self.tabs.active_id() {
+                        self.activate_tab(id);
+                    }
+                }
+                TabAction::Close(id) => self.close_tab(id),
+                TabAction::New => {
+                    self.open_tab(HOME_URL, false, true);
+                }
+                TabAction::Move { id, to } => {
+                    if let Some(from) = self.tabs.index_of(id) {
+                        if from != to {
+                            let label = self.tab_label(id);
+                            if self.tabs.move_tab(id, to) {
+                                self.push_log(format!(
+                                    "탭 순서 이동: {label} → {}번째",
+                                    self.tabs.index_of(id).map_or(to + 1, |i| i + 1)
+                                ));
+                            }
+                        }
+                    }
+                }
             }
-            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                for mark in self.bookmarks.list() {
-                    let label: String = if mark.title.trim().is_empty() {
-                        mark.url.clone()
+        }
+        self.nav_row(ui);
+        if self.find_open {
+            self.find_row(ui);
+        }
+    }
+
+    /// 탐색 줄: 뒤로·앞으로·새로고침/정지, 알약 주소창, 다운로드·북마크·더보기 버튼.
+    fn nav_row(&mut self, ui: &mut egui::Ui) {
+        let width = ui.available_width();
+        let row = ui.allocate_ui_with_layout(
+            egui::vec2(width, NAV_ROW_H),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.add_space(4.0);
+                let back = theme::icon_button(ui, Icon::Back, "뒤로 (Alt+←)", true);
+                if back.clicked() {
+                    self.web_cmd(|v| v.go_back());
+                }
+                let forward = theme::icon_button(ui, Icon::Forward, "앞으로 (Alt+→)", true);
+                if forward.clicked() {
+                    self.web_cmd(|v| v.go_forward());
+                }
+                let loading = self.loading;
+                let (reload_icon, reload_tip) = if loading {
+                    (Icon::Stop, "불러오기 중지")
+                } else {
+                    (Icon::Reload, "새로고침 (F5)")
+                };
+                let reload = theme::icon_button(ui, reload_icon, reload_tip, true);
+                if reload.clicked() {
+                    if loading {
+                        self.stop_loading();
                     } else {
-                        mark.title.clone()
-                    };
-                    ui.horizontal(|ui| {
-                        if ui
-                            .button(label.chars().take(48).collect::<String>())
-                            .on_hover_text(&mark.url)
-                            .clicked()
-                        {
-                            open_url = Some(mark.url.clone());
-                            ui.close_menu();
+                        self.web_cmd(|v| v.reload());
+                    }
+                }
+                let download_count = self.downloads.items().len();
+                let show_download = download_count > 0;
+                let right_count = if show_download { 3.0 } else { 2.0 };
+                let right_w = right_count * 32.0 + (right_count - 1.0) * 4.0;
+                let omni_w = (ui.available_width() - right_w - 8.0 - 6.0).max(120.0);
+                let focused = self.addr_focused || self.focus_addr;
+                let pill = ui.allocate_ui_with_layout(
+                    egui::vec2(omni_w, NAV_ROW_H),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| widgets::omnibox_frame(ui, focused, |ui| self.omnibox_ui(ui)),
+                );
+                self.omnibox_rect = pill.inner.response.rect;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let more = theme::icon_button(ui, Icon::More, "더보기 메뉴", true);
+                    self.more_rect = more.rect;
+                    if more.clicked() {
+                        let was = self.more_open;
+                        self.close_overlays();
+                        if !was {
+                            self.more_open = true;
                         }
-                        if ui.button("삭제").on_hover_text("북마크에서 뺍니다").clicked() {
-                            remove_url = Some(mark.url.clone());
-                            ui.close_menu();
+                    }
+                    let marks = theme::icon_button(ui, Icon::Bookmarks, "북마크 목록", true);
+                    self.bookmarks_rect = marks.rect;
+                    if marks.clicked() {
+                        let was = self.bookmarks_open;
+                        self.close_overlays();
+                        if !was {
+                            self.bookmarks_open = true;
                         }
+                    }
+                    if show_download {
+                        let tooltip = format!("다운로드 ({download_count})");
+                        let dl = theme::icon_button(ui, Icon::Download, &tooltip, true);
+                        self.download_rect = dl.rect;
+                        paint_download_badge(ui.painter(), dl.rect, download_count);
+                        if dl.clicked() {
+                            let was = self.more_open && self.more_downloads_open;
+                            self.close_overlays();
+                            if !was {
+                                self.more_open = true;
+                                self.more_downloads_open = true;
+                            }
+                        }
+                    } else {
+                        self.download_rect = egui::Rect::NOTHING;
+                    }
+                });
+            },
+        );
+        self.nav_bottom = row.response.rect.bottom();
+    }
+
+    /// 알약 주소창 안: 우회 칩, 차단 수 배지, 주소 표시/편집칸, 배율 배지, 별.
+    fn omnibox_ui(&mut self, ui: &mut egui::Ui) {
+        let sni = self.settings.split_sni.load(Ordering::Relaxed);
+        let doh = self.settings.use_doh.load(Ordering::Relaxed);
+        let record = self.settings.tls_record_split.load(Ordering::Relaxed);
+        let recent_failure = ui.input(|i| i.time) < self.failure_flash_until;
+        let chip = widgets::bypass_chip(ui, sni, doh, record, recent_failure)
+            .on_hover_text("우회 설정 열기");
+        self.chip_rect = chip.rect;
+        if chip.clicked() {
+            let was = self.bypass_panel_open;
+            self.close_overlays();
+            if !was {
+                self.bypass_panel_open = true;
+            }
+        }
+        if self.blocked_count >= 1 {
+            let galley = ui.painter().layout_no_wrap(
+                self.blocked_count.to_string(),
+                egui::FontId::proportional(11.0),
+                color::DIM,
+            );
+            let (rect, _) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+            ui.painter().galley(rect.min, galley, color::DIM);
+        }
+        let editing = self.addr_focused || self.focus_addr;
+        let marked = star_is_on(
+            &self.current_url,
+            self.bookmarks.list().iter().map(|b| b.url.as_str()),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (star_rect, star) =
+                ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
+            let star = star.on_hover_text(if marked {
+                "현재 페이지를 북마크에서 뺍니다 (Ctrl+D)"
+            } else {
+                "현재 페이지를 북마크에 넣습니다 (Ctrl+D)"
+            });
+            let painter = ui.painter();
+            if star.hovered() {
+                painter.rect_filled(star_rect, 6.0, color::LINE);
+            }
+            if star.has_focus() {
+                painter.rect_stroke(
+                    star_rect.shrink(0.5),
+                    6.0,
+                    egui::Stroke::new(1.0_f32, color::SIGNAL),
+                );
+            }
+            theme::paint_icon(
+                painter,
+                egui::Rect::from_center_size(star_rect.center(), egui::vec2(16.0, 16.0)),
+                if marked { Icon::StarFilled } else { Icon::Star },
+                if marked { color::SIGNAL } else { color::DIM },
+            );
+            if star.clicked() {
+                self.toggle_bookmark();
+            }
+            let percent = (self.zoom * 100.0).round() as u32;
+            if widgets::zoom_badge(ui, percent).clicked() {
+                self.set_zoom(page_tools::zoom_reset());
+            }
+            if editing {
+                if self.focus_addr {
+                    ui.ctx().memory_mut(|m| m.request_focus(addr_id()));
+                    self.focus_addr = false;
+                }
+                if self.select_addr {
+                    self.select_addr = false;
+                    let len = self.addr.chars().count();
+                    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), addr_id()) {
+                        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(0),
+                            egui::text::CCursor::new(len),
+                        )));
+                        egui::TextEdit::store_state(ui.ctx(), addr_id(), state);
+                    }
+                }
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.addr)
+                        .id(addr_id())
+                        .frame(false)
+                        .hint_text("주소 또는 검색어를 입력하세요")
+                        .desired_width(ui.available_width())
+                        .margin(egui::Margin::symmetric(4.0, 5.0))
+                        .vertical_align(egui::Align::Center),
+                );
+                self.addr_focused = edit.has_focus();
+                if edit.has_focus() && !self.suggestions.is_empty() {
+                    let (down, up) = ui.input(|i| {
+                        (
+                            i.key_pressed(egui::Key::ArrowDown),
+                            i.key_pressed(egui::Key::ArrowUp),
+                        )
                     });
+                    let len = self.suggestions.len();
+                    if down {
+                        self.suggest_index = Some(match self.suggest_index {
+                            Some(i) => (i + 1) % len,
+                            None => 0,
+                        });
+                    }
+                    if up {
+                        self.suggest_index = Some(match self.suggest_index {
+                            Some(0) | None => len - 1,
+                            Some(i) => i - 1,
+                        });
+                    }
+                }
+                if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    self.go();
+                }
+            } else {
+                let (rect, resp) = ui
+                    .allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
+                let resp = resp.on_hover_cursor(egui::CursorIcon::Text);
+                let painter = ui.painter().with_clip_rect(rect);
+                let font = egui::FontId::proportional(13.0);
+                if self.addr.trim().is_empty() {
+                    painter.text(
+                        egui::pos2(rect.left() + 4.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        "주소 또는 검색어를 입력하세요",
+                        font,
+                        color::DIM,
+                    );
+                } else {
+                    let (host, path) = widgets::host_path_text(&self.addr);
+                    let host_rect = painter.text(
+                        egui::pos2(rect.left() + 4.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        host,
+                        font.clone(),
+                        color::TEXT,
+                    );
+                    painter.text(
+                        egui::pos2(host_rect.right(), rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        path,
+                        font,
+                        color::DIM,
+                    );
+                }
+                if resp.clicked() {
+                    self.focus_addr = true;
+                    self.select_addr = true;
+                    self.web_cmd(|v| v.focus_parent());
+                }
+            }
+        });
+    }
+
+    /// 페이지 내 찾기 입력줄. 탐색 줄 아래에 붙고 찾기를 닫으면 사라진다.
+    fn find_row(&mut self, ui: &mut egui::Ui) {
+        let width = ui.available_width();
+        let mut close = false;
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, FIND_ROW_H),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("페이지에서 찾기").size(13.0).color(color::TEXT));
+                if self.find_focus {
+                    ui.ctx().memory_mut(|m| m.request_focus(find_id()));
+                    self.find_focus = false;
+                }
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.find_query)
+                        .id(find_id())
+                        .hint_text("페이지에서 찾을 글자")
+                        .desired_width(220.0)
+                        .margin(egui::Margin::symmetric(4.0, 4.0)),
+                );
+                if edit.changed() {
+                    self.run_find(true);
+                }
+                let (enter, shift) =
+                    ui.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.shift));
+                if enter && (edit.has_focus() || edit.lost_focus()) && self.find_open {
+                    self.run_find(!shift);
+                    ui.ctx().memory_mut(|m| m.request_focus(find_id()));
+                }
+                if ui
+                    .button("이전")
+                    .on_hover_text("이전 항목 (Shift+Enter)")
+                    .clicked()
+                {
+                    self.run_find(false);
+                }
+                if ui
+                    .button("다음")
+                    .on_hover_text("다음 항목 (Enter)")
+                    .clicked()
+                {
+                    self.run_find(true);
+                }
+                let status = match self.find_count {
+                    Some(0) => "일치 없음".to_string(),
+                    Some(n) if self.find_found => format!("일치 {n}건"),
+                    Some(n) => format!("일치 {n}건 (아래쪽 없음)"),
+                    None => String::new(),
+                };
+                if !status.is_empty() {
+                    ui.label(egui::RichText::new(status).size(12.0).color(color::DIM));
+                }
+                if ui.button("닫기").on_hover_text("찾기 닫기 (Esc)").clicked() {
+                    close = true;
+                }
+            },
+        );
+        if close {
+            self.close_find(ui.ctx());
+        }
+    }
+
+    /// 하단 패킷 처리 기록 패널 내용.
+    fn log_panel_ui(&mut self, ui: &mut egui::Ui) {
+        let mut toggle = false;
+        let stats = proxy::stats();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("패킷 처리 기록").strong());
+            if ui.button("지우기").clicked() {
+                self.logs.clear();
+            }
+            let label = if self.log_open { "접기" } else { "펼치기" };
+            if ui.button(label).clicked() {
+                toggle = true;
+            }
+            ui.separator();
+            ui.label(format!(
+                "연결 {} · 활성 {} · ↑{} ↓{} · 차단 {} · 실패 {}",
+                stats.connections,
+                stats.active,
+                downloads::human_size(stats.bytes_up),
+                downloads::human_size(stats.bytes_down),
+                stats.blocked,
+                stats.failures
+            ))
+            .on_hover_text("프록시 연결 통계입니다. 활성은 지금 처리 중인 연결 수이고 나머지는 시작 뒤 누적값입니다.");
+        });
+        if toggle {
+            self.toggle_log_panel();
+        }
+        if self.log_open {
+            egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+                for line in &self.logs {
+                    ui.label(egui::RichText::new(line).monospace().size(12.0));
+                }
+            });
+        }
+    }
+
+    /// 열린 오버레이(우회 패널, 더보기 메뉴, 북마크 목록, 자동완성)를 그리고 이번 프레임 패널 사각형을 돌려준다.
+    fn draw_overlays(&mut self, ctx: &egui::Context, screen: egui::Rect) -> Vec<egui::Rect> {
+        let mut rects = Vec::new();
+        if self.fullscreen {
+            return rects;
+        }
+        let top = (self.nav_bottom - OVERLAY_TOP_OVERLAP).max(0.0);
+        let max_h = (screen.bottom() - top - 12.0).max(120.0);
+        if self.bypass_panel_open {
+            let x = overlay_x(self.omnibox_rect.left(), PANEL_W, screen);
+            let area = egui::Area::new(egui::Id::new("bypass_panel"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(x, top))
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style())
+                        .inner_margin(egui::Margin::same(11.0))
+                        .show(ui, |ui| {
+                            ui.set_width(PANEL_W - 22.0);
+                            egui::ScrollArea::vertical()
+                                .max_height(max_h)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| self.bypass_panel_ui(ui));
+                        });
+                });
+            rects.push(area.response.rect);
+        }
+        if self.more_open {
+            let x = overlay_x(self.more_rect.right() - MENU_W, MENU_W, screen);
+            let area = egui::Area::new(egui::Id::new("more_menu"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(x, top))
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style())
+                        .inner_margin(egui::Margin::same(6.0))
+                        .show(ui, |ui| {
+                            ui.set_width(MENU_W - 14.0);
+                            egui::ScrollArea::vertical()
+                                .max_height(max_h)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| self.more_menu_ui(ui));
+                        });
+                });
+            rects.push(area.response.rect);
+        }
+        if self.bookmarks_open {
+            let x = overlay_x(self.bookmarks_rect.right() - BOOKMARKS_W, BOOKMARKS_W, screen);
+            let area = egui::Area::new(egui::Id::new("bookmarks_panel"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(x, top))
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style())
+                        .inner_margin(egui::Margin::same(11.0))
+                        .show(ui, |ui| {
+                            ui.set_width(BOOKMARKS_W - 22.0);
+                            egui::ScrollArea::vertical()
+                                .max_height(max_h)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| self.bookmarks_panel_ui(ui));
+                        });
+                });
+            rects.push(area.response.rect);
+        }
+        if self.addr_focused && !self.suggestions.is_empty() {
+            let w = self
+                .omnibox_rect
+                .width()
+                .clamp(200.0, (screen.width() - 16.0).max(200.0));
+            let x = overlay_x(self.omnibox_rect.left(), w, screen);
+            let y = (self.omnibox_rect.bottom() + 4.0).max(0.0);
+            let sug_h = (screen.bottom() - y - 12.0).max(80.0);
+            let area = egui::Area::new(egui::Id::new("address_suggestions"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(x, y))
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style())
+                        .inner_margin(egui::Margin::same(6.0))
+                        .show(ui, |ui| {
+                            ui.set_width(w - 14.0);
+                            egui::ScrollArea::vertical()
+                                .max_height(sug_h)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| self.suggestions_ui(ui));
+                        });
+                });
+            rects.push(area.response.rect);
+        }
+        rects
+    }
+
+    /// ⋯ 메뉴의 확대·축소 줄. 왼쪽에 이름, 오른쪽에 − 배율 + 인라인 버튼을 그린다.
+    /// (확대, 배율 초기화, 축소) 클릭 여부를 돌려준다.
+    fn zoom_menu_row(ui: &mut egui::Ui, percent: u32) -> (bool, bool, bool) {
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 32.0),
+            egui::Sense::hover(),
+        );
+        let painter = ui.painter().clone();
+        painter.text(
+            egui::pos2(rect.left() + 10.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "확대·축소",
+            egui::FontId::proportional(13.0),
+            color::TEXT,
+        );
+        let plus_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - 16.0, rect.center().y),
+            egui::vec2(22.0, 22.0),
+        );
+        let galley = painter.layout_no_wrap(
+            format!("{percent}%"),
+            egui::FontId::proportional(12.0),
+            color::TEXT,
+        );
+        let text_rect = egui::Rect::from_center_size(
+            egui::pos2(
+                plus_rect.left() - 6.0 - galley.size().x / 2.0,
+                rect.center().y,
+            ),
+            egui::vec2(galley.size().x + 8.0, 20.0),
+        );
+        let minus_rect = egui::Rect::from_center_size(
+            egui::pos2(text_rect.left() - 6.0 - 11.0, rect.center().y),
+            egui::vec2(22.0, 22.0),
+        );
+        let plus = ui.interact(plus_rect, ui.id().with("zoom_in_row"), egui::Sense::click());
+        let minus = ui.interact(minus_rect, ui.id().with("zoom_out_row"), egui::Sense::click());
+        let reset = ui.interact(text_rect, ui.id().with("zoom_reset_row"), egui::Sense::click());
+        for (r, resp) in [(plus_rect, &plus), (minus_rect, &minus), (text_rect, &reset)] {
+            if resp.hovered() {
+                painter.rect_filled(r, 5.0, color::LINE);
+            }
+            if resp.has_focus() {
+                painter.rect_stroke(
+                    r.shrink(0.5),
+                    5.0,
+                    egui::Stroke::new(1.0_f32, color::SIGNAL),
+                );
+            }
+        }
+        let icon_box = |center: egui::Pos2| {
+            egui::Rect::from_center_size(center, egui::vec2(16.0, 16.0))
+        };
+        theme::paint_icon(
+            &painter,
+            icon_box(plus_rect.center()),
+            Icon::Plus,
+            color::DIM,
+        );
+        theme::paint_icon(
+            &painter,
+            icon_box(minus_rect.center()),
+            Icon::Minus,
+            color::DIM,
+        );
+        painter.galley(text_rect.center() - galley.size() / 2.0, galley, color::TEXT);
+        let plus = plus.on_hover_text("확대 (Ctrl+=)");
+        let minus = minus.on_hover_text("축소 (Ctrl+-)");
+        let reset = reset.on_hover_text("배율 100%로 되돌리기 (Ctrl+0)");
+        (plus.clicked(), reset.clicked(), minus.clicked())
+    }
+
+    /// 기록 폴더를 탐색기로 연다. 폴더가 없으면 먼저 만든다.
+    fn open_logs_folder(&mut self) {
+        let Some(dir) = logs_dir() else {
+            self.push_log("기록 폴더를 열지 못했습니다: APPDATA 환경 변수가 없습니다");
+            return;
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        match std::process::Command::new("explorer").arg(&dir).spawn() {
+            Ok(_) => self.push_log(format!("기록 폴더 열기: {}", dir.display())),
+            Err(e) => self.push_log(format!("기록 폴더를 열지 못했습니다: {e}")),
+        }
+    }
+
+    /// 우회 칩 패널 내용: 머리(호스트·연결/실패), 우회 스위치 3종, 가림막·광고 차단, 팝업 정책,
+    /// 차단된 팝업 목록, 이 사이트에만 적용과 자동재생 차단, 사이트 설정 지우기.
+    fn bypass_panel_ui(&mut self, ui: &mut egui::Ui) {
+        let host = self.current_host();
+        let domain = host
+            .as_deref()
+            .map(dns::registrable_domain)
+            .filter(|d| !d.is_empty());
+        let has_rule = host
+            .as_deref()
+            .is_some_and(|h| self.sites.rule_for_host(h).is_some());
+        let stats = proxy::stats();
+        let sni = self.settings.split_sni.load(Ordering::Relaxed);
+        let doh = self.settings.use_doh.load(Ordering::Relaxed);
+        let record = self.settings.tls_record_split.load(Ordering::Relaxed);
+        let overlays_now = host
+            .as_deref()
+            .map(|h| self.effective_remove_overlays(h))
+            .unwrap_or(self.remove_overlays);
+        let popup_now = host
+            .as_deref()
+            .map(|h| self.effective_popup_policy(h))
+            .unwrap_or(self.popup_policy);
+        let autoplay_blocked = host
+            .as_deref()
+            .map(|h| self.effective_autoplay_mode(h) == 2)
+            .unwrap_or(false);
+        let block_ads = self.settings.block_ads.load(Ordering::Relaxed);
+        let blocked_count = self.blocked_count;
+        let blocked_recent = self.blocked_recent.clone();
+        let blocked_list_open = self.blocked_list_open;
+
+        let mut toggle_log = false;
+        let mut new_sni: Option<bool> = None;
+        let mut new_doh: Option<bool> = None;
+        let mut new_record: Option<bool> = None;
+        let mut new_overlays: Option<bool> = None;
+        let mut new_block_ads: Option<bool> = None;
+        let mut new_popup: Option<PopupPolicy> = None;
+        let mut new_site_only: Option<bool> = None;
+        let mut new_autoplay: Option<bool> = None;
+        let mut clear_rule = false;
+        let mut toggle_blocked_list = false;
+        let mut open_blocked: Option<String> = None;
+        let mut block_host: Option<String> = None;
+
+        ui.horizontal(|ui| {
+            let title = host.clone().unwrap_or_else(|| "페이지 없음".to_string());
+            ui.label(egui::RichText::new(title).size(13.0).strong().color(color::TEXT));
+            if has_rule {
+                ui.label(egui::RichText::new("이 사이트 설정").size(11.0).color(color::SIGNAL));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = format!("연결 {} · 실패 {}", stats.connections, stats.failures);
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(label).size(12.0).color(color::DIM),
+                        )
+                        .frame(false),
+                    )
+                    .on_hover_text("패킷 처리 기록 패널 열기/접기")
+                    .clicked()
+                {
+                    toggle_log = true;
                 }
             });
         });
-        let menu_open = menu_is_open_in(ui);
+        ui.separator();
+        let mut v = sni;
+        if widgets::switch_row(
+            ui,
+            "SNI 쪼개기",
+            Some(if sni {
+                "켬: 서버 이름을 TCP 조각으로 나눔"
+            } else {
+                "끔: 한 조각으로 보냄"
+            }),
+            &mut v,
+        ) {
+            new_sni = Some(v);
+        }
+        let mut v = doh;
+        if widgets::switch_row(
+            ui,
+            "암호화 DNS",
+            Some(if doh {
+                "켬: 1.1.1.1 등으로 암호화 조회"
+            } else {
+                "끔: 시스템 DNS 사용 중"
+            }),
+            &mut v,
+        ) {
+            new_doh = Some(v);
+        }
+        let mut v = record;
+        if widgets::switch_row(
+            ui,
+            "TLS 레코드 분할",
+            Some(if record {
+                "켬: TLS 레코드를 나눠 보냄"
+            } else {
+                "끔: 하나의 레코드로 보냄"
+            }),
+            &mut v,
+        ) {
+            new_record = Some(v);
+        }
+        ui.separator();
+        let mut v = overlays_now;
+        if widgets::switch_row(ui, "가림막·레이어 광고 제거", None, &mut v) {
+            new_overlays = Some(v);
+        }
+        let mut v = block_ads;
+        if widgets::switch_row(ui, "광고 도메인 차단", None, &mut v) {
+            new_block_ads = Some(v);
+        }
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("팝업").size(13.0).color(color::TEXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut policy = popup_now;
+                egui::ComboBox::from_id_salt("bypass_popup_policy")
+                    .width(170.0)
+                    .selected_text(popup_policy_label(policy))
+                    .show_ui(ui, |ui| {
+                        for p in POPUP_POLICIES {
+                            ui.selectable_value(&mut policy, p, popup_policy_label(p));
+                        }
+                    })
+                    .response
+                    .on_hover_text("뒤에서 열기: 화면에 보이지 않는 웹뷰에서 팝업 주소를 15초간 실제로 연 뒤 닫습니다(권장). 가짜 열기: 새 창 없이 열린 것처럼 보이는 창을 돌려줍니다. 바꾼 값은 다음 페이지 로드부터 적용됩니다.");
+                if policy != popup_now {
+                    new_popup = Some(policy);
+                }
+            });
+        });
+        if blocked_count > 0 {
+            let label = format!("차단된 팝업 {blocked_count}");
+            let right = if blocked_list_open { "접기" } else { "목록" };
+            if menu_row(ui, &label, Some(right)).clicked() {
+                toggle_blocked_list = true;
+            }
+            if blocked_list_open {
+                for entry in &blocked_recent {
+                    let short: String = entry.chars().take(28).collect();
+                    match blocked_open_target(entry) {
+                        Some(target) => {
+                            ui.horizontal(|ui| {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(170.0, 24.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new(short.clone())
+                                                        .size(12.0)
+                                                        .color(color::TEXT),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .on_hover_text(entry)
+                                            .clicked()
+                                        {
+                                            open_blocked = Some(target.to_string());
+                                        }
+                                    },
+                                );
+                                if let Some(block_host_name) = blocked_entry_host(entry) {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("이 도메인 차단")
+                                                    .size(11.0)
+                                                    .color(color::DIM),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .on_hover_text(format!(
+                                            "{block_host_name} 도메인을 차단 목록에 추가합니다."
+                                        ))
+                                        .clicked()
+                                    {
+                                        block_host = Some(block_host_name);
+                                    }
+                                }
+                            });
+                        }
+                        None => {
+                            ui.add_enabled(
+                                false,
+                                egui::Button::new(
+                                    egui::RichText::new(short).size(12.0).color(color::DIM),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("주소가 없어 다시 열 수 없습니다.");
+                        }
+                    }
+                }
+            }
+        }
+        ui.separator();
+        let mut v = has_rule;
+        if widgets::switch_row(
+            ui,
+            "이 사이트에만 적용",
+            Some(if has_rule {
+                "켬: 이 도메인 규칙을 씁니다"
+            } else {
+                "끔: 전역 설정을 씁니다"
+            }),
+            &mut v,
+        ) && domain.is_some()
+        {
+            new_site_only = Some(v);
+        }
+        egui::Frame::none()
+            .outer_margin(egui::Margin {
+                left: 14.0,
+                right: 0.0,
+                top: 0.0,
+                bottom: 0.0,
+            })
+            .show(ui, |ui| {
+                let mut v = autoplay_blocked;
+                let hint = if has_rule {
+                    if autoplay_blocked {
+                        "켬: 영상이 저절로 재생되지 않음"
+                    } else {
+                        "끔: 자동재생 허용"
+                    }
+                } else {
+                    "이 사이트에만 적용을 켜면 바꿀 수 있습니다"
+                };
+                if widgets::switch_row(ui, "자동재생 차단", Some(hint), &mut v) && has_rule {
+                    new_autoplay = Some(v);
+                }
+            });
+        if has_rule && ui.button("이 사이트 설정 지우기").clicked() {
+            clear_rule = true;
+        }
+
+        if toggle_log {
+            self.toggle_log_panel();
+        }
+        if let Some(on) = new_sni {
+            self.settings.split_sni.store(on, Ordering::Relaxed);
+            self.on_setting_changed("SNI 쪼개기", on);
+        }
+        if let Some(on) = new_doh {
+            self.settings.use_doh.store(on, Ordering::Relaxed);
+            self.on_setting_changed("암호화 DNS", on);
+        }
+        if let Some(on) = new_record {
+            self.settings.tls_record_split.store(on, Ordering::Relaxed);
+            self.on_setting_changed("TLS 레코드 분할", on);
+        }
+        if let Some(on) = new_block_ads {
+            self.settings.block_ads.store(on, Ordering::Relaxed);
+            self.on_setting_changed("광고 도메인 차단", on);
+        }
+        if toggle_blocked_list {
+            self.blocked_list_open = !self.blocked_list_open;
+        }
+        if let Some(url) = open_blocked {
+            self.web_cmd(|v| v.open_in_view(&url));
+            self.close_overlays();
+        }
+        if let Some(h) = block_host {
+            self.block_domain(&h);
+        }
+        if clear_rule {
+            if let Some(domain) = &domain {
+                self.sites.remove(domain);
+                let note = format!("사이트별 설정 지움: {domain}");
+                self.commit_site_settings(note);
+            }
+        } else if let Some(enable) = new_site_only {
+            if let Some(domain) = &domain {
+                if enable {
+                    let key = popup_policy_key(popup_now).to_string();
+                    self.sites.set(domain, |rule| {
+                        rule.remove_overlays = Some(overlays_now);
+                        rule.popup_policy = Some(key);
+                        rule.autoplay = Some(!autoplay_blocked);
+                    });
+                    let note = format!(
+                        "사이트별 설정 켬: {domain} (가림막 {}, 팝업 {}, 자동재생 {})",
+                        onoff(overlays_now),
+                        popup_policy_label(popup_now),
+                        if autoplay_blocked { "차단" } else { "허용" }
+                    );
+                    self.commit_site_settings(note);
+                } else {
+                    self.sites.remove(domain);
+                    let note = format!("사이트별 설정 지움: {domain}");
+                    self.commit_site_settings(note);
+                }
+            }
+        } else if let Some(on) = new_overlays {
+            if has_rule {
+                if let Some(domain) = &domain {
+                    self.sites.set(domain, |rule| rule.remove_overlays = Some(on));
+                    let note = format!("사이트별 설정: {domain} 가림막 {}", onoff(on));
+                    self.commit_site_settings(note);
+                }
+            } else {
+                self.remove_overlays = on;
+                self.on_remove_overlays_changed();
+            }
+        } else if let Some(policy) = new_popup {
+            if has_rule {
+                if let Some(domain) = &domain {
+                    let key = popup_policy_key(policy).to_string();
+                    self.sites.set(domain, |rule| rule.popup_policy = Some(key));
+                    let note =
+                        format!("사이트별 설정: {domain} 팝업 {}", popup_policy_label(policy));
+                    self.commit_site_settings(note);
+                }
+            } else {
+                self.popup_policy = policy;
+                self.on_popup_policy_changed();
+            }
+        } else if let Some(blocked) = new_autoplay {
+            if has_rule {
+                if let Some(domain) = &domain {
+                    let allow = !blocked;
+                    self.sites.set(domain, |rule| rule.autoplay = Some(allow));
+                    let note = format!(
+                        "사이트별 설정: {domain} 자동재생 {}",
+                        if allow { "허용" } else { "차단" }
+                    );
+                    self.commit_site_settings(note);
+                }
+            }
+        }
+    }
+
+    /// 더보기(⋯) 메뉴 내용. 항목 순서는 명세를 따른다.
+    fn more_menu_ui(&mut self, ui: &mut egui::Ui) {
+        let history_count = self.history.entries().len();
+        let history_text = history_count.to_string();
+        let dl_count = self.downloads.items().len();
+        let dl_text = dl_count.to_string();
+        let engine_label = self.search_engine.label();
+        let percent = (self.zoom * 100.0).round() as u32;
+        let history_open = self.more_history_open;
+        let downloads_open = self.more_downloads_open;
+        let search_open = self.more_search_open;
+        let history_rows: Vec<(String, String)> = self
+            .history
+            .entries()
+            .iter()
+            .rev()
+            .take(10)
+            .map(|v| {
+                let label = if v.title.trim().is_empty() {
+                    v.url.clone()
+                } else {
+                    format!("{} — {}", v.title, v.url)
+                };
+                (label, v.url.clone())
+            })
+            .collect();
+        let download_rows: Vec<(String, PathBuf)> = self
+            .downloads
+            .items()
+            .iter()
+            .rev()
+            .map(|item| {
+                let state = match item.state {
+                    downloads::DlState::Started => "받는 중",
+                    downloads::DlState::Completed => "완료",
+                    downloads::DlState::Failed => "실패",
+                };
+                (
+                    format!("{} ({state})", downloads::display_name(&item.path)),
+                    item.path.clone(),
+                )
+            })
+            .collect();
+
+        let mut new_tab = false;
+        let mut reopen = false;
+        let mut toggle_history = false;
+        let mut toggle_downloads = false;
+        let mut open_find = false;
+        let mut zoom_in = false;
+        let mut zoom_out = false;
+        let mut zoom_reset = false;
+        let mut toggle_search = false;
+        let mut toggle_log = false;
+        let mut open_logs = false;
+        let mut clear_history = false;
+        let mut open_history_url: Option<String> = None;
+        let mut clear_finished = false;
+        let mut open_dl_path: Option<PathBuf> = None;
+        let mut set_engine: Option<SearchEngine> = None;
+
+        if menu_row(ui, "새 탭", Some("Ctrl+T")).clicked() {
+            new_tab = true;
+        }
+        if menu_row(ui, "닫은 탭 다시 열기", Some("Ctrl+Shift+T")).clicked() {
+            reopen = true;
+        }
+        if menu_row(ui, "방문 기록", Some(&history_text)).clicked() {
+            toggle_history = true;
+        }
+        if history_open {
+            if menu_sub_row(ui, "기록 지우기", None, false).clicked() {
+                clear_history = true;
+            }
+            if history_rows.is_empty() {
+                menu_empty_row(ui, "방문 기록이 없습니다");
+            }
+            for (label, url) in &history_rows {
+                let short: String = label.chars().take(36).collect();
+                if menu_sub_row(ui, &short, Some("열기"), false)
+                    .on_hover_text(url.as_str())
+                    .clicked()
+                {
+                    open_history_url = Some(url.clone());
+                }
+            }
+        }
+        if menu_row(ui, "다운로드", Some(&dl_text)).clicked() {
+            toggle_downloads = true;
+        }
+        if downloads_open {
+            if menu_sub_row(ui, "완료 항목 지우기", None, false).clicked() {
+                clear_finished = true;
+            }
+            if download_rows.is_empty() {
+                menu_empty_row(ui, "다운로드가 없습니다");
+            }
+            for (label, path) in &download_rows {
+                let short: String = label.chars().take(30).collect();
+                if menu_sub_row(ui, &short, Some("폴더 열기"), false)
+                    .on_hover_text(path.display().to_string())
+                    .clicked()
+                {
+                    open_dl_path = Some(path.clone());
+                }
+            }
+        }
+        if menu_row(ui, "페이지에서 찾기", Some("Ctrl+F")).clicked() {
+            open_find = true;
+        }
+        let (zin, zreset, zout) = Self::zoom_menu_row(ui, percent);
+        zoom_in |= zin;
+        zoom_reset |= zreset;
+        zoom_out |= zout;
+        if menu_row(ui, "검색 엔진", Some(engine_label)).clicked() {
+            toggle_search = true;
+        }
+        if search_open {
+            for engine in SearchEngine::ALL {
+                let active = engine == self.search_engine;
+                let right = if active { Some("현재") } else { None };
+                if menu_sub_row(ui, engine.label(), right, active).clicked() {
+                    set_engine = Some(engine);
+                }
+            }
+        }
+        if menu_row(ui, "패킷 처리 기록 보기", None).clicked() {
+            toggle_log = true;
+        }
+        if menu_row(ui, "기록 폴더 열기", None).clicked() {
+            open_logs = true;
+        }
+
+        if new_tab {
+            self.open_tab(HOME_URL, false, true);
+            self.close_overlays();
+        } else if reopen {
+            self.reopen_closed_tab();
+            self.close_overlays();
+        } else if toggle_history {
+            self.more_history_open = !self.more_history_open;
+        } else if toggle_downloads {
+            self.more_downloads_open = !self.more_downloads_open;
+        } else if open_find {
+            self.open_find();
+            self.close_overlays();
+        } else if zoom_in {
+            let next = page_tools::zoom_in(self.zoom);
+            self.set_zoom(next);
+        } else if zoom_out {
+            let next = page_tools::zoom_out(self.zoom);
+            self.set_zoom(next);
+        } else if zoom_reset {
+            let next = page_tools::zoom_reset();
+            self.set_zoom(next);
+        } else if let Some(engine) = set_engine {
+            self.search_engine = engine;
+            self.push_log(format!(
+                "검색 엔진: {}. 주소창 검색에 사용합니다.",
+                engine.label()
+            ));
+            self.save_current_settings();
+            self.more_search_open = false;
+        } else if toggle_search {
+            self.more_search_open = !self.more_search_open;
+        } else if toggle_log {
+            self.toggle_log_panel();
+            self.close_overlays();
+        } else if open_logs {
+            self.open_logs_folder();
+            self.close_overlays();
+        } else if clear_history {
+            self.clear_history();
+        } else if let Some(url) = open_history_url {
+            self.navigate_to(&url);
+            self.close_overlays();
+        } else if clear_finished {
+            self.downloads.clear_finished();
+        } else if let Some(path) = open_dl_path {
+            let (program, args) = downloads::open_folder_command(&path);
+            if let Err(e) = std::process::Command::new(&program).args(&args).spawn() {
+                self.push_log(format!("다운로드 폴더를 열지 못했습니다: {e}"));
+            }
+        }
+    }
+
+    /// 북마크 목록 패널. 항목을 누르면 이동하고 "삭제"를 누르면 목록에서 뺀다.
+    fn bookmarks_panel_ui(&mut self, ui: &mut egui::Ui) {
+        let mut open_url: Option<String> = None;
+        let mut remove_url: Option<String> = None;
+        ui.label(
+            egui::RichText::new(format!("북마크 {}", self.bookmarks.list().len()))
+                .size(13.0)
+                .strong()
+                .color(color::TEXT),
+        );
+        ui.separator();
+        if self.bookmarks.list().is_empty() {
+            menu_empty_row(ui, "북마크가 없습니다");
+        }
+        for mark in self.bookmarks.list() {
+            let label: String = if mark.title.trim().is_empty() {
+                mark.url.clone()
+            } else {
+                mark.title.clone()
+            };
+            let short: String = label.chars().take(30).collect();
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new(short).size(12.0).color(color::TEXT))
+                            .frame(false),
+                    )
+                    .on_hover_text(&mark.url)
+                    .clicked()
+                {
+                    open_url = Some(mark.url.clone());
+                }
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("삭제").size(11.0).color(color::DIM))
+                            .frame(false),
+                    )
+                    .on_hover_text("북마크에서 뺍니다")
+                    .clicked()
+                {
+                    remove_url = Some(mark.url.clone());
+                }
+            });
+        }
         if let Some(url) = remove_url {
             self.bookmarks.remove(&url);
             if let Err(e) = self.bookmarks.save() {
@@ -2311,194 +3578,41 @@ impl App {
         }
         if let Some(url) = open_url {
             self.navigate_to(&url);
+            self.close_overlays();
         }
-        menu_open
     }
 
-    /// 툴바의 방문 기록 메뉴. 최근 방문을 보여 주고 기록을 지울 수 있다.
-    fn history_menu(&mut self, ui: &mut egui::Ui) -> bool {
-        let mut open_url: Option<String> = None;
-        let mut clear = false;
-        let count = self.history.entries().len();
-        ui.menu_button(format!("기록 {count}"), |ui| {
-            if ui.button("기록 지우기").clicked() {
-                clear = true;
-                ui.close_menu();
+    /// 주소창 자동완성 목록. 항목을 누르면 이동하고 주소창 포커스를 웹뷰로 넘긴다.
+    fn suggestions_ui(&mut self, ui: &mut egui::Ui) {
+        let mut chosen: Option<String> = None;
+        for (i, (url, label)) in self.suggestions.iter().enumerate() {
+            let selected = self.suggest_index == Some(i);
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
+            let painter = ui.painter();
+            if resp.hovered() || selected {
+                painter.rect_filled(rect, 5.0, color::LINE);
             }
-            ui.separator();
-            if self.history.entries().is_empty() {
-                ui.add_enabled(false, egui::Button::new("방문 기록이 없습니다"));
+            painter
+                .with_clip_rect(rect.shrink2(egui::vec2(6.0, 0.0)))
+                .text(
+                    egui::pos2(rect.left() + 8.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    label,
+                    egui::FontId::proportional(12.0),
+                    if selected { color::SIGNAL } else { color::TEXT },
+                );
+            let resp = resp.on_hover_text(url.as_str());
+            if resp.clicked() {
+                chosen = Some(url.clone());
             }
-            let recent: Vec<history::Visit> =
-                self.history.entries().iter().rev().take(30).cloned().collect();
-            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                for visit in &recent {
-                    let label = if visit.title.trim().is_empty() {
-                        visit.url.clone()
-                    } else {
-                        format!("{} — {}", visit.title, visit.url)
-                    };
-                    if ui
-                        .button(label.chars().take(72).collect::<String>())
-                        .on_hover_text(&visit.url)
-                        .clicked()
-                    {
-                        open_url = Some(visit.url.clone());
-                        ui.close_menu();
-                    }
-                }
-            });
-        });
-        let menu_open = menu_is_open_in(ui);
-        if clear {
-            self.clear_history();
         }
-        if let Some(url) = open_url {
+        if let Some(url) = chosen {
             self.navigate_to(&url);
+            ui.ctx().memory_mut(|m| m.surrender_focus(addr_id()));
+            self.addr_focused = false;
+            self.web_cmd(|v| v.focus());
         }
-        menu_open
-    }
-
-    /// 툴바의 '이 사이트' 메뉴. 지금 등록 도메인에만 적용되는 규칙을 바꾼다.
-    fn site_menu(&mut self, ui: &mut egui::Ui) -> bool {
-        let Some(host) = self.current_host() else {
-            return false;
-        };
-        let domain = dns::registrable_domain(&host);
-        if domain.is_empty() {
-            return false;
-        }
-        let has_rule = self.sites.rule_for_host(&host).is_some();
-        let overlays_on = self.effective_remove_overlays(&host);
-        let popup_now = self.effective_popup_policy(&host);
-        let autoplay_mode = self.effective_autoplay_mode(&host);
-        let mut toggle_overlays = false;
-        let mut toggle_autoplay = false;
-        let mut set_popup: Option<Option<&'static str>> = None;
-        let mut reset = false;
-        ui.menu_button("이 사이트", |ui| {
-            ui.label(egui::RichText::new(&domain).strong());
-            ui.separator();
-            let mut overlays = overlays_on;
-            if ui
-                .checkbox(&mut overlays, "가림막·레이어 광고 제거")
-                .on_hover_text("이 사이트에만 적용합니다.")
-                .changed()
-            {
-                toggle_overlays = true;
-                ui.close_menu();
-            }
-            let mut auto_blocked = autoplay_mode == 2;
-            if ui
-                .checkbox(&mut auto_blocked, "자동재생 차단")
-                .on_hover_text("이 사이트에서 영상이 저절로 재생되지 않게 합니다.")
-                .changed()
-            {
-                toggle_autoplay = true;
-                ui.close_menu();
-            }
-            ui.menu_button(format!("팝업: {}", popup_policy_label(popup_now)), |ui| {
-                if ui.button("전역 설정 따름").clicked() {
-                    set_popup = Some(None);
-                    ui.close_menu();
-                }
-                for p in POPUP_POLICIES {
-                    if ui.button(popup_policy_label(p)).clicked() {
-                        set_popup = Some(Some(popup_policy_key(p)));
-                        ui.close_menu();
-                    }
-                }
-            });
-            ui.separator();
-            if ui
-                .add_enabled(has_rule, egui::Button::new("이 사이트 설정 지우기"))
-                .clicked()
-            {
-                reset = true;
-                ui.close_menu();
-            }
-        });
-        let menu_open = menu_is_open_in(ui);
-        if reset {
-            self.sites.remove(&domain);
-            let note = format!("사이트별 설정 지움: {domain}");
-            self.commit_site_settings(note);
-        } else if toggle_overlays {
-            let next = !overlays_on;
-            self.sites.set(&domain, |rule| rule.remove_overlays = Some(next));
-            let note = format!("사이트별 설정: {domain} 가림막 {}", onoff(next));
-            self.commit_site_settings(note);
-        } else if toggle_autoplay {
-            let next = autoplay_mode != 2;
-            self.sites.set(&domain, |rule| rule.autoplay = Some(next));
-            let note = format!(
-                "사이트별 설정: {domain} 자동재생 {}",
-                if next { "허용" } else { "차단" }
-            );
-            self.commit_site_settings(note);
-        } else if let Some(popup) = set_popup {
-            self.sites.set(&domain, |rule| {
-                rule.popup_policy = popup.map(str::to_string);
-            });
-            let label = popup
-                .and_then(parse_popup_policy)
-                .map(popup_policy_label)
-                .unwrap_or("전역 설정 따름");
-            let note = format!("사이트별 설정: {domain} 팝업 {label}");
-            self.commit_site_settings(note);
-        }
-        menu_open
-    }
-
-    /// 툴바의 다운로드 메뉴. 받는 중·받은 파일을 보여 주고 탐색기에서 폴더를 연다.
-    fn downloads_menu(&mut self, ui: &mut egui::Ui) -> bool {
-        let active = self
-            .downloads
-            .items()
-            .iter()
-            .filter(|item| item.state == downloads::DlState::Started)
-            .count();
-        let mut open_path: Option<PathBuf> = None;
-        let mut clear_finished = false;
-        ui.menu_button(format!("다운로드 {active}"), |ui| {
-            if ui.button("완료 항목 지우기").clicked() {
-                clear_finished = true;
-                ui.close_menu();
-            }
-            ui.separator();
-            if self.downloads.items().is_empty() {
-                ui.add_enabled(false, egui::Button::new("다운로드가 없습니다"));
-            }
-            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                for item in self.downloads.items().iter().rev() {
-                    let state = match item.state {
-                        downloads::DlState::Started => "받는 중",
-                        downloads::DlState::Completed => "완료",
-                        downloads::DlState::Failed => "실패",
-                    };
-                    let name = downloads::display_name(&item.path);
-                    ui.horizontal(|ui| {
-                        ui.label(format!("{name} ({state})"))
-                            .on_hover_text(item.url.as_str());
-                        if ui.button("폴더 열기").clicked() {
-                            open_path = Some(item.path.clone());
-                            ui.close_menu();
-                        }
-                    });
-                }
-            });
-        });
-        let menu_open = menu_is_open_in(ui);
-        if clear_finished {
-            self.downloads.clear_finished();
-        }
-        if let Some(path) = open_path {
-            let (program, args) = downloads::open_folder_command(&path);
-            if let Err(e) = std::process::Command::new(&program).args(&args).spawn() {
-                self.push_log(format!("다운로드 폴더를 열지 못했습니다: {e}"));
-            }
-        }
-        menu_open
     }
 
     /// 주소창 편집을 끝내고 egui의 포커스를 놓는다. 편집하던 글자는 현재 페이지 주소로 되돌린다.
@@ -2530,6 +3644,9 @@ impl App {
                 if self.find_open {
                     // 찾기 입력줄이 열려 있으면 찾기를 닫고 페이지로 포커스를 준다.
                     self.close_find(ctx);
+                } else if self.overlay_open() {
+                    // 열린 우회 패널·더보기 메뉴·북마크 목록을 닫는다.
+                    self.close_overlays();
                 } else if self.addr_focused {
                     // 입력 중인 글자를 버리고(release가 현재 페이지 주소로 되돌린다) 웹뷰로 포커스를 준다.
                     self.release_address_focus(ctx);
@@ -2735,6 +3852,7 @@ impl App {
             search_engine: self.search_engine,
             window: self.window,
             restore_session: self.restore_session,
+            log_panel_open: self.log_open,
         }
     }
 }
@@ -2835,456 +3953,62 @@ impl eframe::App for App {
             }
         }
 
-        // 이번 프레임에 툴바 메뉴가 열려 있었는지. egui 0.29 메뉴는 Memory 팝업이 아니라 BarState로 관리한다.
-        let mut menu_open = false;
-        // 전체 화면이면 툴바와 기록 패널을 숨긴다.
+        // 전체 화면이면 툴바와 기록 패널을 숨긴다. 상단 오버레이도 함께 닫는다.
+        if self.fullscreen {
+            self.close_overlays();
+        }
         if !self.fullscreen {
-            egui::TopBottomPanel::top("bar").show(ctx, |ui| {
-                ui.add_space(4.0);
-                // 탭 줄(높이 36): 툴바 위에 탭 목록, 로딩 표시, × 닫기, + 버튼을 둔다.
-                let tab_list: Vec<Tab> = self.tabs.iter().cloned().collect();
-                let active_id = self.tabs.active_id();
-                let mut select: Option<TabId> = None;
-                let mut close: Option<TabId> = None;
-                let mut drag_start: Option<TabId> = None;
-                let mut drag_over: Option<TabId> = None;
-                let mut new_tab_clicked = false;
-                let drag_in_progress = self.tab_drag;
-                let bar_width = ui.available_width();
-                let tab_width =
-                    ((bar_width - 48.0) / tab_list.len().max(1) as f32 - 30.0).clamp(90.0, 190.0);
-                let title_chars = (((tab_width - 16.0) / 12.0).floor() as usize).clamp(6, TAB_TITLE_CHARS);
-                egui::Frame::none()
-                    .fill(TAB_CHROME)
-                    .inner_margin(egui::Margin::symmetric(6.0, 3.0))
-                    .show(ui, |ui| {
-                        egui::ScrollArea::horizontal()
-                            .id_salt("tab_bar")
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    for tab in &tab_list {
-                                        let label = tabs::display_title(tab, title_chars);
-                                        // 로딩 중인 탭은 제목 앞에 표시를 붙인다.
-                                        let text = if tab.loading {
-                                            format!("◌ {label}")
-                                        } else {
-                                            label.clone()
-                                        };
-                                        let tooltip = if tab.url.is_empty() {
-                                            "새 탭".to_string()
-                                        } else {
-                                            format!("{}\n{}", tab.title, tab.url)
-                                        };
-                                        ui.horizontal(|ui| {
-                                            let resp = tab_widget(ui, &text, tab.id == active_id, tab_width)
-                                                .on_hover_text(tooltip);
-                                            if resp.clicked() {
-                                                select = Some(tab.id);
-                                            }
-                                            // 가운데 버튼으로 누르면 그 탭을 닫는다.
-                                            if resp.clicked_by(egui::PointerButton::Middle) {
-                                                close = Some(tab.id);
-                                            }
-                                            if resp.drag_started_by(egui::PointerButton::Primary) {
-                                                drag_start = Some(tab.id);
-                                            }
-                                            if drag_in_progress.is_some() && resp.hovered() {
-                                                drag_over = Some(tab.id);
-                                            }
-                                            if ui
-                                                .small_button("×")
-                                                .on_hover_text("탭 닫기 (Ctrl+W)")
-                                                .clicked()
-                                            {
-                                                close = Some(tab.id);
-                                            }
-                                        });
-                                    }
-                                    if ui
-                                        .button("+")
-                                        .on_hover_text("새 탭 (Ctrl+T)")
-                                        .clicked()
-                                    {
-                                        new_tab_clicked = true;
-                                    }
-                                });
-                            });
-                    });
-                // 탭을 끌어 놓으면 그 자리로 순서를 바꾼다.
-                if let Some(id) = drag_start {
-                    self.tab_drag = Some(id);
-                    self.tab_drop = None;
-                }
-                if self.tab_drag.is_some() {
-                    if let Some(over) = drag_over {
-                        self.tab_drop = Some(over);
-                    }
-                    let released = ui.input(|i| !i.pointer.primary_down());
-                    if released {
-                        let from = self.tab_drag.take();
-                        let to = self.tab_drop.take();
-                        if let (Some(from), Some(to)) = (from, to) {
-                            if from != to {
-                                if let Some(to_idx) = self.tabs.index_of(to) {
-                                    let moved_label = self.tab_label(from);
-                                    if self.tabs.move_tab(from, to_idx) {
-                                        self.push_log(format!(
-                                            "탭 순서 이동: {moved_label} → {}번째",
-                                            to_idx + 1
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(id) = select {
-                    self.activate_tab(id);
-                }
-                if let Some(id) = close {
-                    self.close_tab(id);
-                }
-                if new_tab_clicked {
-                    self.open_tab(HOME_URL, false, true);
-                }
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    if ui.button("◀").clicked() {
-                        self.web_cmd(|v| v.go_back());
-                    }
-                    if ui.button("▶").clicked() {
-                        self.web_cmd(|v| v.go_forward());
-                    }
-                    if ui.button("⟳").clicked() {
-                        self.web_cmd(|v| v.reload());
-                    }
-                    if ui.button("■").clicked() {
-                        self.stop_loading();
-                    }
-                    // 별 상태는 주소창 편집값이 아니라 현재 페이지 주소를 정규화 비교해 정한다.
-                    let marked = star_is_on(
-                        &self.current_url,
-                        self.bookmarks.list().iter().map(|b| b.url.as_str()),
+            // 프록시 연결 실패가 새로 생기면 우회 칩 막대를 0.6초 깜박인다.
+            let stats = proxy::stats();
+            if stats.failures > self.last_failures {
+                self.failure_flash_until = ctx.input(|i| i.time) + 0.6;
+            }
+            self.last_failures = stats.failures;
+            egui::TopBottomPanel::top("bar")
+                .frame(egui::Frame::none().fill(color::SURFACE))
+                .show_separator_line(false)
+                .show(ctx, |ui| {
+                    let panel = ui.max_rect();
+                    self.top_bar(ui);
+                    // 탐색 줄 아래 1px 검은 선 하나.
+                    let line_y = panel.top() + TAB_ROW_H + NAV_ROW_H - 0.5;
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(panel.left(), line_y),
+                            egui::pos2(panel.right(), line_y),
+                        ],
+                        egui::Stroke::new(1.0_f32, egui::Color32::BLACK),
                     );
-                    let star = if marked { "★" } else { "☆" };
-                    if ui
-                        .button(star)
-                        .on_hover_text(if marked {
-                            "현재 페이지를 북마크에서 뺍니다 (Ctrl+D)"
-                        } else {
-                            "현재 페이지를 북마크에 넣습니다 (Ctrl+D)"
-                        })
-                        .clicked()
-                    {
-                        self.toggle_bookmark();
-                    }
-                    ui.separator();
-                    if self.loading {
-                        ui.spinner();
-                    }
-                    ui.label(egui::RichText::new(&self.title).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(format!("배율 {}", page_tools::zoom_label(self.zoom)))
-                            .on_hover_text("Ctrl+= 확대, Ctrl+- 축소, Ctrl+0 원래 크기");
-                    });
                 });
-                ui.horizontal(|ui| {
-                    // 포커스와 전체 선택은 TextEdit를 그리기 전에 적용해야 같은 프레임에 보인다.
-                    if self.focus_addr {
-                        ui.ctx().memory_mut(|m| m.request_focus(addr_id()));
-                        self.focus_addr = false;
-                    }
-                    if self.select_addr {
-                        // 주소 전체를 고른다. 입력 상태는 TextEdit가 프레임마다 저장하므로 그 값을 고쳐 다시 넣는다.
-                        self.select_addr = false;
-                        let len = self.addr.chars().count();
-                        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), addr_id()) {
-                            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                                egui::text::CCursor::new(0),
-                                egui::text::CCursor::new(len),
-                            )));
-                            egui::TextEdit::store_state(ui.ctx(), addr_id(), state);
-                        }
-                    }
-                    let edit = ui.add(
-                        egui::TextEdit::singleline(&mut self.addr)
-                            .id(addr_id())
-                            .hint_text("주소 또는 검색어를 입력하세요")
-                            .desired_width(ui.available_width() - 70.0),
-                    );
-                    self.addr_focused = edit.has_focus();
-                    if edit.has_focus() && !self.suggestions.is_empty() {
-                        let (down, up) = ui.input(|i| {
-                            (
-                                i.key_pressed(egui::Key::ArrowDown),
-                                i.key_pressed(egui::Key::ArrowUp),
-                            )
-                        });
-                        let len = self.suggestions.len();
-                        if down {
-                            self.suggest_index = Some(match self.suggest_index {
-                                Some(i) => (i + 1) % len,
-                                None => 0,
-                            });
-                        }
-                        if up {
-                            self.suggest_index = Some(match self.suggest_index {
-                                Some(0) | None => len - 1,
-                                Some(i) => i - 1,
-                            });
-                        }
-                    }
-                    if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        self.go();
-                    }
-                    if ui.button("이동").clicked() {
-                        self.go();
-                    }
-                });
-                if self.addr_focused && !self.suggestions.is_empty() {
-                    let mut chosen: Option<String> = None;
-                    ui.horizontal_wrapped(|ui| {
-                        for (i, (url, label)) in self.suggestions.iter().enumerate() {
-                            let selected = self.suggest_index == Some(i);
-                            let text = if selected {
-                                format!("▶ {label}")
-                            } else {
-                                label.clone()
-                            };
-                            if ui.selectable_label(selected, text).on_hover_text(url).clicked() {
-                                chosen = Some(url.clone());
-                            }
-                        }
-                    });
-                    if let Some(url) = chosen {
-                        self.navigate_to(&url);
-                        ui.ctx().memory_mut(|m| m.surrender_focus(addr_id()));
-                        self.addr_focused = false;
-                        self.web_cmd(|v| v.focus());
-                    }
-                }
-                if self.find_open {
-                    ui.horizontal(|ui| {
-                        ui.label("찾기:");
-                        if self.find_focus {
-                            ui.ctx().memory_mut(|m| m.request_focus(find_id()));
-                            self.find_focus = false;
-                        }
-                        let edit = ui.add(
-                            egui::TextEdit::singleline(&mut self.find_query)
-                                .id(find_id())
-                                .hint_text("페이지에서 찾을 글자")
-                                .desired_width(220.0),
-                        );
-                        if edit.changed() {
-                            self.run_find(true);
-                        }
-                        let (enter, shift) = ui.input(|i| {
-                            (i.key_pressed(egui::Key::Enter), i.modifiers.shift)
-                        });
-                        if enter && (edit.has_focus() || edit.lost_focus()) && self.find_open {
-                            self.run_find(!shift);
-                            // Enter로 입력칸 포커스가 풀리면 다시 주어 연속 검색을 이어 간다.
-                            ui.ctx().memory_mut(|m| m.request_focus(find_id()));
-                        }
-                        if ui
-                            .button("▲")
-                            .on_hover_text("이전 항목 (Shift+Enter)")
-                            .clicked()
-                        {
-                            self.run_find(false);
-                        }
-                        if ui
-                            .button("▼")
-                            .on_hover_text("다음 항목 (Enter)")
-                            .clicked()
-                        {
-                            self.run_find(true);
-                        }
-                        let status = match self.find_count {
-                            Some(0) => "일치 없음".to_string(),
-                            Some(n) if self.find_found => format!("일치 {n}건"),
-                            Some(n) => format!("일치 {n}건 (아래쪽 없음)"),
-                            None => String::new(),
-                        };
-                        if !status.is_empty() {
-                            ui.label(status);
-                        }
-                        if ui
-                            .button("닫기")
-                            .on_hover_text("찾기 닫기 (Esc)")
-                            .clicked()
-                        {
-                            self.close_find(ui.ctx());
-                        }
-                    });
-                }
-                ui.horizontal_wrapped(|ui| {
-                    let mut split = self.settings.split_sni.load(Ordering::Relaxed);
-                    let r = ui
-                        .checkbox(&mut split, "SNI 쪼개기")
-                        .on_hover_text("ClientHello를 TCP 조각으로 나눠, 서버 이름이 첫 조각에 온전히 실리지 않게 합니다.");
-                    if r.changed() {
-                        self.settings.split_sni.store(split, Ordering::Relaxed);
-                        self.on_setting_changed("SNI 쪼개기", split);
-                    }
-                    let mut doh = self.settings.use_doh.load(Ordering::Relaxed);
-                    let r = ui
-                        .checkbox(&mut doh, "암호화 DNS (DoH)")
-                        .on_hover_text("호스트 이름을 DoH(1.1.1.1 등)로 해석합니다. 끄면 시스템 DNS를 쓰고 질의가 평문으로 나갑니다.");
-                    if r.changed() {
-                        self.settings.use_doh.store(doh, Ordering::Relaxed);
-                        self.on_setting_changed("암호화 DNS", doh);
-                    }
-                    let mut record = self.settings.tls_record_split.load(Ordering::Relaxed);
-                    let r = ui
-                        .checkbox(&mut record, "TLS 레코드 분할")
-                        .on_hover_text("ClientHello를 여러 TLS 레코드로 나눠, 호스트 이름 중간에 레코드 경계를 둡니다.");
-                    if r.changed() {
-                        self.settings.tls_record_split.store(record, Ordering::Relaxed);
-                        self.on_setting_changed("TLS 레코드 분할", record);
-                    }
-                    ui.separator();
-                    ui.label("팝업:");
-                    let mut policy = self.popup_policy;
-                    egui::ComboBox::from_id_salt("popup_policy")
-                        .selected_text(popup_policy_label(policy))
-                        .show_ui(ui, |ui| {
-                            for p in POPUP_POLICIES {
-                                ui.selectable_value(&mut policy, p, popup_policy_label(p));
-                            }
-                        })
-                        .response
-                        .on_hover_text("뒤에서 열기: 화면에 보이지 않는 웹뷰에서 팝업 주소를 15초간 실제로 연 뒤 닫습니다(권장). 가짜 열기: 새 창 없이 열린 것처럼 보이는 창을 돌려줍니다. 바꾼 값은 다음 페이지 로드부터 적용됩니다.");
-                    if policy != self.popup_policy {
-                        self.popup_policy = policy;
-                        self.on_popup_policy_changed();
-                    }
-                    let mut block_ads = self.settings.block_ads.load(Ordering::Relaxed);
-                    let r = ui
-                        .checkbox(&mut block_ads, "광고 도메인 차단")
-                        .on_hover_text("광고 도메인 목록에 있는 호스트로 가는 연결을 거부합니다.");
-                    if r.changed() {
-                        self.settings.block_ads.store(block_ads, Ordering::Relaxed);
-                        self.on_setting_changed("광고 도메인 차단", block_ads);
-                    }
-                    let mut remove_overlays = self.remove_overlays;
-                    let r = ui
-                        .checkbox(&mut remove_overlays, "가림막·레이어 광고 제거")
-                        .on_hover_text("투명 전체 화면 클릭 가림막과 고정 위치 레이어 광고를 지워 첫 클릭이 플레이어에 바로 닿게 합니다. 바꾼 값은 지금 페이지부터 바로 적용됩니다.");
-                    if r.changed() {
-                        self.remove_overlays = remove_overlays;
-                        self.on_remove_overlays_changed();
-                    }
-                    if self.blocked_count > 0 {
-                        let mut open: Option<String> = None;
-                        let mut block_host: Option<String> = None;
-                        ui.menu_button(format!("차단된 팝업 {}", self.blocked_count), |ui| {
-                            for entry in &self.blocked_recent {
-                                let label: String = entry.chars().take(80).collect();
-                                match blocked_open_target(entry) {
-                                    Some(target) => {
-                                        ui.horizontal(|ui| {
-                                            if ui.button(label).on_hover_text(entry).clicked() {
-                                                open = Some(target.to_string());
-                                                ui.close_menu();
-                                            }
-                                            // 주소에서 호스트를 읽을 수 있으면 그 도메인을 차단 목록에 넣는 버튼을 붙인다.
-                                            if let Some(host) = blocked_entry_host(entry) {
-                                                if ui
-                                                    .button("이 도메인 차단")
-                                                    .on_hover_text(format!("{host} 도메인을 차단 목록에 추가합니다."))
-                                                    .clicked()
-                                                {
-                                                    block_host = Some(host);
-                                                    ui.close_menu();
-                                                }
-                                            }
-                                        });
-                                    }
-                                    None => {
-                                        // '(빈 주소)' 같은 표시용 라벨은 실제 주소가 아니므로 클릭할 수 없게 보여 준다.
-                                        ui.add_enabled(false, egui::Button::new(label))
-                                            .on_hover_text("주소가 없어 다시 열 수 없습니다.");
-                                    }
-                                }
-                            }
-                        });
-                        menu_open |= menu_is_open_in(ui);
-                        // 차단 주소는 같은 웹뷰에서 연다(open_in_view). 이동하면 목록이 비워진다.
-                        if let Some(url) = open {
-                            self.web_cmd(|v| v.open_in_view(&url));
-                        }
-                        if let Some(host) = block_host {
-                            self.block_domain(&host);
-                        }
-                    }
-                    ui.separator();
-                    ui.label("검색:");
-                    let mut engine = self.search_engine;
-                    egui::ComboBox::from_id_salt("search_engine")
-                        .selected_text(engine.label())
-                        .show_ui(ui, |ui| {
-                            for e in SearchEngine::ALL {
-                                ui.selectable_value(&mut engine, e, e.label());
-                            }
-                        })
-                        .response
-                        .on_hover_text("주소로 보이지 않는 글을 검색할 때 쓰는 엔진입니다. settings.json의 search_engine에 저장됩니다.");
-                    if engine != self.search_engine {
-                        self.search_engine = engine;
-                        self.push_log(format!(
-                            "검색 엔진: {}. 주소창 검색에 사용합니다.",
-                            engine.label()
-                        ));
-                        self.save_current_settings();
-                    }
-                    menu_open |= self.bookmarks_menu(ui);
-                    menu_open |= self.history_menu(ui);
-                    menu_open |= self.site_menu(ui);
-                    menu_open |= self.downloads_menu(ui);
-                });
-                ui.add_space(4.0);
-            });
-
             // 접힌 기록 패널은 크기 조절을 막아 제목 줄 높이만 차지하게 한다.
             let log_panel = egui::TopBottomPanel::bottom("log").resizable(self.log_open);
-            let log_panel = if self.log_open { log_panel.default_height(170.0) } else { log_panel };
-            log_panel.show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("패킷 처리 기록").strong());
-                    if ui.button("지우기").clicked() {
-                        self.logs.clear();
+            let log_panel = if self.log_open {
+                log_panel.default_height(170.0)
+            } else {
+                log_panel
+            };
+            log_panel.show(ctx, |ui| self.log_panel_ui(ui));
+            let screen = ctx.input(|i| i.screen_rect());
+            let overlay_rects = self.draw_overlays(ctx, screen);
+            // 오버레이와 열기 버튼 바깥을 누르면 모두 닫는다. 콤보 드롭다운이 열려 있으면 그 클릭은 콤보가 처리한다.
+            if ctx.input(|i| i.pointer.any_pressed()) && !ctx.memory(|m| m.any_popup_open()) {
+                if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                    let triggers = [
+                        self.chip_rect,
+                        self.more_rect,
+                        self.bookmarks_rect,
+                        self.download_rect,
+                    ];
+                    let inside = overlay_rects.iter().any(|r| r.contains(pos))
+                        || triggers.iter().any(|r| r.is_positive() && r.contains(pos));
+                    if !inside {
+                        self.close_overlays();
                     }
-                    let toggle = if self.log_open { "접기" } else { "펼치기" };
-                    if ui.button(toggle).clicked() {
-                        self.log_open = !self.log_open;
-                    }
-                    let stats = proxy::stats();
-                    ui.separator();
-                    ui.label(format!(
-                        "연결 {} · 활성 {} · ↑{} ↓{} · 차단 {} · 실패 {}",
-                        stats.connections,
-                        stats.active,
-                        downloads::human_size(stats.bytes_up),
-                        downloads::human_size(stats.bytes_down),
-                        stats.blocked,
-                        stats.failures
-                    ))
-                    .on_hover_text("프록시 연결 통계입니다. 활성은 지금 처리 중인 연결 수이고 나머지는 시작 뒤 누적값입니다.");
-                });
-                if self.log_open {
-                    egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
-                        for line in &self.logs {
-                            ui.label(egui::RichText::new(line).monospace().size(12.0));
-                        }
-                    });
                 }
-            });
+            }
         }
-
+        // 오버레이가 열려 있는 동안 웹뷰를 숨긴다(아래 cover 판정).
+        let menu_open = self.overlay_open();
         // 메뉴·팝업·콤보·자동완성이 웹뷰 위에 그려지는 동안에는 웹뷰를 숨긴다.
         let popup_open = ctx.memory(|m| m.any_popup_open());
         let suggestions_visible = self.addr_focused && !self.suggestions.is_empty();
@@ -3310,7 +4034,7 @@ impl eframe::App for App {
                 }
                 if let Some(err) = &self.view_error {
                     ui.centered_and_justified(|ui| {
-                        ui.label(egui::RichText::new(err).color(egui::Color32::RED).size(16.0));
+                        ui.label(egui::RichText::new(err).color(color::ALERT).size(16.0));
                     });
                 }
             });
@@ -3585,16 +4309,54 @@ mod tests {
             search_engine: SearchEngine::DuckDuckGo,
             window: [900.5, 640.0],
             restore_session: false,
+            log_panel_open: true,
         };
         let text = format_settings(&s);
         assert!(text.contains("\"popup_policy\": \"block\""));
         assert!(text.contains("\"block_ads\": true"));
         assert!(text.contains("\"remove_overlays\": false"));
         assert!(text.contains("\"restore_session\": false"));
+        assert!(text.contains("\"log_panel_open\": true"));
         assert!(text.contains("\"search_engine\": \"duckduckgo\""));
         // 예전 bool 키는 더 이상 쓰지 않는다.
         assert!(!text.contains("popup_block"));
         assert_eq!(parse_settings(&text), s);
+    }
+
+    #[test]
+    fn log_panel_open_defaults_to_closed_and_round_trips() {
+        assert!(!Settings::default().log_panel_open);
+        assert!(!parse_settings("").log_panel_open);
+        assert!(parse_settings("{\"log_panel_open\": true}").log_panel_open);
+        let mut s = Settings::default();
+        s.log_panel_open = true;
+        let text = format_settings(&s);
+        assert!(text.contains("\"log_panel_open\": true"));
+        assert!(parse_settings(&text).log_panel_open);
+        // 잘못된 값은 기본값(접힘)을 쓴다.
+        assert!(!parse_settings("{\"log_panel_open\": \"yes\"}").log_panel_open);
+    }
+
+    #[test]
+    fn shot_size_parses_wxh_inside_range() {
+        assert_eq!(parse_shot_size("720x480"), Some([720.0, 480.0]));
+        assert_eq!(parse_shot_size(" 1120X760 "), Some([1120.0, 760.0]));
+        assert_eq!(parse_shot_size("200x10000"), Some([200.0, 10000.0]));
+        assert_eq!(parse_shot_size("199x480"), None);
+        assert_eq!(parse_shot_size("720x"), None);
+        assert_eq!(parse_shot_size("abc"), None);
+        assert_eq!(parse_shot_size(""), None);
+    }
+
+    #[test]
+    fn overlay_x_stays_inside_minimum_window_width() {
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(720.0, 480.0));
+        assert_eq!(overlay_x(126.0, 300.0, screen), 126.0);
+        // 오른쪽으로 넘치면 화면 오른쪽 여백 8을 남기고 당긴다.
+        assert_eq!(overlay_x(700.0, 300.0, screen), 720.0 - 8.0 - 300.0);
+        // 오른쪽 정렬 메뉴(오른쪽 끝 - 폭)와 왼쪽 음수 값도 화면 안으로 들어온다.
+        assert_eq!(overlay_x(720.0 - 8.0 - 32.0 - 240.0, 240.0, screen), 440.0);
+        assert_eq!(overlay_x(-50.0, 240.0, screen), 8.0);
     }
 
     #[test]

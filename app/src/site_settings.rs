@@ -14,7 +14,7 @@ pub struct SiteRule {
     pub domain: String,
     /// 가림막·레이어 광고 제거 켜기·끄기.
     pub remove_overlays: Option<bool>,
-    /// 팝업 정책(`background`, `fake`, `block`, `same` 중 하나).
+    /// 팝업 정책(`background`, `tab`, `fake`, `block`, `same` 중 하나).
     pub popup_policy: Option<String>,
     /// 자동재생 켜기·끄기.
     pub autoplay: Option<bool>,
@@ -41,9 +41,9 @@ impl SiteRule {
     }
 }
 
-/// 팝업 정책 문자열이 허용된 값(`background`, `fake`, `block`, `same`)인지 본다.
+/// 팝업 정책 문자열이 허용된 값(`background`, `tab`, `fake`, `block`, `same`)인지 본다.
 pub fn is_valid_popup_policy(value: &str) -> bool {
-    matches!(value, "background" | "fake" | "block" | "same")
+    matches!(value, "background" | "tab" | "fake" | "block" | "same")
 }
 
 /// 설정 파일 기본 경로(`%APPDATA%\SNI Browser\sites.json`)다. `APPDATA`가 없으면 None이다.
@@ -465,8 +465,8 @@ mod tests {
     }
 
     #[test]
-    fn valid_popup_policy_accepts_only_four_values() {
-        for ok in ["background", "fake", "block", "same"] {
+    fn valid_popup_policy_accepts_only_five_values() {
+        for ok in ["background", "tab", "fake", "block", "same"] {
             assert!(is_valid_popup_policy(ok), "{ok}");
         }
         for bad in ["", "Fake", "same ", "popup_block", "true", "fake_open"] {
@@ -556,7 +556,7 @@ mod tests {
     #[test]
     fn set_accepts_valid_popup_policies_and_drops_invalid_ones() {
         let mut s = SiteSettings::default();
-        for p in ["background", "fake", "block", "same"] {
+        for p in ["background", "tab", "fake", "block", "same"] {
             s.set("a.com", |r| r.popup_policy = Some(p.to_string()));
             assert_eq!(s.rule_for_host("a.com").unwrap().popup_policy.as_deref(), Some(p));
         }

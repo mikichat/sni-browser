@@ -1,24 +1,12 @@
-//! 우회 칩, 스위치, 세그먼트, 주소창 알약 틀, 배율 배지 등 상단 메뉴용 위젯 (r15-widgets)
-#![allow(dead_code)]
+//! 우회 칩, 스위치, 주소창 알약 틀, 배율 배지 등 상단 메뉴용 위젯 (r15-widgets)
 
 use std::time::Duration;
 
+use crate::theme::color;
 use egui::{
-    Align, Color32, FontId, Frame, Id, Key, Layout, Margin, Painter, Pos2, Rect, Response,
-    RichText, Sense, Stroke, Ui, Vec2,
+    Align, FontId, Frame, Id, Key, Layout, Margin, Painter, Pos2, Rect, Response, RichText, Sense,
+    Stroke, Ui, Vec2,
 };
-
-// 색 토큰. toolbar-spec.md의 값과 같다. theme.rs가 생기면 통합할 때 theme 상수로 바꾼다.
-const FIELD: Color32 = Color32::from_rgb(0x17, 0x1B, 0x21);
-const LINE: Color32 = Color32::from_rgb(0x36, 0x3D, 0x48);
-const TEXT: Color32 = Color32::from_rgb(0xDC, 0xE3, 0xEA);
-const DIM: Color32 = Color32::from_rgb(0x8A, 0x95, 0xA3);
-const SIGNAL: Color32 = Color32::from_rgb(0xF0, 0xB2, 0x3A);
-const ALERT: Color32 = Color32::from_rgb(0xE5, 0x67, 0x5A);
-const CHIP_BG: Color32 = Color32::from_rgb(0x23, 0x2A, 0x33);
-const TRACK_OFF: Color32 = Color32::from_rgb(0x4A, 0x53, 0x5F);
-const KNOB_ON: Color32 = Color32::from_rgb(0x1D, 0x1D, 0x1D);
-const KNOB_OFF: Color32 = Color32::from_rgb(0xAE, 0xB6, 0xC0);
 
 const CHIP_H: f32 = 24.0;
 const CHIP_PAD_L: f32 = 8.0;
@@ -37,13 +25,6 @@ const SWITCH_H: f32 = 16.0;
 const KNOB_D: f32 = 12.0;
 const KNOB_INSET: f32 = 2.0;
 
-const SEG_OUTER_PAD: f32 = 2.0;
-const SEG_ITEM_H: f32 = 20.0;
-const SEG_PAD_X: f32 = 7.0;
-const SEG_GAP: f32 = 2.0;
-const SEG_R: f32 = 6.0;
-const SEG_ITEM_R: f32 = 4.0;
-
 const OMNI_H: f32 = 32.0;
 const OMNI_R: f32 = 16.0;
 
@@ -60,7 +41,7 @@ pub fn bypass_chip(
     recent_failure: bool,
 ) -> Response {
     let on_count = bypass_on_count(sni, doh, record);
-    let text_color = if on_count == BYPASS_TOTAL { SIGNAL } else { ALERT };
+    let text_color = if on_count == BYPASS_TOTAL { color::SIGNAL } else { color::ALERT };
     let galley = ui.painter().layout_no_wrap(
         chip_label(on_count),
         FontId::proportional(12.0),
@@ -71,7 +52,7 @@ pub fn bypass_chip(
     let flash = flash_lit(ui, response.id, recent_failure);
 
     let painter = ui.painter();
-    painter.rect_filled(rect, CHIP_H / 2.0, CHIP_BG);
+    painter.rect_filled(rect, CHIP_H / 2.0, color::CHIP);
     let mut x = rect.left() + CHIP_PAD_L;
     for on in [sni, doh, record] {
         let bar = Rect::from_min_size(
@@ -79,10 +60,10 @@ pub fn bypass_chip(
             Vec2::new(BAR_W, BAR_H),
         );
         let color = match flash {
-            Some(true) => ALERT,
-            Some(false) => TRACK_OFF,
-            None if on => SIGNAL,
-            None => TRACK_OFF,
+            Some(true) => color::ALERT,
+            Some(false) => color::OFF,
+            None if on => color::SIGNAL,
+            None => color::OFF,
         };
         painter.rect_filled(bar, 1.0, color);
         x += BAR_W + BAR_GAP;
@@ -105,9 +86,9 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> Response {
         response.mark_changed();
     }
     let (track, knob, knob_x) = if *on {
-        (SIGNAL, KNOB_ON, rect.right() - KNOB_INSET - KNOB_D / 2.0)
+        (color::SIGNAL, color::KNOB_ON, rect.right() - KNOB_INSET - KNOB_D / 2.0)
     } else {
-        (TRACK_OFF, KNOB_OFF, rect.left() + KNOB_INSET + KNOB_D / 2.0)
+        (color::OFF, color::KNOB_OFF, rect.left() + KNOB_INSET + KNOB_D / 2.0)
     };
     let painter = ui.painter();
     painter.rect_filled(rect, SWITCH_H / 2.0, track);
@@ -121,9 +102,9 @@ pub fn switch_row(ui: &mut Ui, label: &str, hint: Option<&str>, on: &mut bool) -
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            ui.label(RichText::new(label).size(13.0).color(TEXT));
+            ui.label(RichText::new(label).size(13.0).color(color::TEXT));
             if let Some(hint) = hint {
-                ui.label(RichText::new(hint).size(11.0).color(DIM));
+                ui.label(RichText::new(hint).size(11.0).color(color::DIM));
             }
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -133,66 +114,20 @@ pub fn switch_row(ui: &mut Ui, label: &str, hint: Option<&str>, on: &mut bool) -
     changed
 }
 
-/// 세그먼트 선택 컨트롤. 다른 항목을 고르면 `value`를 바꾸고 true를 돌려준다.
-pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
-    let font = FontId::proportional(12.0);
-    let galleys: Vec<_> = options
-        .iter()
-        .map(|(_, label)| ui.painter().layout_no_wrap(label.to_string(), font.clone(), DIM))
-        .collect();
-    let widths: Vec<f32> = galleys
-        .iter()
-        .map(|g| g.size().x + SEG_PAD_X * 2.0)
-        .collect();
-    let gaps = SEG_GAP * options.len().saturating_sub(1) as f32;
-    let inner_w: f32 = widths.iter().sum::<f32>() + gaps;
-    let size = Vec2::new(
-        inner_w + SEG_OUTER_PAD * 2.0,
-        SEG_ITEM_H + SEG_OUTER_PAD * 2.0,
-    );
-    let (rect, base) = ui.allocate_exact_size(size, Sense::hover());
-    ui.painter().rect_filled(rect, SEG_R, FIELD);
-
-    let mut changed = false;
-    let mut x = rect.left() + SEG_OUTER_PAD;
-    for (i, ((option, _), galley)) in options.iter().zip(&galleys).enumerate() {
-        let item = Rect::from_min_size(
-            Pos2::new(x, rect.top() + SEG_OUTER_PAD),
-            Vec2::new(widths[i], SEG_ITEM_H),
-        );
-        let response = ui.interact(item, base.id.with(i), Sense::click());
-        let selected = *value == *option;
-        let painter = ui.painter();
-        if selected {
-            painter.rect_filled(item, SEG_ITEM_R, LINE);
-        }
-        let color = if selected { TEXT } else { DIM };
-        let pos = item.center() - galley.size() / 2.0;
-        painter.galley_with_override_text_color(pos, galley.clone(), color);
-        focus_ring(painter, item, SEG_ITEM_R, &response);
-        if activated(ui, &response) && !selected {
-            *value = *option;
-            changed = true;
-        }
-        x += widths[i] + SEG_GAP;
-    }
-    changed
-}
-
-/// 주소창 알약 틀(반경 16, FIELD 배경, 높이 32)을 그리고 안에 `add_contents`를 세로 가운데 정렬로 배치한다.
-/// `focused`가 true면 1px SIGNAL 테두리를 둔다.
+/// 주소창 알약 틀(반경 16, color::FIELD 배경, 높이 32)을 그리고 안에 `add_contents`를 세로 가운데 정렬로 배치한다.
+/// `focused`가 true면 1px color::SIGNAL 테두리를 둔다.
 pub fn omnibox_frame<R>(
     ui: &mut Ui,
     focused: bool,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> egui::InnerResponse<R> {
     let stroke = if focused {
-        Stroke::new(1.0_f32, SIGNAL)
+        Stroke::new(1.0_f32, color::SIGNAL)
     } else {
         Stroke::NONE
     };
     Frame::none()
-        .fill(FIELD)
+        .fill(color::FIELD)
         .rounding(OMNI_R)
         .stroke(stroke)
         .inner_margin(Margin {
@@ -238,21 +173,21 @@ pub fn zoom_badge(ui: &mut Ui, percent: u32) -> Response {
     };
     let galley = ui
         .painter()
-        .layout_no_wrap(text, FontId::proportional(12.0), TEXT);
+        .layout_no_wrap(text, FontId::proportional(12.0), color::TEXT);
     let size = Vec2::new(galley.size().x + ZOOM_PAD_X * 2.0, ZOOM_H);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let response = response.on_hover_text("배율 100%로 되돌리기");
     let painter = ui.painter();
-    painter.rect_filled(rect, ZOOM_H / 2.0, LINE);
-    painter.galley(rect.center() - galley.size() / 2.0, galley, TEXT);
+    painter.rect_filled(rect, ZOOM_H / 2.0, color::LINE);
+    painter.galley(rect.center() - galley.size() / 2.0, galley, color::TEXT);
     focus_ring(painter, rect, ZOOM_H / 2.0, &response);
     response
 }
 
-/// 포커스가 있으면 1px SIGNAL 테두리를 그린다. 키보드 이동을 눈에 보이게 한다.
+/// 포커스가 있으면 1px color::SIGNAL 테두리를 그린다. 키보드 이동을 눈에 보이게 한다.
 fn focus_ring(painter: &Painter, rect: Rect, rounding: f32, response: &Response) {
     if response.has_focus() {
-        painter.rect_stroke(rect.shrink(0.5), rounding, Stroke::new(1.0_f32, SIGNAL));
+        painter.rect_stroke(rect.shrink(0.5), rounding, Stroke::new(1.0_f32, color::SIGNAL));
     }
 }
 

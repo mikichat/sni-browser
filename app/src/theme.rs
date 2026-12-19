@@ -1,6 +1,4 @@
 // 테마 색 토큰, egui 스타일 적용, 선 아이콘 그리기를 담당하는 모듈
-// 아직 main.rs 어디에서도 쓰지 않는다. 툴바에 연결하면 이 줄을 지운다.
-#![allow(dead_code)]
 
 use eframe::egui;
 
@@ -17,6 +15,14 @@ pub mod color {
     pub const SIGNAL: Color32 = Color32::from_rgb(0xF0, 0xB2, 0x3A);
     pub const ALERT: Color32 = Color32::from_rgb(0xE5, 0x67, 0x5A);
     pub const PANEL: Color32 = Color32::from_rgb(0x2E, 0x35, 0x40);
+    /// 우회 칩 바탕.
+    pub const CHIP: Color32 = Color32::from_rgb(0x23, 0x2A, 0x33);
+    /// 꺼진 막대와 꺼진 스위치 바탕.
+    pub const OFF: Color32 = Color32::from_rgb(0x4A, 0x53, 0x5F);
+    /// 켜진 스위치의 어두운 손잡이.
+    pub const KNOB_ON: Color32 = Color32::from_rgb(0x1D, 0x1D, 0x1D);
+    /// 꺼진 스위치의 밝은 손잡이.
+    pub const KNOB_OFF: Color32 = Color32::from_rgb(0xAE, 0xB6, 0xC0);
 }
 
 /// 선 두께. 축척과 관계없이 고정한다.
@@ -46,6 +52,7 @@ pub enum Icon {
     Close,
     Star,
     StarFilled,
+    Minus,
 }
 
 /// egui 스타일을 토큰 값으로 덮어쓴다. 다크 기준이다.
@@ -205,6 +212,9 @@ fn icon_shapes(icon: Icon, rect: egui::Rect, color: egui::Color32) -> Vec<egui::
             open_path(&mut out, &[p(8.0, 3.0), p(8.0, 13.0)], color);
             open_path(&mut out, &[p(3.0, 8.0), p(13.0, 8.0)], color);
         }
+        Icon::Minus => {
+            open_path(&mut out, &[p(3.0, 8.0), p(13.0, 8.0)], color);
+        }
         Icon::Star | Icon::StarFilled => {
             // 바깥 반지름 6.5, 안쪽 반지름 2.6인 다섯 꼭짓점 별.
             let tips: Vec<egui::Pos2> = (0..10)
@@ -233,7 +243,7 @@ fn icon_shapes(icon: Icon, rect: egui::Rect, color: egui::Color32) -> Vec<egui::
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 11] = [
+    const ALL: [Icon; 12] = [
         Icon::Back,
         Icon::Forward,
         Icon::Reload,
@@ -245,6 +255,7 @@ mod tests {
         Icon::Close,
         Icon::Star,
         Icon::StarFilled,
+        Icon::Minus,
     ];
 
     fn test_rects() -> Vec<egui::Rect> {
