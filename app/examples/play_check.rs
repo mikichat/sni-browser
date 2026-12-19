@@ -357,6 +357,7 @@ fn popup_arg(p: PopupPolicy) -> &'static str {
         PopupPolicy::Block => "block",
         PopupPolicy::SameView => "same",
         PopupPolicy::Background => "background",
+        PopupPolicy::Tab => "tab",
     }
 }
 

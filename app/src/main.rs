@@ -27,6 +27,7 @@ mod tabs;
 mod tls;
 mod webview;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
@@ -38,6 +39,7 @@ use rustls::ClientConfig;
 
 use omnibox::{Interpretation, SearchEngine};
 use proxy::ProxyConfig;
+use tabs::{Tab, TabId, Tabs};
 use webview::{
     BackgroundPopupEvent, BrowserView, EngineEvent, OverlayRemoval, PopupPolicy, Shortcut, UiEvent,
     VideoStatus, WebEvent, HIDDEN_POPUP_TTL_SECS,
@@ -74,6 +76,15 @@ const DEFAULT_WINDOW: [f32; 2] = [1120.0, 760.0];
 
 /// 시작 직후 창이 최소화·숨김 상태인지 지켜보며 복원을 시도하는 최대 프레임 수(약 60fps에서 1.5초).
 const STARTUP_RESTORE_FRAMES: u32 = 90;
+
+/// 동시에 열어 두는 탭 웹뷰의 최대 개수. 넘으면 가장 오래 안 쓴 백그라운드 탭의 웹뷰를 해제한다.
+const MAX_TAB_VIEWS: usize = 15;
+
+/// 세션을 주기적으로 저장하는 간격(초).
+const SESSION_SAVE_SECS: u64 = 30;
+
+/// 탭 줄에 보여 주는 탭 제목의 최대 글자 수.
+const TAB_TITLE_CHARS: usize = 18;
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -171,7 +182,7 @@ fn main() -> eframe::Result<()> {
             configure_egui(&cc.egui_ctx);
             Ok(Box::new(App::new(
                 screenshot,
-                start_url.unwrap_or_else(|| HOME_URL.to_owned()),
+                start_url,
                 saved,
                 load_note,
             )))
@@ -230,6 +241,8 @@ struct Settings {
     search_engine: SearchEngine,
     /// 마지막으로 연 창의 안쪽 크기. 전체 화면일 때는 갱신하지 않는다.
     window: [f32; 2],
+    /// 종료할 때와 30초마다 session.json에 저장하고, 시작할 때 탭을 복원한다. 기본은 켬이다.
+    restore_session: bool,
 }
 
 impl Default for Settings {
@@ -243,6 +256,7 @@ impl Default for Settings {
             remove_overlays: true,
             search_engine: SearchEngine::Google,
             window: DEFAULT_WINDOW,
+            restore_session: true,
         }
     }
 }
@@ -263,6 +277,7 @@ fn popup_policy_key(policy: PopupPolicy) -> &'static str {
         PopupPolicy::FakeOpen => "fake",
         PopupPolicy::Block => "block",
         PopupPolicy::SameView => "same",
+        PopupPolicy::Tab => "tab",
     }
 }
 
@@ -273,19 +288,30 @@ fn popup_policy_label(policy: PopupPolicy) -> &'static str {
         PopupPolicy::FakeOpen => "가짜 열기",
         PopupPolicy::Block => "차단",
         PopupPolicy::SameView => "같은 화면",
+        PopupPolicy::Tab => "새 탭",
     }
 }
 
-/// 설정 파일의 popup_policy 값("background"/"fake"/"block"/"same", 따옴표 포함 가능)을 정책으로 바꾼다. 모르는 값이면 None이다.
+/// 설정 파일의 popup_policy 값("background"/"fake"/"block"/"same"/"tab", 따옴표 포함 가능)을 정책으로 바꾼다. 모르는 값이면 None이다.
 fn parse_popup_policy(value: &str) -> Option<PopupPolicy> {
     match value.trim().trim_matches('"') {
         "background" => Some(PopupPolicy::Background),
         "fake" => Some(PopupPolicy::FakeOpen),
         "block" => Some(PopupPolicy::Block),
         "same" => Some(PopupPolicy::SameView),
+        "tab" => Some(PopupPolicy::Tab),
         _ => None,
     }
 }
+
+/// 팝업 정책 선택 목록. 툴바 콤보와 '이 사이트' 메뉴가 같은 순서로 보여 준다.
+const POPUP_POLICIES: [PopupPolicy; 5] = [
+    PopupPolicy::Background,
+    PopupPolicy::FakeOpen,
+    PopupPolicy::Block,
+    PopupPolicy::SameView,
+    PopupPolicy::Tab,
+];
 
 /// 차단된 주소 목록에 `url`을 넣고, 가장 오래된 것부터 버려 `BLOCKED_LIMIT`개만 남긴다.
 fn keep_recent(list: &mut Vec<String>, url: String) {
@@ -408,13 +434,14 @@ fn save_settings(s: &Settings) -> Result<(), String> {
 /// 설정 값을 JSON 텍스트로 만든다. 값이 bool, 숫자, 문자열뿐이라 직접 쓴다.
 fn format_settings(s: &Settings) -> String {
     format!(
-        "{{\n  \"split_sni\": {},\n  \"use_doh\": {},\n  \"tls_record_split\": {},\n  \"popup_policy\": \"{}\",\n  \"block_ads\": {},\n  \"remove_overlays\": {},\n  \"search_engine\": \"{}\",\n  \"window_width\": {},\n  \"window_height\": {}\n}}\n",
+        "{{\n  \"split_sni\": {},\n  \"use_doh\": {},\n  \"tls_record_split\": {},\n  \"popup_policy\": \"{}\",\n  \"block_ads\": {},\n  \"remove_overlays\": {},\n  \"restore_session\": {},\n  \"search_engine\": \"{}\",\n  \"window_width\": {},\n  \"window_height\": {}\n}}\n",
         s.split_sni,
         s.use_doh,
         s.tls_record_split,
         popup_policy_key(s.popup_policy),
         s.block_ads,
         s.remove_overlays,
+        s.restore_session,
         s.search_engine.key(),
         s.window[0],
         s.window[1]
@@ -458,6 +485,7 @@ fn parse_settings(text: &str) -> Settings {
         remove_overlays: flag("remove_overlays", d.remove_overlays),
         search_engine: engine,
         window: [size("window_width", d.window[0]), size("window_height", d.window[1])],
+        restore_session: flag("restore_session", d.restore_session),
     }
 }
 
@@ -580,31 +608,48 @@ fn find_id() -> egui::Id {
 /// 프레임의 수정키 상태는 빠르게 눌렀다 뗀 키를 놓치므로 쓰지 않는다. Shift가 섞이면 단축키가 아니다.
 fn egui_shortcut(i: &egui::InputState) -> Option<Shortcut> {
     use egui::Key;
-    // (Ctrl 필요, Alt 필요, 키, 단축키). 웹뷰 쪽 조합과 같아야 한다.
-    const TABLE: [(bool, bool, Key, Shortcut); 13] = [
-        (true, false, Key::L, Shortcut::FocusAddress),
-        (false, false, Key::F6, Shortcut::FocusAddress),
-        (false, true, Key::ArrowLeft, Shortcut::Back),
-        (false, true, Key::ArrowRight, Shortcut::Forward),
-        (false, false, Key::F5, Shortcut::Reload),
-        (true, false, Key::R, Shortcut::Reload),
-        (false, false, Key::Escape, Shortcut::Escape),
-        (true, false, Key::D, Shortcut::ToggleBookmark),
-        (true, false, Key::F, Shortcut::Find),
-        (true, false, Key::Equals, Shortcut::ZoomIn),
-        (true, false, Key::Plus, Shortcut::ZoomIn),
-        (true, false, Key::Minus, Shortcut::ZoomOut),
-        (true, false, Key::Num0, Shortcut::ZoomReset),
+    // (Ctrl 필요, Alt 필요, Shift 필요, 키, 단축키). 웹뷰 쪽 조합과 같아야 한다.
+    // Ctrl+Plus는 Shift가 눌린 채(+=) 들어와도 확대 하나로 본다.
+    #[allow(clippy::type_complexity)]
+    const TABLE: [(bool, bool, bool, Key, Shortcut); 27] = [
+        (true, false, false, Key::L, Shortcut::FocusAddress),
+        (false, false, false, Key::F6, Shortcut::FocusAddress),
+        (false, true, false, Key::ArrowLeft, Shortcut::Back),
+        (false, true, false, Key::ArrowRight, Shortcut::Forward),
+        (false, false, false, Key::F5, Shortcut::Reload),
+        (true, false, false, Key::R, Shortcut::Reload),
+        (false, false, false, Key::Escape, Shortcut::Escape),
+        (true, false, false, Key::D, Shortcut::ToggleBookmark),
+        (true, false, false, Key::F, Shortcut::Find),
+        (true, false, false, Key::Equals, Shortcut::ZoomIn),
+        (true, false, false, Key::Plus, Shortcut::ZoomIn),
+        (true, false, false, Key::Minus, Shortcut::ZoomOut),
+        (true, false, false, Key::Num0, Shortcut::ZoomReset),
+        (true, false, false, Key::T, Shortcut::NewTab),
+        (true, false, false, Key::W, Shortcut::CloseTab),
+        (true, false, false, Key::Tab, Shortcut::NextTab),
+        (true, false, true, Key::Tab, Shortcut::PrevTab),
+        (true, false, true, Key::T, Shortcut::ReopenTab),
+        (true, false, false, Key::Num1, Shortcut::SelectTab(1)),
+        (true, false, false, Key::Num2, Shortcut::SelectTab(2)),
+        (true, false, false, Key::Num3, Shortcut::SelectTab(3)),
+        (true, false, false, Key::Num4, Shortcut::SelectTab(4)),
+        (true, false, false, Key::Num5, Shortcut::SelectTab(5)),
+        (true, false, false, Key::Num6, Shortcut::SelectTab(6)),
+        (true, false, false, Key::Num7, Shortcut::SelectTab(7)),
+        (true, false, false, Key::Num8, Shortcut::SelectTab(8)),
+        (true, false, false, Key::Num9, Shortcut::SelectTab(9)),
     ];
     i.events.iter().find_map(|event| match event {
-        egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
-            if !modifiers.shift || (modifiers.ctrl && *key == Key::Plus) =>
-        {
-            TABLE
-                .iter()
-                .find(|(ctrl, alt, k, _)| k == key && *ctrl == modifiers.ctrl && *alt == modifiers.alt)
-                .map(|(_, _, _, sc)| *sc)
-        }
+        egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => TABLE
+            .iter()
+            .find(|(ctrl, alt, shift, k, _)| {
+                k == key
+                    && *ctrl == modifiers.ctrl
+                    && *alt == modifiers.alt
+                    && (*shift == modifiers.shift || (*ctrl && *key == Key::Plus))
+            })
+            .map(|(_, _, _, _, sc)| *sc),
         _ => None,
     })
 }
@@ -635,6 +680,48 @@ fn webview_cover_reason(
 /// egui 0.29의 `menu_button` 반환값은 메뉴가 닫히는 프레임에만 Some이므로 BarState를 직접 읽는다.
 fn menu_is_open_in(ui: &egui::Ui) -> bool {
     egui::menu::BarState::load(ui.ctx(), ui.id()).is_some()
+}
+
+/// 상단 재설계(toolbar-spec)의 탭 줄 색 토큰. 라운드 15에서 theme.rs로 옮길 때까지 여기 둔다.
+const TAB_CHROME: egui::Color32 = egui::Color32::from_rgb(0x20, 0x25, 0x2D);
+const TAB_SURFACE: egui::Color32 = egui::Color32::from_rgb(0x2A, 0x30, 0x39);
+const TAB_LINE: egui::Color32 = egui::Color32::from_rgb(0x36, 0x3D, 0x48);
+const TAB_DIM: egui::Color32 = egui::Color32::from_rgb(0x8A, 0x95, 0xA3);
+const TAB_TEXT: egui::Color32 = egui::Color32::from_rgb(0xDC, 0xE3, 0xEA);
+
+/// 탭 줄 탭 하나의 높이(설계 명세).
+const TAB_HEIGHT: f32 = 30.0;
+
+/// 탭 줄의 탭 하나를 그린다. 누르면 선택, 가운데 버튼으로 닫기, 끌면 순서 바꾸기가 모두 이 응답으로 온다.
+/// egui 기본 선택 라벨은 누르기만 받으므로 끌기 감지(Sense::click_and_drag)를 포함해 직접 그린다.
+/// 활성 탭은 SURFACE 배경에 위쪽 모서리 반경 8, 비활성 탭은 배경 없이 DIM 글자다.
+fn tab_widget(ui: &mut egui::Ui, text: &str, selected: bool, width: f32) -> egui::Response {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, TAB_HEIGHT), egui::Sense::click_and_drag());
+    if ui.is_rect_visible(rect) {
+        let top_round = egui::Rounding {
+            nw: 8.0,
+            ne: 8.0,
+            sw: 0.0,
+            se: 0.0,
+        };
+        if selected {
+            ui.painter().rect_filled(rect, top_round, TAB_SURFACE);
+        } else if response.hovered() {
+            ui.painter().rect_filled(rect, top_round, TAB_LINE);
+        }
+        let color = if selected { TAB_TEXT } else { TAB_DIM };
+        let clip = rect.shrink2(egui::vec2(6.0, 0.0));
+        ui.painter().with_clip_rect(clip).text(
+            rect.left_center() + egui::vec2(8.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            text,
+            font,
+            color,
+        );
+    }
+    response
 }
 
 /// 자동완성 후보의 표시 글자를 만든다. 북마크 후보는 제목이 없어도 ★를 붙인다.
@@ -722,6 +809,105 @@ fn url_from_web_event(event: &WebEvent) -> Option<&str> {
         WebEvent::UrlChanged(url) => Some(url.as_str()),
         _ => None,
     }
+}
+
+/// 저장된 세션의 탭들을 탭 목록으로 되살린다. 활성 탭 번호는 남아 있는 탭 범위 안으로 맞춘다.
+fn tabs_from_session(s: &session::Session) -> Tabs {
+    let first = s.tabs.first().map(|t| t.url.as_str()).unwrap_or("");
+    let mut tabs = Tabs::new(first);
+    if let Some(first_tab) = s.tabs.first() {
+        let id = tabs.active_id();
+        tabs.set_title(id, &first_tab.title);
+        if let Some(tab) = tabs.get_mut(id) {
+            tab.pinned = first_tab.pinned;
+        }
+    }
+    for saved in s.tabs.iter().skip(1) {
+        let id = tabs.open(&saved.url, true, false);
+        tabs.set_title(id, &saved.title);
+        if let Some(tab) = tabs.get_mut(id) {
+            tab.pinned = saved.pinned;
+        }
+    }
+    let active = s.active.min(s.tabs.len().saturating_sub(1));
+    if let Some(id) = tabs.iter().nth(active).map(|t| t.id) {
+        tabs.activate(id);
+    }
+    tabs
+}
+
+/// 지금 탭 목록을 세션으로 만든다. 활성 탭 번호는 목록에서의 자리(0부터)다.
+fn session_from_tabs(tabs: &Tabs) -> session::Session {
+    session::Session {
+        tabs: tabs
+            .iter()
+            .map(|t| session::SessionTab {
+                url: t.url.clone(),
+                title: t.title.clone(),
+                pinned: t.pinned,
+            })
+            .collect(),
+        active: tabs.index_of(tabs.active_id()).unwrap_or(0),
+    }
+}
+
+/// 시작할 탭 목록을 만든다. 복원할 세션이 있으면 그 탭들을 되살리고, 명령줄 시작 주소가 있으면
+/// 복원한 뒤 그 주소를 새 활성 탭으로 연다. 세션이 없으면 시작 주소(없으면 HOME_URL)로 첫 탭을 연다.
+fn initial_tabs(restored: Option<&session::Session>, start_url: Option<&str>) -> Tabs {
+    let Some(sess) = restored.filter(|s| !s.tabs.is_empty()) else {
+        return Tabs::new(start_url.unwrap_or(HOME_URL));
+    };
+    let mut tabs = tabs_from_session(sess);
+    if let Some(url) = start_url {
+        if tabs.len() < tabs::MAX_TABS {
+            let id = tabs.open(url, false, true);
+            tabs.activate(id);
+        }
+    }
+    tabs
+}
+
+/// 열린 웹뷰가 `max_views`개를 넘을 때 해제할 백그라운드 탭 번호를 고른다.
+/// 활성 탭은 고르지 않고, 사용 시각(`used`의 값)이 가장 작은 탭을 고른다. 한도 이하이면 None이다.
+fn lru_eviction_victim(active: TabId, used: &[(TabId, u64)], max_views: usize) -> Option<TabId> {
+    if used.len() <= max_views {
+        return None;
+    }
+    used.iter()
+        .filter(|(id, _)| *id != active)
+        .min_by_key(|(_, seq)| *seq)
+        .map(|(id, _)| *id)
+}
+
+/// 백그라운드 탭의 기록 줄 앞에 붙이는 탭 표시.
+fn background_tab_log_line(label: &str, line: &str) -> String {
+    format!("[탭 {label}] {line}")
+}
+
+/// Ctrl+1~9가 가리키는 탭 번호. 1~8은 n번째 탭(없으면 None), 9는 마지막 탭이다.
+fn select_tab_id(tabs: &Tabs, number: u8) -> Option<TabId> {
+    let ids: Vec<TabId> = tabs.iter().map(|t| t.id).collect();
+    if ids.is_empty() {
+        return None;
+    }
+    if number == 9 {
+        return ids.last().copied();
+    }
+    if (1..=8).contains(&number) {
+        return ids.get(number as usize - 1).copied();
+    }
+    None
+}
+
+/// 탭 목록에서 활성 탭 기준으로 다음(forward) 또는 이전 탭 번호를 고른다. 탭이 하나면 None이다.
+fn neighbor_tab_id(tabs: &Tabs, forward: bool) -> Option<TabId> {
+    let ids: Vec<TabId> = tabs.iter().map(|t| t.id).collect();
+    if ids.len() < 2 {
+        return None;
+    }
+    let i = tabs.index_of(tabs.active_id())?;
+    let n = ids.len();
+    Some(if forward { ids[(i + 1) % n] } else { ids[(i + n - 1) % n] })
 }
 
 /// 진단용으로 지켜보는 창 상태.
@@ -925,7 +1111,58 @@ mod win32_window {
     }
 }
 
+/// 비활성 탭이 잃지 않아야 하는 화면 상태. 활성 탭을 바꿀 때 App의 활성 필드와 주고받는다.
+struct TabExtra {
+    zoom: f64,
+    find_open: bool,
+    find_query: String,
+    find_focus: bool,
+    find_count: Option<u32>,
+    find_found: bool,
+    blocked_count: usize,
+    blocked_recent: Vec<String>,
+    video_log: VideoLog,
+    overlay_log: OverlayLog,
+    applied_site_host: Option<String>,
+}
+
+impl Default for TabExtra {
+    fn default() -> Self {
+        Self {
+            zoom: page_tools::zoom_reset(),
+            find_open: false,
+            find_query: String::new(),
+            find_focus: false,
+            find_count: None,
+            find_found: false,
+            blocked_count: 0,
+            blocked_recent: Vec::new(),
+            video_log: VideoLog::default(),
+            overlay_log: OverlayLog::default(),
+            applied_site_host: None,
+        }
+    }
+}
+
 struct App {
+    // 탭 목록(활성 탭·주소·제목·로드 상태·닫은 탭 복구 스택).
+    tabs: Tabs,
+    // 탭 번호 -> 그 탭의 웹뷰. 활성 탭과 한 번이라도 활성화된 탭만 만든다(지연 생성).
+    views: HashMap<TabId, BrowserView>,
+    // 탭 번호 -> 마지막으로 사용한 순번. 웹뷰가 15개를 넘을 때 가장 오래 안 쓴 탭을 해제한다.
+    view_used: HashMap<TabId, u64>,
+    view_use_counter: u64,
+    // 비활성 탭의 화면 상태(배율, 찾기, 차단 목록, 영상·가림막 기록, 사이트 규칙 적용 호스트).
+    tab_state: HashMap<TabId, TabExtra>,
+    // 직전 프레임에 보이기 상태를 맞춘 탭 번호.
+    visibility_for: Option<TabId>,
+    // 마지막으로 창 제목에 보낸 문구. 탭 전환 때도 창 제목을 맞추려고 기억한다.
+    window_title: String,
+    // 탭 줄 드래그로 순서를 바꿀 때 끌고 있는 탭과 놓을 탭.
+    tab_drag: Option<TabId>,
+    tab_drop: Option<TabId>,
+    // 마지막으로 세션을 저장한 시각.
+    last_session_save: Instant,
     // 주소창 글자. 웹뷰가 주소를 바꾸면 여기에 반영한다.
     addr: String,
     // 지난 프레임에 주소창에 포커스가 있었는지. 입력 중에는 웹뷰 주소로 덮어쓰지 않는다.
@@ -933,8 +1170,6 @@ struct App {
     // 다음 프레임에 주소창에 포커스를 주고 / 전체를 선택할지.
     focus_addr: bool,
     select_addr: bool,
-    // 처음 여는 주소.
-    start_url: String,
     title: String,
     loading: bool,
     // 웹뷰가 차지하는 중앙 영역(egui 논리 좌표). 이 밖에서 누르면 키보드 포커스를 부모 창으로 돌린다.
@@ -962,7 +1197,6 @@ struct App {
     // 모든 프레임의 영상 재생 상태를 모아 로그로 남긴다.
     video_log: VideoLog,
     proxy_port: Option<u16>,
-    view: Option<BrowserView>,
     // 프록시나 웹뷰 생성 실패 문구. 있으면 본문 자리에 보여 준다.
     view_error: Option<String>,
     // 지금 페이지 주소와 마지막으로 사이트 규칙을 적용한 호스트.
@@ -981,6 +1215,8 @@ struct App {
     logfile: Option<logfile::LogFile>,
     // 주소창 검색 엔진.
     search_engine: SearchEngine,
+    // 설정 restore_session. 켜면 시작할 때 session.json을 복원한다.
+    restore_session: bool,
     // 페이지 배율(1.0 = 100%).
     zoom: f64,
     // 페이지 내 찾기 막대 상태.
@@ -1010,7 +1246,7 @@ struct App {
 }
 
 impl App {
-    fn new(screenshot_path: Option<String>, start_url: String, saved: Settings, load_note: String) -> Self {
+    fn new(screenshot_path: Option<String>, start_url: Option<String>, saved: Settings, load_note: String) -> Self {
         let (log_tx, log_rx) = channel::<String>();
         let data_dir = appdata_dir();
         // 기록 파일을 연다. 실패해도 앱은 그대로 시작한다.
@@ -1046,14 +1282,47 @@ impl App {
                 Err(e) => (None, Some(format!("프록시를 시작하지 못했습니다: {e}"))),
             };
 
+        // 설정 restore_session이 켜져 있으면 지난 실행의 session.json을 읽어 탭을 되살린다.
+        let restored = if saved.restore_session {
+            data_dir
+                .as_ref()
+                .and_then(|dir| session::load(&dir.join(session::FILE_NAME)))
+        } else {
+            None
+        };
+        let restored_count = restored.as_ref().map(|s| s.tabs.len()).unwrap_or(0);
+        let tabs = initial_tabs(restored.as_ref(), start_url.as_deref());
+        let active_tab = tabs.active().clone();
+        let startup_line = if restored_count > 0 && saved.restore_session {
+            format!(
+                "세션 복원: 탭 {}개 (설정 restore_session {}, 지금 탭 {})",
+                restored_count,
+                onoff(saved.restore_session),
+                if start_url.is_some() { "명령줄 주소" } else { "활성 탭" }
+            )
+        } else if start_url.is_some() {
+            format!("세션 복원 없음: 명령줄 시작 주소를 첫 탭으로 엽니다")
+        } else {
+            format!("세션 복원 없음: 시작 주소로 첫 탭을 엽니다")
+        };
+
         let app = Self {
-            addr: start_url.clone(),
+            tabs,
+            views: HashMap::new(),
+            view_used: HashMap::new(),
+            view_use_counter: 0,
+            tab_state: HashMap::new(),
+            visibility_for: None,
+            window_title: APP_NAME.to_owned(),
+            tab_drag: None,
+            tab_drop: None,
+            last_session_save: Instant::now(),
+            addr: active_tab.url.clone(),
             addr_focused: false,
             focus_addr: false,
             select_addr: false,
-            start_url: start_url.clone(),
-            title: APP_NAME.to_owned(),
-            loading: false,
+            title: active_tab.title.clone(),
+            loading: active_tab.loading,
             web_rect: egui::Rect::NOTHING,
             webview_hidden_reason: None,
             fullscreen: false,
@@ -1067,10 +1336,9 @@ impl App {
             blocked_recent: Vec::new(),
             video_log: VideoLog::default(),
             proxy_port,
-            view: None,
             view_error,
-            // 첫 UrlChanged 전까지는 현재 페이지 주소를 비워 둔다(별은 ☆, 북마크 불가).
-            current_url: String::new(),
+            // 복원한 탭이면 저장된 주소를, 새 탭이면 첫 UrlChanged 전까지 빈 주소를 둔다.
+            current_url: active_tab.url.clone(),
             applied_site_host: None,
             suggestions: Vec::new(),
             suggest_for: String::new(),
@@ -1080,6 +1348,7 @@ impl App {
             sites,
             logfile,
             search_engine: saved.search_engine,
+            restore_session: saved.restore_session,
             zoom: page_tools::zoom_reset(),
             find_open: false,
             find_query: String::new(),
@@ -1087,7 +1356,7 @@ impl App {
             find_count: None,
             find_found: false,
             downloads: downloads::DownloadList::new(),
-            logs: vec![load_note.clone()],
+            logs: vec![load_note.clone(), startup_line],
             log_rx,
             screenshot_path,
             frames: 0,
@@ -1101,6 +1370,9 @@ impl App {
         };
         if let Some(file) = &app.logfile {
             file.write_line(&load_note);
+            if let Some(line) = app.logs.last() {
+                file.write_line(line);
+            }
         }
         app
     }
@@ -1124,6 +1396,240 @@ impl App {
         let lines: Vec<String> = self.log_rx.try_iter().collect();
         for line in lines {
             self.push_log(line);
+        }
+    }
+
+    /// 활성 탭의 표시 이름(제목이 없으면 호스트, 그것도 없으면 "새 탭").
+    fn tab_label(&self, id: TabId) -> String {
+        self.tabs
+            .get(id)
+            .map(|t| tabs::display_title(t, 20))
+            .unwrap_or_else(|| "새 탭".to_string())
+    }
+
+    /// 비활성 탭의 상태 칸을 가져온다. 없으면 기본값으로 만든다.
+    fn tab_extra_mut(&mut self, id: TabId) -> &mut TabExtra {
+        self.tab_state.entry(id).or_default()
+    }
+
+    /// 활성 탭의 화면 상태를 tab_state에 넣어 둔다. 다른 탭으로 옮기기 전에 부른다.
+    fn park_active_tab(&mut self) {
+        let id = self.tabs.active_id();
+        let extra = TabExtra {
+            zoom: self.zoom,
+            find_open: self.find_open,
+            find_query: std::mem::take(&mut self.find_query),
+            find_focus: self.find_focus,
+            find_count: self.find_count,
+            find_found: self.find_found,
+            blocked_count: self.blocked_count,
+            blocked_recent: std::mem::take(&mut self.blocked_recent),
+            video_log: std::mem::take(&mut self.video_log),
+            overlay_log: std::mem::take(&mut self.overlay_log),
+            applied_site_host: self.applied_site_host.clone(),
+        };
+        self.tab_state.insert(id, extra);
+    }
+
+    /// 탭의 화면 상태를 활성 필드로 불러온다. 저장된 상태가 없으면 기본값이다.
+    fn load_active_tab(&mut self, id: TabId) {
+        let extra = self.tab_state.remove(&id).unwrap_or_default();
+        let Some(tab) = self.tabs.get(id).cloned() else {
+            return;
+        };
+        self.zoom = extra.zoom;
+        self.find_open = extra.find_open;
+        self.find_query = extra.find_query;
+        self.find_focus = extra.find_focus && extra.find_open;
+        self.find_count = extra.find_count;
+        self.find_found = extra.find_found;
+        self.blocked_count = extra.blocked_count;
+        self.blocked_recent = extra.blocked_recent;
+        self.video_log = extra.video_log;
+        self.overlay_log = extra.overlay_log;
+        self.applied_site_host = extra.applied_site_host;
+        self.current_url = tab.url.clone();
+        self.title = tab.title.clone();
+        self.loading = tab.loading;
+        self.addr = tab.url.clone();
+        self.addr_focused = false;
+        self.focus_addr = false;
+        self.select_addr = false;
+        self.suggestions.clear();
+        self.suggest_index = None;
+        self.suggest_for.clear();
+        self.view_error = None;
+        // 이미 만들어 둔 웹뷰가 있으면 그 탭의 배율을 다시 맞춘다.
+        if let Some(view) = self.views.get(&id) {
+            let _ = view.set_zoom(self.zoom);
+        }
+    }
+
+    /// 탭을 최근 사용한 것으로 표시한다. 웹뷰 해제 때 가장 오래된 탭을 고르는 데 쓴다.
+    fn touch_tab(&mut self, id: TabId) {
+        self.view_use_counter = self.view_use_counter.saturating_add(1);
+        self.view_used.insert(id, self.view_use_counter);
+    }
+
+    /// 다른 탭을 활성으로 바꾸고, 활성 화면 상태와 웹뷰 보이기를 바꾼다.
+    fn activate_tab(&mut self, id: TabId) {
+        let old = self.tabs.active_id();
+        if old == id || self.tabs.get(id).is_none() {
+            return;
+        }
+        self.park_active_tab();
+        if !self.tabs.activate(id) {
+            return;
+        }
+        if let Some(view) = self.views.get(&old) {
+            let _ = view.set_visible(false);
+        }
+        self.load_active_tab(id);
+        self.touch_tab(id);
+        let label = self.tab_label(id);
+        self.push_log(format!("탭 전환: {label}"));
+    }
+
+    /// 새 탭을 연다. background면 활성 탭을 바꾸지 않고, after_active면 활성 탭 바로 뒤에 둔다.
+    /// 새 탭의 웹뷰는 그 탭이 처음 활성화될 때 만든다.
+    fn open_tab(&mut self, url: &str, background: bool, after_active: bool) -> Option<TabId> {
+        if self.tabs.len() >= tabs::MAX_TABS {
+            self.push_log(format!("탭이 가득 찼습니다 (최대 {}개)", tabs::MAX_TABS));
+            return None;
+        }
+        let old = self.tabs.active_id();
+        if !background {
+            self.park_active_tab();
+        }
+        let id = self.tabs.open(url, background, after_active);
+        if background {
+            self.push_log(format!("백그라운드 새 탭: {}", tabs::display_title(self.tabs.get(id).unwrap(), 40)));
+            return Some(id);
+        }
+        if let Some(view) = self.views.get(&old) {
+            let _ = view.set_visible(false);
+        }
+        self.load_active_tab(id);
+        self.touch_tab(id);
+        let label = tabs::display_title(self.tabs.active(), 24);
+        self.push_log(format!("새 탭: {label}"));
+        self.evict_tab_views();
+        Some(id)
+    }
+
+    /// 탭을 닫는다. 활성 탭을 닫으면 오른쪽(없으면 왼쪽) 탭이 활성이 되고, 마지막 탭이면 빈 새 탭이 생긴다.
+    fn close_tab(&mut self, id: TabId) {
+        if self.tabs.get(id).is_none() {
+            return;
+        }
+        let was_active = self.tabs.active_id() == id;
+        let label = self.tab_label(id);
+        let next = self.tabs.close(id);
+        self.views.remove(&id);
+        self.view_used.remove(&id);
+        self.tab_state.remove(&id);
+        if self.tab_drag == Some(id) {
+            self.tab_drag = None;
+            self.tab_drop = None;
+        }
+        if was_active {
+            if let Some(next_id) = next {
+                self.load_active_tab(next_id);
+                self.touch_tab(next_id);
+            }
+        }
+        self.push_log(format!("탭 닫음: {label}"));
+    }
+
+    /// 가장 최근에 닫은 탭을 다시 연다. 그 탭의 웹뷰는 활성화되면 그 주소로 새로 만든다.
+    fn reopen_closed_tab(&mut self) {
+        if self.tabs.len() >= tabs::MAX_TABS {
+            self.push_log(format!("탭이 가득 찼습니다 (최대 {}개)", tabs::MAX_TABS));
+            return;
+        }
+        let old = self.tabs.active_id();
+        self.park_active_tab();
+        let Some(id) = self.tabs.reopen_closed() else {
+            // 복구할 탭이 없으면 활성 탭은 그대로다.
+            if let Some(extra) = self.tab_state.remove(&old) {
+                self.zoom = extra.zoom;
+                self.find_open = extra.find_open;
+                self.find_query = extra.find_query;
+                self.find_focus = extra.find_focus;
+                self.find_count = extra.find_count;
+                self.find_found = extra.find_found;
+                self.blocked_count = extra.blocked_count;
+                self.blocked_recent = extra.blocked_recent;
+                self.video_log = extra.video_log;
+                self.overlay_log = extra.overlay_log;
+                self.applied_site_host = extra.applied_site_host;
+            }
+            self.push_log("다시 열 탭이 없습니다");
+            return;
+        };
+        if let Some(view) = self.views.get(&old) {
+            let _ = view.set_visible(false);
+        }
+        self.load_active_tab(id);
+        self.touch_tab(id);
+        let label = self.tab_label(id);
+        self.push_log(format!("닫은 탭 다시 열기: {label}"));
+    }
+
+    /// 열린 웹뷰가 MAX_TAB_VIEWS개를 넘으면 가장 오래 안 쓴 백그라운드 탭의 웹뷰를 해제한다.
+    /// 탭 줄의 주소·제목은 남고, 그 탭을 다시 활성화하면 그 주소로 웹뷰를 새로 만든다.
+    fn evict_tab_views(&mut self) {
+        while self.views.len() > MAX_TAB_VIEWS {
+            let used: Vec<(TabId, u64)> = self
+                .views
+                .keys()
+                .map(|id| (*id, self.view_used.get(id).copied().unwrap_or(0)))
+                .collect();
+            let active = self.tabs.active_id();
+            let Some(victim) = lru_eviction_victim(active, &used, MAX_TAB_VIEWS) else {
+                break;
+            };
+            self.views.remove(&victim);
+            self.view_used.remove(&victim);
+            self.tab_state.remove(&victim);
+            if self.visibility_for == Some(victim) {
+                self.visibility_for = None;
+            }
+            let label = self.tab_label(victim);
+            self.push_log(format!("탭 웹뷰 해제(메모리): {label}"));
+        }
+    }
+
+    /// 지금 탭 목록으로 세션 파일을 저장한다. quiet면 실패도 기록하지 않는다(30초 주기 저장).
+    fn save_session_now(&mut self, quiet: bool) {
+        let Some(dir) = appdata_dir() else {
+            return;
+        };
+        let path = dir.join(session::FILE_NAME);
+        let sess = session_from_tabs(&self.tabs);
+        match session::save(&path, &sess) {
+            Ok(()) => {
+                if !quiet {
+                    self.push_log(format!("세션 저장: 탭 {}개", sess.tabs.len()));
+                }
+            }
+            Err(e) => {
+                if !quiet {
+                    self.push_log(format!("세션 저장 실패: {e}"));
+                }
+            }
+        }
+    }
+
+    /// 백그라운드 탭의 페이지별 상태(차단 목록·영상·가림막·찾기 결과)를 비운다.
+    fn reset_tab_extra_state(&mut self, id: TabId) {
+        if let Some(extra) = self.tab_state.get_mut(&id) {
+            extra.blocked_count = 0;
+            extra.blocked_recent.clear();
+            extra.video_log.clear();
+            extra.overlay_log.clear();
+            extra.find_count = None;
+            extra.find_found = false;
         }
     }
 
@@ -1237,10 +1743,18 @@ impl App {
         }
     }
 
-    /// 페이지 주소의 호스트가 바뀌었을 때 사이트별 설정을 웹뷰에 반영한다.
+    /// 활성 탭 페이지의 호스트가 바뀌었을 때 사이트별 설정을 그 웹뷰에 반영한다.
     fn apply_site_for_url(&mut self, url: &str) {
+        let active = self.tabs.active_id();
+        self.apply_site_for_tab(active, url);
+    }
+
+    /// 지정한 탭의 페이지 주소에 맞는 사이트별 설정을 그 탭의 웹뷰에 반영한다.
+    /// 활성 탭이면 적용한 호스트를 기억해 같은 호스트에서 반복 적용하지 않는다.
+    fn apply_site_for_tab(&mut self, tab_id: TabId, url: &str) {
+        let is_active = tab_id == self.tabs.active_id();
         let host = url_host(url);
-        if host == self.applied_site_host {
+        if is_active && host == self.applied_site_host {
             return;
         }
         let remove_overlays = match host.as_deref() {
@@ -1252,7 +1766,7 @@ impl App {
             None => self.popup_policy,
         };
         let autoplay = host.as_deref().map(|h| self.effective_autoplay_mode(h)).unwrap_or(0);
-        if let Some(view) = &self.view {
+        if let Some(view) = self.views.get(&tab_id) {
             view.set_remove_overlays(remove_overlays);
             view.set_popup_policy(popup_policy);
             view.set_site_autoplay(autoplay);
@@ -1270,10 +1784,19 @@ impl App {
                     popup_policy_label(popup_policy),
                     autoplay_label
                 );
+                let line = if is_active {
+                    line
+                } else {
+                    background_tab_log_line(&self.tab_label(tab_id), &line)
+                };
                 self.push_log(line);
             }
         }
-        self.applied_site_host = host;
+        if is_active {
+            self.applied_site_host = host;
+        } else if let Some(extra) = self.tab_state.get_mut(&tab_id) {
+            extra.applied_site_host = host;
+        }
     }
 
     /// 사이트 목록을 바꾼 뒤 저장하고 지금 페이지에 다시 적용한다.
@@ -1298,148 +1821,256 @@ impl App {
         self.find_found = false;
     }
 
-    /// 웹뷰가 보낸 모든 사건을 발생 순서대로 처리한다. 화면 상태와 기록 파일도 여기서 갱신한다.
+    /// 웹뷰가 보낸 모든 사건을 발생 순서대로 처리한다. 사건마다 어느 탭의 웹뷰가 보냈는지 탭 번호로 구분해
+    /// 그 탭의 상태에 반영한다. 활성 탭이면 화면 상태와 기록 파일도 여기서 갱신한다.
     fn drain_engine_events(&mut self, ctx: &egui::Context) {
-        let events = match &self.view {
-            Some(view) => view.poll_engine_events(),
-            None => return,
-        };
-        for event in events {
-            match event {
-                EngineEvent::Web(web) => {
-                    // 현재 페이지 주소는 UrlChanged 사건에서만 갱신한다. LoadStarted에서 웹뷰 주소를 다시 읽어
-                    // 덮어쓰면 dedupe가 뒤따르는 같은 UrlChanged를 버릴 때 최종 주소가 아닌 값이 남을 수 있다.
-                    if let Some(url) = url_from_web_event(&web) {
-                        self.current_url = url.to_string();
-                        self.reset_page_state();
-                        if !self.addr_focused {
-                            self.addr = url.to_string();
-                            self.suggestions.clear();
-                            self.suggest_index = None;
-                            self.suggest_for.clear();
+        let ids: Vec<TabId> = self
+            .tabs
+            .iter()
+            .map(|t| t.id)
+            .filter(|id| self.views.contains_key(id))
+            .collect();
+        for tab_id in ids {
+            let events = match self.views.get(&tab_id) {
+                Some(view) => view.poll_engine_events(),
+                None => continue,
+            };
+            for event in events {
+                let is_active = self.tabs.active_id() == tab_id;
+                match event {
+                    EngineEvent::Web(web) => self.handle_web_event(ctx, tab_id, is_active, web),
+                    EngineEvent::Ui(ui_event) => {
+                        // 조작 이벤트는 활성 탭 웹뷰가 보낸 것만 반영한다.
+                        if is_active {
+                            self.handle_ui_event(ctx, ui_event);
                         }
-                        // 사이트별 설정도 주소가 바뀌는 UrlChanged에서 적용한다.
-                        self.apply_site_for_url(url);
                     }
-                    match web {
-                    WebEvent::UrlChanged(_) => {}
-                    WebEvent::TitleChanged(title) => {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-                            "{title} - {APP_NAME}"
-                        )));
-                        self.title = title.clone();
-                        if !self.current_url.is_empty() {
-                            self.history.set_title(&self.current_url, &title);
-                            if let Err(e) = self.history.save() {
-                                self.push_log(format!("방문 기록 저장 실패: {e}"));
+                    EngineEvent::Blocked(url) => {
+                        if is_active {
+                            self.push_log(format!("팝업 차단: {url}"));
+                            self.blocked_count += 1;
+                            keep_recent(&mut self.blocked_recent, url);
+                        } else {
+                            let label = self.tab_label(tab_id);
+                            self.push_log(format!("[탭 {label}] 팝업 차단: {url}"));
+                            let extra = self.tab_extra_mut(tab_id);
+                            extra.blocked_count += 1;
+                            keep_recent(&mut extra.blocked_recent, url);
+                        }
+                    }
+                    EngineEvent::Background(event) => match event {
+                        BackgroundPopupEvent::Opened { url } => {
+                            let line = background_open_log(&url);
+                            if is_active {
+                                self.push_log(line);
+                                self.blocked_count += 1;
+                                keep_recent(
+                                    &mut self.blocked_recent,
+                                    format!("{BACKGROUND_OPEN_PREFIX}{url}"),
+                                );
+                            } else {
+                                let label = self.tab_label(tab_id);
+                                self.push_log(background_tab_log_line(&label, &line));
+                                let extra = self.tab_extra_mut(tab_id);
+                                extra.blocked_count += 1;
+                                keep_recent(
+                                    &mut extra.blocked_recent,
+                                    format!("{BACKGROUND_OPEN_PREFIX}{url}"),
+                                );
+                            }
+                        }
+                        BackgroundPopupEvent::Closed { host } => {
+                            let line = background_closed_log(&host);
+                            if is_active {
+                                self.push_log(line);
+                            } else {
+                                let label = self.tab_label(tab_id);
+                                self.push_log(background_tab_log_line(&label, &line));
+                            }
+                        }
+                    },
+                    EngineEvent::Video(status) => {
+                        if is_active {
+                            if let Some(line) = self.video_log.update(&status) {
+                                self.push_log(line);
+                            }
+                        } else {
+                            let line = self.tab_extra_mut(tab_id).video_log.update(&status);
+                            if let Some(line) = line {
+                                // 백그라운드 탭의 영상 재생 기록에는 탭 표시를 붙인다.
+                                let label = self.tab_label(tab_id);
+                                self.push_log(background_tab_log_line(&label, &line));
                             }
                         }
                     }
-                    WebEvent::LoadStarted => {
-                        self.loading = true;
-                        // 같은 주소를 다시 불러올 때도 이전 페이지의 보고가 새 상태를 더럽히지 않게 한다.
-                        self.reset_page_state();
-                        // current_url과 사이트별 설정은 UrlChanged에서만 다룬다(여기서 view.url()로 덮어쓰지 않는다).
-                        self.push_log("페이지 불러오기 시작");
-                    }
-                    WebEvent::LoadFinished => {
-                        self.loading = false;
-                        self.push_log("페이지 불러오기 완료");
-                        let url = self
-                            .view
-                            .as_ref()
-                            .and_then(|v| v.url())
-                            .filter(|u| !u.is_empty())
-                            .unwrap_or_else(|| self.current_url.clone());
-                        if !url.is_empty() && !url.to_ascii_lowercase().starts_with("about:") {
-                            self.history.record(&url, &self.title, history::now_unix());
-                            self.history.prune(history::DEFAULT_MAX_ENTRIES);
-                            if let Err(e) = self.history.save() {
-                                self.push_log(format!("방문 기록 저장 실패: {e}"));
+                    EngineEvent::Overlay(removal) => {
+                        if is_active {
+                            if let Some(line) = self.overlay_log.update(&removal) {
+                                self.push_log(line);
+                            }
+                        } else {
+                            let line = self.tab_extra_mut(tab_id).overlay_log.update(&removal);
+                            if let Some(line) = line {
+                                let label = self.tab_label(tab_id);
+                                self.push_log(background_tab_log_line(&label, &line));
                             }
                         }
-                        if self.find_open && !self.find_query.is_empty() {
-                            self.run_find(true);
+                    }
+                    EngineEvent::Find { query, found, count } => {
+                        if is_active && query == self.find_query {
+                            self.find_found = found;
+                            self.find_count = Some(count);
                         }
                     }
+                    EngineEvent::DownloadStarted { url, path } => {
+                        let id = self.downloads.start(&url, &path, history::now_unix());
+                        let line = self
+                            .downloads
+                            .items()
+                            .iter()
+                            .rev()
+                            .find(|item| item.id == id)
+                            .map(downloads::log_line);
+                        if let Some(line) = line {
+                            self.push_log(line);
+                        }
                     }
-                }
-                EngineEvent::Ui(ui_event) => match ui_event {
-                    UiEvent::Shortcut(sc) => self.apply_shortcut(ctx, sc),
-                    UiEvent::PageFocused => self.release_address_focus(ctx),
-                    UiEvent::PagePressed => {
-                        self.release_address_focus(ctx);
-                        self.web_cmd(|v| v.focus());
-                    }
-                    UiEvent::Fullscreen(on) => {
-                        self.fullscreen = on;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
-                    }
-                },
-                EngineEvent::Blocked(url) => {
-                    self.push_log(format!("팝업 차단: {url}"));
-                    self.blocked_count += 1;
-                    keep_recent(&mut self.blocked_recent, url);
-                }
-                EngineEvent::Background(event) => match event {
-                    BackgroundPopupEvent::Opened { url } => {
-                        let line = background_open_log(&url);
-                        self.push_log(line);
-                        self.blocked_count += 1;
-                        keep_recent(
-                            &mut self.blocked_recent,
-                            format!("{BACKGROUND_OPEN_PREFIX}{url}"),
+                    EngineEvent::DownloadFinished { url, path, success } => {
+                        let finished = self.downloads.finish(
+                            &url,
+                            path.as_deref(),
+                            success,
+                            history::now_unix(),
                         );
-                    }
-                    BackgroundPopupEvent::Closed { host } => {
-                        let line = background_closed_log(&host);
+                        let line = finished
+                            .and_then(|id| self.downloads.items().iter().find(|item| item.id == id))
+                            .map(downloads::log_line)
+                            .unwrap_or_else(|| {
+                                format!("다운로드 {}: {url}", if success { "완료" } else { "실패" })
+                            });
                         self.push_log(line);
                     }
-                },
-                EngineEvent::Video(status) => {
-                    if let Some(line) = self.video_log.update(&status) {
-                        self.push_log(line);
+                    EngineEvent::NewTab(url) => {
+                        // 새 탭 팝업 정책: target=_blank·window.open을 백그라운드 새 탭으로 연다.
+                        self.open_tab(&url, true, false);
                     }
                 }
-                EngineEvent::Overlay(removal) => {
-                    if let Some(line) = self.overlay_log.update(&removal) {
-                        self.push_log(line);
+            }
+        }
+    }
+
+    /// 웹 이벤트 하나를 그 탭의 상태에 반영한다.
+    fn handle_web_event(&mut self, _ctx: &egui::Context, tab_id: TabId, is_active: bool, web: WebEvent) {
+        // 현재 페이지 주소는 UrlChanged 사건에서만 갱신한다. LoadStarted에서 웹뷰 주소를 다시 읽어
+        // 덮어쓰면 dedupe가 뒤따르는 같은 UrlChanged를 버릴 때 최종 주소가 아닌 값이 남을 수 있다.
+        if let Some(url) = url_from_web_event(&web) {
+            let url = url.to_string();
+            self.tabs.set_url(tab_id, &url);
+            if is_active {
+                self.current_url = url.clone();
+                self.reset_page_state();
+                if !self.addr_focused {
+                    self.addr = url.clone();
+                    self.suggestions.clear();
+                    self.suggest_index = None;
+                    self.suggest_for.clear();
+                }
+                // 사이트별 설정도 주소가 바뀌는 UrlChanged에서 적용한다.
+                self.apply_site_for_url(&url);
+            } else {
+                // 백그라운드 탭도 그 탭의 웹뷰에 사이트별 설정을 반영한다.
+                self.apply_site_for_tab(tab_id, &url);
+            }
+        }
+        match web {
+            WebEvent::UrlChanged(_) => {}
+            WebEvent::TitleChanged(title) => {
+                self.tabs.set_title(tab_id, &title);
+                if is_active {
+                    self.title = title.clone();
+                    if !self.current_url.is_empty() {
+                        self.history.set_title(&self.current_url, &title);
+                        if let Err(e) = self.history.save() {
+                            self.push_log(format!("방문 기록 저장 실패: {e}"));
+                        }
+                    }
+                } else {
+                    let url = self.tabs.get(tab_id).map(|t| t.url.clone()).unwrap_or_default();
+                    if !url.is_empty() && !url.to_ascii_lowercase().starts_with("about:") {
+                        self.history.set_title(&url, &title);
+                        if let Err(e) = self.history.save() {
+                            self.push_log(format!("방문 기록 저장 실패: {e}"));
+                        }
                     }
                 }
-                EngineEvent::Find { query, found, count } => {
-                    if query == self.find_query {
-                        self.find_found = found;
-                        self.find_count = Some(count);
-                    }
+            }
+            WebEvent::LoadStarted => {
+                self.tabs.set_loading(tab_id, true);
+                if is_active {
+                    self.loading = true;
+                    // 같은 주소를 다시 불러올 때도 이전 페이지의 보고가 새 상태를 더럽히지 않게 한다.
+                    self.reset_page_state();
+                    // current_url과 사이트별 설정은 UrlChanged에서만 다룬다(여기서 view.url()로 덮어쓰지 않는다).
+                    self.push_log("페이지 불러오기 시작");
+                } else {
+                    self.reset_tab_extra_state(tab_id);
                 }
-                EngineEvent::DownloadStarted { url, path } => {
-                    let id = self.downloads.start(&url, &path, history::now_unix());
-                    let line = self
-                        .downloads
-                        .items()
-                        .iter()
-                        .rev()
-                        .find(|item| item.id == id)
-                        .map(downloads::log_line);
-                    if let Some(line) = line {
-                        self.push_log(line);
+            }
+            WebEvent::LoadFinished => {
+                self.tabs.set_loading(tab_id, false);
+                if is_active {
+                    self.loading = false;
+                    self.push_log("페이지 불러오기 완료");
+                    let url = self
+                        .views
+                        .get(&tab_id)
+                        .and_then(|v| v.url())
+                        .filter(|u| !u.is_empty())
+                        .unwrap_or_else(|| self.current_url.clone());
+                    if !url.is_empty() && !url.to_ascii_lowercase().starts_with("about:") {
+                        self.history.record(&url, &self.title, history::now_unix());
+                        self.history.prune(history::DEFAULT_MAX_ENTRIES);
+                        if let Err(e) = self.history.save() {
+                            self.push_log(format!("방문 기록 저장 실패: {e}"));
+                        }
                     }
-                }
-                EngineEvent::DownloadFinished { url, path, success } => {
-                    let finished = self.downloads.finish(
-                        &url,
-                        path.as_deref(),
-                        success,
-                        history::now_unix(),
-                    );
-                    let line = finished
-                        .and_then(|id| self.downloads.items().iter().find(|item| item.id == id))
-                        .map(downloads::log_line)
+                    if self.find_open && !self.find_query.is_empty() {
+                        self.run_find(true);
+                    }
+                } else {
+                    let url = self
+                        .views
+                        .get(&tab_id)
+                        .and_then(|v| v.url())
+                        .filter(|u| !u.is_empty())
                         .unwrap_or_else(|| {
-                            format!("다운로드 {}: {url}", if success { "완료" } else { "실패" })
+                            self.tabs.get(tab_id).map(|t| t.url.clone()).unwrap_or_default()
                         });
-                    self.push_log(line);
+                    let title = self.tabs.get(tab_id).map(|t| t.title.clone()).unwrap_or_default();
+                    if !url.is_empty() && !url.to_ascii_lowercase().starts_with("about:") {
+                        self.history.record(&url, &title, history::now_unix());
+                        self.history.prune(history::DEFAULT_MAX_ENTRIES);
+                        if let Err(e) = self.history.save() {
+                            self.push_log(format!("방문 기록 저장 실패: {e}"));
+                        }
+                    }
                 }
+            }
+        }
+    }
+
+    /// 웹뷰의 조작 이벤트(단축키·포커스·전체 화면) 하나를 활성 탭 기준으로 처리한다.
+    fn handle_ui_event(&mut self, ctx: &egui::Context, ui_event: UiEvent) {
+        match ui_event {
+            UiEvent::Shortcut(sc) => self.apply_shortcut(ctx, sc),
+            UiEvent::PageFocused => self.release_address_focus(ctx),
+            UiEvent::PagePressed => {
+                self.release_address_focus(ctx);
+                self.web_cmd(|v| v.focus());
+            }
+            UiEvent::Fullscreen(on) => {
+                self.fullscreen = on;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
             }
         }
     }
@@ -1557,26 +2188,29 @@ impl App {
     /// 웹뷰 위에 egui 메뉴·팝업·콤보·자동완성이 떠 있는 동안 웹뷰를 숨기고, 닫히면 다시 보인다.
     /// 상태가 바뀔 때만 호출하고 기록 패널과 기록 파일에도 한 줄 남긴다.
     fn apply_webview_visibility(&mut self, cover: Option<&'static str>) {
-        let was_hidden = self.webview_hidden_reason.is_some();
+        let active = self.tabs.active_id();
         let want_hidden = cover.is_some();
-        if was_hidden == want_hidden {
-            if let Some(reason) = cover {
-                if self.webview_hidden_reason != Some(reason) {
-                    self.webview_hidden_reason = Some(reason);
-                    self.push_log(format!("웹뷰 숨김 이유 변경: {reason}"));
-                }
-            }
+        let same_view = self.visibility_for == Some(active);
+        if same_view && self.webview_hidden_reason == cover {
             return;
         }
-        let Some(view) = self.view.as_ref() else {
+        let prev_hidden = self.webview_hidden_reason.is_some();
+        let Some(view) = self.views.get(&active) else {
+            self.webview_hidden_reason = cover;
+            self.visibility_for = Some(active);
             return;
         };
         let result = view.set_visible(!want_hidden);
         self.webview_hidden_reason = cover;
+        self.visibility_for = Some(active);
         match result {
             Ok(()) => {
                 if let Some(reason) = cover {
-                    self.push_log(format!("웹뷰 숨김: {reason}"));
+                    if prev_hidden == want_hidden && same_view {
+                        self.push_log(format!("웹뷰 숨김 이유 변경: {reason}"));
+                    } else {
+                        self.push_log(format!("웹뷰 숨김: {reason}"));
+                    }
                 } else {
                     self.push_log("웹뷰 표시");
                 }
@@ -1765,12 +2399,7 @@ impl App {
                     set_popup = Some(None);
                     ui.close_menu();
                 }
-                for p in [
-                    PopupPolicy::Background,
-                    PopupPolicy::FakeOpen,
-                    PopupPolicy::Block,
-                    PopupPolicy::SameView,
-                ] {
+                for p in POPUP_POLICIES {
                     if ui.button(popup_policy_label(p)).clicked() {
                         set_popup = Some(Some(popup_policy_key(p)));
                         ui.close_menu();
@@ -1875,7 +2504,8 @@ impl App {
             ctx.memory_mut(|m| m.surrender_focus(addr_id()));
             self.addr_focused = false;
             // 편집 중에는 웹뷰 주소 변경을 무시했으므로 지금 주소로 맞춘다.
-            if let Some(url) = self.view.as_ref().and_then(|v| v.url()) {
+            let active = self.tabs.active_id();
+            if let Some(url) = self.views.get(&active).and_then(|v| v.url()) {
                 self.addr = url;
             }
         }
@@ -1917,12 +2547,36 @@ impl App {
             }
             Shortcut::ToggleBookmark => self.toggle_bookmark(),
             Shortcut::Find => self.open_find(),
+            Shortcut::NewTab => {
+                self.open_tab(HOME_URL, false, true);
+            }
+            Shortcut::CloseTab => {
+                let active = self.tabs.active_id();
+                self.close_tab(active);
+            }
+            Shortcut::NextTab => {
+                if let Some(id) = neighbor_tab_id(&self.tabs, true) {
+                    self.activate_tab(id);
+                }
+            }
+            Shortcut::PrevTab => {
+                if let Some(id) = neighbor_tab_id(&self.tabs, false) {
+                    self.activate_tab(id);
+                }
+            }
+            Shortcut::ReopenTab => self.reopen_closed_tab(),
+            Shortcut::SelectTab(number) => {
+                if let Some(id) = select_tab_id(&self.tabs, number) {
+                    self.activate_tab(id);
+                }
+            }
         }
     }
 
     /// 웹뷰에 명령을 보낸다. 웹뷰가 없거나 명령이 실패하면 기록에 남긴다.
     fn web_cmd(&mut self, f: impl FnOnce(&BrowserView) -> Result<(), String>) {
-        let Some(view) = &self.view else {
+        let active = self.tabs.active_id();
+        let Some(view) = self.views.get(&active) else {
             return;
         };
         if let Err(e) = f(view) {
@@ -1935,6 +2589,8 @@ impl App {
         self.push_log("페이지 불러오기 중지 요청");
         self.web_cmd(|v| v.stop());
         self.loading = false;
+        let active = self.tabs.active_id();
+        self.tabs.set_loading(active, false);
     }
 
     /// 지금 설정을 파일에 저장한다. 실패하면 기록 패널에 남긴다.
@@ -1962,7 +2618,8 @@ impl App {
             .current_host()
             .map(|h| self.effective_popup_policy(&h))
             .unwrap_or(self.popup_policy);
-        if let Some(view) = &self.view {
+        let active = self.tabs.active_id();
+        if let Some(view) = self.views.get(&active) {
             view.set_popup_policy(effective);
         }
         self.push_log(format!(
@@ -1978,7 +2635,8 @@ impl App {
             .current_host()
             .map(|h| self.effective_remove_overlays(&h))
             .unwrap_or(self.remove_overlays);
-        if let Some(view) = &self.view {
+        let active = self.tabs.active_id();
+        if let Some(view) = self.views.get(&active) {
             view.set_remove_overlays(effective);
         }
         self.push_log(format!(
@@ -1986,6 +2644,80 @@ impl App {
             onoff(self.remove_overlays)
         ));
         self.save_current_settings();
+    }
+
+    /// 활성 탭의 웹뷰가 없으면 지금 만든다(지연 생성). 첫 웹뷰는 새 WebView2 환경으로 만들고,
+    /// 이후 탭 웹뷰는 이미 있는 웹뷰의 환경을 공유해 만든다. 같은 프록시 포트도 함께 넘긴다.
+    fn ensure_active_view(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &eframe::Frame,
+        rect: egui::Rect,
+        ppp: f32,
+    ) {
+        let id = self.tabs.active_id();
+        if self.views.contains_key(&id) || self.view_error.is_some() {
+            return;
+        }
+        let tab = self.tabs.active().clone();
+        let url = if tab.url.trim().is_empty() {
+            "about:blank".to_string()
+        } else {
+            tab.url.clone()
+        };
+        let host = url_host(&url);
+        let policy = match host.as_deref() {
+            Some(h) => self.effective_popup_policy(h),
+            None => self.popup_policy,
+        };
+        let overlays = match host.as_deref() {
+            Some(h) => self.effective_remove_overlays(h),
+            None => self.remove_overlays,
+        };
+        let autoplay = host.as_deref().map(|h| self.effective_autoplay_mode(h)).unwrap_or(0);
+        let source_id = self.views.keys().next().copied();
+        let built = match source_id {
+            Some(src) => {
+                let source = &self.views[&src];
+                BrowserView::new_with_shared_environment(
+                    &*frame,
+                    &url,
+                    self.proxy_port,
+                    rect,
+                    ppp,
+                    policy,
+                    overlays,
+                    source,
+                )
+            }
+            None => BrowserView::new_with_options(
+                &*frame,
+                &url,
+                self.proxy_port,
+                rect,
+                ppp,
+                policy,
+                overlays,
+            ),
+        };
+        match built {
+            Ok(view) => {
+                view.set_repaint_context(ctx.clone());
+                // 새 탭 웹뷰는 숨긴 채로 두고, 보이기는 apply_webview_visibility가 활성 탭 기준으로 맞춘다.
+                let _ = view.set_visible(false);
+                let _ = view.set_zoom(self.zoom);
+                view.set_site_autoplay(autoplay);
+                self.views.insert(id, view);
+                self.touch_tab(id);
+                self.visibility_for = None;
+                // 방금 만든 웹뷰에 사이트별 설정을 다시 적용한다. 규칙이 있으면 적용 줄도 남는다.
+                self.applied_site_host = None;
+                let active_url = self.tabs.get(id).map(|t| t.url.clone()).unwrap_or_default();
+                self.apply_site_for_tab(id, &active_url);
+                self.evict_tab_views();
+            }
+            Err(e) => self.view_error = Some(e),
+        }
     }
 
     /// 지금 값을 설정 항목으로 모은다.
@@ -1999,6 +2731,7 @@ impl App {
             remove_overlays: self.remove_overlays,
             search_engine: self.search_engine,
             window: self.window,
+            restore_session: self.restore_session,
         }
     }
 }
@@ -2015,16 +2748,34 @@ impl eframe::App for App {
         }
     }
 
-    /// 창이 닫힐 때 설정과 마지막 창 크기를 저장한다. 스크린샷 모드는 설정 파일을 건드리지 않는다.
+    /// 창이 닫힐 때 설정과 마지막 창 크기, 열린 탭 세션을 저장한다. 스크린샷 모드는 설정·세션 파일을 건드리지 않는다.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if self.screenshot_path.is_none() {
             let _ = save_settings(&self.current_settings());
+            self.save_session_now(false);
         }
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.drain_logs();
         self.watch_window_state(ctx);
+        // 30초마다 열린 탭 세션을 저장한다. 스크린샷 모드는 세션 파일을 건드리지 않는다.
+        if self.last_session_save.elapsed() >= std::time::Duration::from_secs(SESSION_SAVE_SECS) {
+            self.last_session_save = Instant::now();
+            if self.screenshot_path.is_none() {
+                self.save_session_now(true);
+            }
+        }
+        // 활성 탭 제목이 바뀌면 창 제목도 맞춘다.
+        let want_title = if self.title.trim().is_empty() {
+            APP_NAME.to_string()
+        } else {
+            format!("{} - {APP_NAME}", self.title)
+        };
+        if self.window_title != want_title {
+            self.window_title = want_title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(want_title));
+        }
         // egui에 포커스가 있을 때의 단축키. 웹뷰에 포커스가 있을 때는 엔진 이벤트의 UiEvent가 처리한다.
         if let Some(sc) = ctx.input(egui_shortcut) {
             self.apply_shortcut(ctx, sc);
@@ -2087,6 +2838,115 @@ impl eframe::App for App {
         if !self.fullscreen {
             egui::TopBottomPanel::top("bar").show(ctx, |ui| {
                 ui.add_space(4.0);
+                // 탭 줄(높이 36): 툴바 위에 탭 목록, 로딩 표시, × 닫기, + 버튼을 둔다.
+                let tab_list: Vec<Tab> = self.tabs.iter().cloned().collect();
+                let active_id = self.tabs.active_id();
+                let mut select: Option<TabId> = None;
+                let mut close: Option<TabId> = None;
+                let mut drag_start: Option<TabId> = None;
+                let mut drag_over: Option<TabId> = None;
+                let mut new_tab_clicked = false;
+                let drag_in_progress = self.tab_drag;
+                let bar_width = ui.available_width();
+                let tab_width =
+                    ((bar_width - 48.0) / tab_list.len().max(1) as f32 - 30.0).clamp(90.0, 190.0);
+                let title_chars = (((tab_width - 16.0) / 12.0).floor() as usize).clamp(6, TAB_TITLE_CHARS);
+                egui::Frame::none()
+                    .fill(TAB_CHROME)
+                    .inner_margin(egui::Margin::symmetric(6.0, 3.0))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::horizontal()
+                            .id_salt("tab_bar")
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for tab in &tab_list {
+                                        let label = tabs::display_title(tab, title_chars);
+                                        // 로딩 중인 탭은 제목 앞에 표시를 붙인다.
+                                        let text = if tab.loading {
+                                            format!("◌ {label}")
+                                        } else {
+                                            label.clone()
+                                        };
+                                        let tooltip = if tab.url.is_empty() {
+                                            "새 탭".to_string()
+                                        } else {
+                                            format!("{}\n{}", tab.title, tab.url)
+                                        };
+                                        ui.horizontal(|ui| {
+                                            let resp = tab_widget(ui, &text, tab.id == active_id, tab_width)
+                                                .on_hover_text(tooltip);
+                                            if resp.clicked() {
+                                                select = Some(tab.id);
+                                            }
+                                            // 가운데 버튼으로 누르면 그 탭을 닫는다.
+                                            if resp.clicked_by(egui::PointerButton::Middle) {
+                                                close = Some(tab.id);
+                                            }
+                                            if resp.drag_started_by(egui::PointerButton::Primary) {
+                                                drag_start = Some(tab.id);
+                                            }
+                                            if drag_in_progress.is_some() && resp.hovered() {
+                                                drag_over = Some(tab.id);
+                                            }
+                                            if ui
+                                                .small_button("×")
+                                                .on_hover_text("탭 닫기 (Ctrl+W)")
+                                                .clicked()
+                                            {
+                                                close = Some(tab.id);
+                                            }
+                                        });
+                                    }
+                                    if ui
+                                        .button("+")
+                                        .on_hover_text("새 탭 (Ctrl+T)")
+                                        .clicked()
+                                    {
+                                        new_tab_clicked = true;
+                                    }
+                                });
+                            });
+                    });
+                // 탭을 끌어 놓으면 그 자리로 순서를 바꾼다.
+                if let Some(id) = drag_start {
+                    self.tab_drag = Some(id);
+                    self.tab_drop = None;
+                }
+                if self.tab_drag.is_some() {
+                    if let Some(over) = drag_over {
+                        self.tab_drop = Some(over);
+                    }
+                    let released = ui.input(|i| !i.pointer.primary_down());
+                    if released {
+                        let from = self.tab_drag.take();
+                        let to = self.tab_drop.take();
+                        if let (Some(from), Some(to)) = (from, to) {
+                            if from != to {
+                                if let Some(to_idx) = self.tabs.index_of(to) {
+                                    let moved_label = self.tab_label(from);
+                                    if self.tabs.move_tab(from, to_idx) {
+                                        self.push_log(format!(
+                                            "탭 순서 이동: {moved_label} → {}번째",
+                                            to_idx + 1
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(id) = select {
+                    self.activate_tab(id);
+                }
+                if let Some(id) = close {
+                    self.close_tab(id);
+                }
+                if new_tab_clicked {
+                    self.open_tab(HOME_URL, false, true);
+                }
+                ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     if ui.button("◀").clicked() {
                         self.web_cmd(|v| v.go_back());
@@ -2289,12 +3149,7 @@ impl eframe::App for App {
                     egui::ComboBox::from_id_salt("popup_policy")
                         .selected_text(popup_policy_label(policy))
                         .show_ui(ui, |ui| {
-                            for p in [
-                                PopupPolicy::Background,
-                                PopupPolicy::FakeOpen,
-                                PopupPolicy::Block,
-                                PopupPolicy::SameView,
-                            ] {
+                            for p in POPUP_POLICIES {
                                 ui.selectable_value(&mut policy, p, popup_policy_label(p));
                             }
                         })
@@ -2438,24 +3293,9 @@ impl eframe::App for App {
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 self.web_rect = rect;
-                if self.view.is_none() && self.view_error.is_none() {
-                    match BrowserView::new_with_options(
-                        &*frame,
-                        &self.start_url,
-                        self.proxy_port,
-                        rect,
-                        ppp,
-                        self.popup_policy,
-                        self.remove_overlays,
-                    ) {
-                        Ok(view) => {
-                            view.set_repaint_context(ctx.clone());
-                            self.view = Some(view);
-                        }
-                        Err(e) => self.view_error = Some(e),
-                    }
-                }
-                if let Some(view) = &self.view {
+                self.ensure_active_view(ctx, &*frame, rect, ppp);
+                let active = self.tabs.active_id();
+                if let Some(view) = self.views.get(&active) {
                     if let Err(e) = view.set_rect(rect, ppp) {
                         self.push_log(format!("웹뷰 위치 오류: {e}"));
                     }
@@ -2741,11 +3581,13 @@ mod tests {
             remove_overlays: false,
             search_engine: SearchEngine::DuckDuckGo,
             window: [900.5, 640.0],
+            restore_session: false,
         };
         let text = format_settings(&s);
         assert!(text.contains("\"popup_policy\": \"block\""));
         assert!(text.contains("\"block_ads\": true"));
         assert!(text.contains("\"remove_overlays\": false"));
+        assert!(text.contains("\"restore_session\": false"));
         assert!(text.contains("\"search_engine\": \"duckduckgo\""));
         // 예전 bool 키는 더 이상 쓰지 않는다.
         assert!(!text.contains("popup_block"));
@@ -2790,6 +3632,7 @@ mod tests {
             (PopupPolicy::FakeOpen, "fake"),
             (PopupPolicy::Block, "block"),
             (PopupPolicy::SameView, "same"),
+            (PopupPolicy::Tab, "tab"),
         ] {
             assert_eq!(popup_policy_key(policy), key);
             assert_eq!(parse_popup_policy(&format!("\"{key}\"")), Some(policy));
@@ -2804,6 +3647,10 @@ mod tests {
         assert_eq!(popup_policy_label(PopupPolicy::FakeOpen), "가짜 열기");
         assert_eq!(popup_policy_label(PopupPolicy::Block), "차단");
         assert_eq!(popup_policy_label(PopupPolicy::SameView), "같은 화면");
+        assert_eq!(popup_policy_label(PopupPolicy::Tab), "새 탭");
+        assert_eq!(POPUP_POLICIES.len(), 5);
+        assert!(POPUP_POLICIES.contains(&PopupPolicy::Tab));
+        assert!(POPUP_POLICIES.contains(&PopupPolicy::Background));
     }
 
     #[test]
@@ -2831,6 +3678,10 @@ mod tests {
         assert_eq!(
             parse_settings("{\"popup_policy\": \"background\"}").popup_policy,
             PopupPolicy::Background
+        );
+        assert_eq!(
+            parse_settings("{\"popup_policy\": \"tab\"}").popup_policy,
+            PopupPolicy::Tab
         );
         // 모르는 문자열은 기본값 background다.
         assert_eq!(parse_settings("{\"popup_policy\": \"wat\"}").popup_policy, PopupPolicy::Background);
@@ -3285,5 +4136,138 @@ mod tests {
         assert!(detail.contains("보임 켬"));
         assert!(detail.contains("전체 화면 끔"));
         assert!(detail.contains("크기 1120x760"));
+    }
+
+    #[test]
+    fn restore_session_defaults_to_on_and_round_trips() {
+        assert!(Settings::default().restore_session);
+        assert!(parse_settings("").restore_session);
+        assert!(!parse_settings("{\"restore_session\": false}").restore_session);
+        // 잘못된 값은 기본값(켬)을 쓴다.
+        assert!(parse_settings("{\"restore_session\": \"no\"}").restore_session);
+        let off = format_settings(&Settings {
+            restore_session: false,
+            ..Settings::default()
+        });
+        assert!(off.contains("\"restore_session\": false"));
+        assert!(!parse_settings(&off).restore_session);
+        let on = format_settings(&Settings::default());
+        assert!(on.contains("\"restore_session\": true"));
+        assert!(parse_settings(&on).restore_session);
+    }
+
+    #[test]
+    fn session_round_trip_preserves_tabs_order_titles_pins_and_active() {
+        let mut t = Tabs::new("https://a.example/");
+        let a = t.active_id();
+        t.set_title(a, "A");
+        t.get_mut(a).unwrap().pinned = true;
+        let b = t.open("https://b.example/", true, false);
+        t.set_title(b, "B");
+        let c = t.open("https://c.example/", true, false);
+        t.set_title(c, "C");
+        t.activate(b);
+
+        let sess = session_from_tabs(&t);
+        assert_eq!(sess.tabs.len(), 3);
+        assert_eq!(sess.active, 1);
+        assert_eq!(sess.tabs[0].url, "https://a.example/");
+        assert!(sess.tabs[0].pinned);
+        assert!(!sess.tabs[1].pinned);
+
+        let restored = tabs_from_session(&sess);
+        assert_eq!(restored.len(), 3);
+        assert_eq!(
+            restored.iter().map(|x| x.url.as_str()).collect::<Vec<_>>(),
+            vec!["https://a.example/", "https://b.example/", "https://c.example/"]
+        );
+        assert_eq!(
+            restored.iter().map(|x| x.title.as_str()).collect::<Vec<_>>(),
+            vec!["A", "B", "C"]
+        );
+        assert!(restored.iter().next().unwrap().pinned);
+        assert_eq!(
+            restored.active_id(),
+            restored.iter().nth(1).unwrap().id
+        );
+    }
+
+    #[test]
+    fn initial_tabs_restores_session_and_opens_command_line_url_as_new_active_tab() {
+        let mut t = Tabs::new("https://a.example/");
+        let b = t.open("https://b.example/", true, false);
+        t.activate(b);
+        let sess = session_from_tabs(&t);
+
+        // 명령줄 주소가 없으면 저장된 활성 탭이 활성으로 돌아온다.
+        let restored = initial_tabs(Some(&sess), None);
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored.active().url, "https://b.example/");
+
+        // 명령줄 주소가 있으면 복원한 뒤 그 주소를 새 활성 탭으로 연다.
+        let with_cmd = initial_tabs(Some(&sess), Some("https://cmd.example/"));
+        assert_eq!(with_cmd.len(), 3);
+        assert_eq!(with_cmd.active().url, "https://cmd.example/");
+        assert_eq!(with_cmd.iter().nth(1).unwrap().url, "https://b.example/");
+
+        // 빈 세션은 무시하고 시작 주소(없으면 HOME_URL)로 첫 탭을 연다.
+        let empty = session::Session {
+            tabs: Vec::new(),
+            active: 0,
+        };
+        let fresh = initial_tabs(Some(&empty), Some("https://start.example/"));
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh.active().url, "https://start.example/");
+        let home = initial_tabs(None, None);
+        assert_eq!(home.len(), 1);
+        assert_eq!(home.active().url, HOME_URL);
+    }
+
+    #[test]
+    fn lru_eviction_victim_picks_least_recent_background_tab() {
+        let used = [(1, 10), (2, 3), (3, 7), (4, 1)];
+        // 한도 이하면 해제하지 않는다.
+        assert_eq!(lru_eviction_victim(1, &used, 4), None);
+        // 한도를 넘으면 가장 오래 안 쓴 백그라운드 탭(4)을 고른다.
+        assert_eq!(lru_eviction_victim(1, &used, 3), Some(4));
+        // 가장 오래된 탭이 활성이면 그 다음으로 오래된 백그라운드 탭(2)을 고른다.
+        assert_eq!(lru_eviction_victim(4, &used, 3), Some(2));
+        // 활성 탭 말고는 골 수 없다.
+        assert_eq!(lru_eviction_victim(1, &[(1, 1)], 0), None);
+    }
+
+    #[test]
+    fn select_tab_id_maps_number_keys_and_nine_to_last() {
+        let mut t = Tabs::new("https://a.example/");
+        t.open("https://b.example/", true, false);
+        t.open("https://c.example/", true, false);
+        let ids: Vec<TabId> = t.iter().map(|x| x.id).collect();
+        assert_eq!(select_tab_id(&t, 1), Some(ids[0]));
+        assert_eq!(select_tab_id(&t, 3), Some(ids[2]));
+        assert_eq!(select_tab_id(&t, 4), None);
+        assert_eq!(select_tab_id(&t, 9), Some(ids[2]));
+        assert_eq!(select_tab_id(&t, 0), None);
+    }
+
+    #[test]
+    fn neighbor_tab_id_wraps_and_single_tab_has_none() {
+        let mut t = Tabs::new("https://a.example/");
+        assert_eq!(neighbor_tab_id(&t, true), None);
+        let b = t.open("https://b.example/", true, false);
+        let ids: Vec<TabId> = t.iter().map(|x| x.id).collect();
+        t.activate(ids[0]);
+        assert_eq!(neighbor_tab_id(&t, true), Some(b));
+        assert_eq!(neighbor_tab_id(&t, false), Some(b));
+        t.activate(b);
+        assert_eq!(neighbor_tab_id(&t, true), Some(ids[0]));
+        assert_eq!(neighbor_tab_id(&t, false), Some(ids[0]));
+    }
+
+    #[test]
+    fn background_tab_log_line_prefixes_tab_label() {
+        assert_eq!(
+            background_tab_log_line("동영상", "영상 재생 시작: watch.example"),
+            "[탭 동영상] 영상 재생 시작: watch.example"
+        );
     }
 }

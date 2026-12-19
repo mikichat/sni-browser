@@ -105,7 +105,21 @@ fn resolve_with(
         let started = Instant::now();
         let mut addrs: Vec<IpAddr> = Vec::new();
         let mut ttl = None;
-        match doh_lookup(doh, host, doh::TYPE_A, logs) {
+        // A와 AAAA를 동시에 묻는다. 순서대로 물으면 새 호스트마다 두 번의 DoH 왕복을 기다려 첫 연결이 늦어진다.
+        let mut v6_logs: Vec<String> = Vec::new();
+        let (a_res, v6_res) = if want_v6 {
+            std::thread::scope(|scope| {
+                let v6_handle = scope.spawn(|| doh_lookup(doh, host, doh::TYPE_AAAA, &mut v6_logs));
+                let a_res = doh_lookup(doh, host, doh::TYPE_A, logs);
+                let v6_res = v6_handle.join().unwrap_or_else(|_| {
+                    Err("DoH AAAA 질의 스레드가 비정상 종료했습니다".to_string())
+                });
+                (a_res, Some(v6_res))
+            })
+        } else {
+            (doh_lookup(doh, host, doh::TYPE_A, logs), None)
+        };
+        match a_res {
             Ok((list, t)) if !list.is_empty() => {
                 addrs.extend(list);
                 ttl = t;
@@ -119,9 +133,10 @@ fn resolve_with(
                 doh_err = Some(e);
             }
         }
+        logs.extend(v6_logs);
         // AAAA 실패는 IPv4 결과를 지우지 않는다.
-        if want_v6 {
-            match doh_lookup(doh, host, doh::TYPE_AAAA, logs) {
+        if let Some(v6_res) = v6_res {
+            match v6_res {
                 Ok((list, t)) => {
                     addrs.extend(list);
                     ttl = min_opt(ttl, t);
@@ -999,7 +1014,49 @@ mod tests {
         assert_eq!(ips, vec![ip4(1, 2, 3, 4), ip4(5, 6, 7, 8), IpAddr::V6(ip6())]);
         assert_eq!(src, Source::Doh);
         assert_eq!(ttl, Some(45));
-        assert_eq!(*calls.lock().unwrap(), vec![doh::TYPE_A, doh::TYPE_AAAA]);
+        // A와 AAAA는 동시에 나가므로 도착 순서는 정해져 있지 않다. 둘 다 한 번씩 물었는지만 본다.
+        let mut seen = calls.lock().unwrap().clone();
+        seen.sort();
+        assert_eq!(seen, vec![doh::TYPE_A, doh::TYPE_AAAA]);
+    }
+
+    #[test]
+    fn doh_asks_a_and_aaaa_concurrently() {
+        // A 질의가 AAAA 질의가 시작되기를 기다린다. 순서대로 물으면 AAAA가 시작되지 않아 A가 시간 초과로 실패한다.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let tx = Mutex::new(Some(tx));
+        let rx = Mutex::new(rx);
+        let calls = Mutex::new(Vec::new());
+        let aaaa = ip6().octets().to_vec();
+        let doh = fake_doh(&calls, |rtype| {
+            if rtype == doh::TYPE_A {
+                let started = rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_millis(500))
+                    .is_ok();
+                if !started {
+                    return Err("AAAA 질의가 시작되지 않았습니다".to_string());
+                }
+                Ok(vec![(120, vec![1, 2, 3, 4])])
+            } else {
+                if let Some(t) = tx.lock().unwrap().take() {
+                    let _ = t.send(());
+                }
+                Ok(vec![(60, aaaa.clone())])
+            }
+        });
+        let started = Instant::now();
+        let mut logs = Vec::new();
+        let (ips, src, ttl) = resolve_with(&doh, "example.com", true, true, &mut logs).unwrap();
+        assert_eq!(ips, vec![ip4(1, 2, 3, 4), IpAddr::V6(ip6())]);
+        assert_eq!(src, Source::Doh);
+        assert_eq!(ttl, Some(60));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(450),
+            "A와 AAAA가 동시에 나가지 않았습니다: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

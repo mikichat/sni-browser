@@ -73,6 +73,18 @@ pub enum Shortcut {
     ToggleBookmark,
     /// Ctrl+F: 페이지 내 찾기 막대를 연다.
     Find,
+    /// Ctrl+T: 새 탭을 연다.
+    NewTab,
+    /// Ctrl+W: 활성 탭을 닫는다.
+    CloseTab,
+    /// Ctrl+Tab: 다음 탭으로 간다.
+    NextTab,
+    /// Ctrl+Shift+Tab: 이전 탭으로 간다.
+    PrevTab,
+    /// Ctrl+Shift+T: 닫은 탭을 다시 연다.
+    ReopenTab,
+    /// Ctrl+1~8: n번째 탭, Ctrl+9: 마지막 탭.
+    SelectTab(u8),
 }
 
 /// 웹뷰가 앱으로 보내는 모든 사건을 발생 순서대로 담는 이벤트. `BrowserView::poll_engine_events`로 받는다.
@@ -92,6 +104,8 @@ pub enum EngineEvent {
     DownloadStarted { url: String, path: PathBuf },
     /// 다운로드 끝. success가 false면 실패 또는 취소다.
     DownloadFinished { url: String, path: Option<PathBuf>, success: bool },
+    /// 새 탭 팝업 정책으로 연 새 창 요청 주소. 앱이 백그라운드 새 탭으로 연다.
+    NewTab(String),
 }
 
 /// 새 창 요청(window.open, target=_blank)을 어떻게 처리할지. 기본값은 Block이다.
@@ -110,6 +124,8 @@ pub enum PopupPolicy {
     /// 페이지에는 열린 창을 주되, 그 주소를 화면에 보이지 않는 별도 웹뷰에서 실제로 로드한 뒤
     /// 일정 시간(15초) 뒤 닫는다. 모든 프레임의 window.open을 덮어쓰지 않고 네이티브 새 창 경로를 쓴다.
     Background = 3,
+    /// 새 창 요청(target=_blank, window.open)을 백그라운드 새 탭으로 연다.
+    Tab = 4,
 }
 
 /// 어떤 프레임의 video 요소 재생 상태 한 건
@@ -233,6 +249,55 @@ impl BrowserView {
         initial_policy: PopupPolicy,
         remove_overlays: bool,
     ) -> Result<Self, String> {
+        Self::build(
+            parent,
+            url,
+            proxy_port,
+            rect,
+            pixels_per_point,
+            initial_policy,
+            remove_overlays,
+            None,
+        )
+    }
+
+    /// `new_with_options`와 같지만 `source` 웹뷰가 쓰는 WebView2 환경을 그대로 공유한다.
+    /// 탭마다 웹뷰를 따로 두면서도 쿠키·저장소·프록시 설정이 같은 환경을 쓰게 할 때 쓴다.
+    /// `source`가 사라진 뒤에는 새 웹뷰를 만들 수 없으므로, 앱은 살아 있는 웹뷰를 넘긴다.
+    pub fn new_with_shared_environment(
+        parent: &impl HasWindowHandle,
+        url: &str,
+        proxy_port: Option<u16>,
+        rect: egui::Rect,
+        pixels_per_point: f32,
+        initial_policy: PopupPolicy,
+        remove_overlays: bool,
+        source: &BrowserView,
+    ) -> Result<Self, String> {
+        Self::build(
+            parent,
+            url,
+            proxy_port,
+            rect,
+            pixels_per_point,
+            initial_policy,
+            remove_overlays,
+            Some(source),
+        )
+    }
+
+    /// 웹뷰 하나를 만든다. `env_source`가 있으면 그 웹뷰의 WebView2 환경을 공유한다.
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        parent: &impl HasWindowHandle,
+        url: &str,
+        proxy_port: Option<u16>,
+        rect: egui::Rect,
+        pixels_per_point: f32,
+        initial_policy: PopupPolicy,
+        remove_overlays: bool,
+        env_source: Option<&BrowserView>,
+    ) -> Result<Self, String> {
         let mut web_context = WebContext::new(Some(user_data_dir()?));
         let (event_tx, events) = channel::<WebEvent>();
         let (url_tx, pending_urls) = channel::<String>();
@@ -280,7 +345,13 @@ impl BrowserView {
             }
         };
 
-        let webview = WebViewBuilder::new_with_web_context(&mut web_context)
+        let mut builder = WebViewBuilder::new_with_web_context(&mut web_context);
+        // 다른 탭의 웹뷰가 있으면 같은 WebView2 환경을 명시적으로 공유한다.
+        // 첫 웹뷰는 WebContext의 데이터 폴더와 브라우저 인자로 환경을 새로 만든다.
+        if let Some(source) = env_source {
+            builder = builder.with_environment(source.webview.environment());
+        }
+        let webview = builder
             .with_url(url)
             .with_bounds(to_wry_rect(rect, pixels_per_point))
             .with_additional_browser_args(browser_args(proxy_port))
@@ -377,6 +448,17 @@ impl BrowserView {
                         }
                         PopupAction::SameView(url) => {
                             let _ = url_tx.send(url);
+                            wake();
+                            NewWindowResponse::Deny
+                        }
+                        PopupAction::NewTab(url) => {
+                            // 새 창을 직접 만들지 않고 앱이 백그라운드 새 탭으로 연다.
+                            let target = if url.trim().is_empty() {
+                                "about:blank".to_string()
+                            } else {
+                                url
+                            };
+                            let _ = ordered_tx.send(EngineEvent::NewTab(target));
                             wake();
                             NewWindowResponse::Deny
                         }
@@ -881,6 +963,8 @@ impl PopupPolicy {
             PopupPolicy::FakeOpen
         } else if value == PopupPolicy::Background as u8 {
             PopupPolicy::Background
+        } else if value == PopupPolicy::Tab as u8 {
+            PopupPolicy::Tab
         } else {
             PopupPolicy::Block
         }
@@ -896,6 +980,8 @@ enum PopupAction {
     Background(String),
     /// 같은 웹뷰에서 이 주소를 연다.
     SameView(String),
+    /// 백그라운드 새 탭으로 이 주소를 연다.
+    NewTab(String),
 }
 
 /// 정책과 요청 주소로 처리 방식을 정한다. 웹뷰 없이 테스트할 수 있게 순수 함수로 둔다.
@@ -904,6 +990,7 @@ fn decide_popup(policy: PopupPolicy, url: &str) -> PopupAction {
         PopupPolicy::Block | PopupPolicy::FakeOpen => PopupAction::Block(blocked_label(url)),
         PopupPolicy::Background => PopupAction::Background(url.to_string()),
         PopupPolicy::SameView => PopupAction::SameView(url.to_string()),
+        PopupPolicy::Tab => PopupAction::NewTab(url.to_string()),
     }
 }
 
@@ -1784,7 +1871,7 @@ fn init_script_with(initial_policy: PopupPolicy, remove_overlays: bool) -> Strin
 
   // 페이지에 포커스가 있을 때도 단축키를 앱이 처리하도록 keydown을 보낸다. 처리하는 키는 페이지 동작을 막는다.
   // Esc는 전체 화면 해제 같은 페이지 동작에 쓰이므로 막지 않는다. 주소창에서의 Esc는 앱이 판단한다.
-  var SHORTCUTS = ['Ctrl+l', 'F6', 'Alt+ArrowLeft', 'Alt+ArrowRight', 'F5', 'Ctrl+r', 'Escape', 'Ctrl+d', 'Ctrl+f', 'Ctrl+=', 'Ctrl+-', 'Ctrl+0'];
+  var SHORTCUTS = ['Ctrl+l', 'F6', 'Alt+ArrowLeft', 'Alt+ArrowRight', 'F5', 'Ctrl+r', 'Escape', 'Ctrl+d', 'Ctrl+f', 'Ctrl+=', 'Ctrl+-', 'Ctrl+0', 'Ctrl+t', 'Ctrl+w', 'Ctrl+Tab', 'Ctrl+Shift+Tab', 'Ctrl+Shift+t', 'Ctrl+1', 'Ctrl+2', 'Ctrl+3', 'Ctrl+4', 'Ctrl+5', 'Ctrl+6', 'Ctrl+7', 'Ctrl+8', 'Ctrl+9'];
   window.addEventListener('keydown', function (e) {
     var key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
     var combo = (e.ctrlKey ? 'Ctrl+' : '') + (e.altKey ? 'Alt+' : '') + (e.shiftKey ? 'Shift+' : '') + key;
@@ -1910,6 +1997,20 @@ fn parse_shortcut(combo: &str) -> Option<Shortcut> {
         "Ctrl+0" => Some(Shortcut::ZoomReset),
         "Ctrl+d" => Some(Shortcut::ToggleBookmark),
         "Ctrl+f" => Some(Shortcut::Find),
+        "Ctrl+t" => Some(Shortcut::NewTab),
+        "Ctrl+w" => Some(Shortcut::CloseTab),
+        "Ctrl+Tab" => Some(Shortcut::NextTab),
+        "Ctrl+Shift+Tab" => Some(Shortcut::PrevTab),
+        "Ctrl+Shift+t" => Some(Shortcut::ReopenTab),
+        "Ctrl+1" => Some(Shortcut::SelectTab(1)),
+        "Ctrl+2" => Some(Shortcut::SelectTab(2)),
+        "Ctrl+3" => Some(Shortcut::SelectTab(3)),
+        "Ctrl+4" => Some(Shortcut::SelectTab(4)),
+        "Ctrl+5" => Some(Shortcut::SelectTab(5)),
+        "Ctrl+6" => Some(Shortcut::SelectTab(6)),
+        "Ctrl+7" => Some(Shortcut::SelectTab(7)),
+        "Ctrl+8" => Some(Shortcut::SelectTab(8)),
+        "Ctrl+9" => Some(Shortcut::SelectTab(9)),
         _ => None,
     }
 }
@@ -2748,6 +2849,68 @@ mod tests {
             decide_popup(PopupPolicy::FakeOpen, "https://example.com/blank"),
             PopupAction::Block("https://example.com/blank".to_string())
         );
+    }
+
+    #[test]
+    fn tab_policy_round_trips_and_opens_a_new_tab() {
+        assert_eq!(PopupPolicy::from_u8(PopupPolicy::Tab as u8), PopupPolicy::Tab);
+        assert_eq!(
+            decide_popup(PopupPolicy::Tab, "https://example.com/ad"),
+            PopupAction::NewTab("https://example.com/ad".to_string())
+        );
+        // 빈 주소 팝업도 새 탭 요청으로 남겨 앱이 about:blank 탭을 연다.
+        assert_eq!(
+            decide_popup(PopupPolicy::Tab, ""),
+            PopupAction::NewTab(String::new())
+        );
+    }
+
+    #[test]
+    fn parse_tab_shortcut_messages() {
+        assert_eq!(
+            parse_ui_message(r#"{"t":"key","k":"Ctrl+t"}"#),
+            Some(UiEvent::Shortcut(Shortcut::NewTab))
+        );
+        assert_eq!(
+            parse_ui_message(r#"{"t":"key","k":"Ctrl+w"}"#),
+            Some(UiEvent::Shortcut(Shortcut::CloseTab))
+        );
+        assert_eq!(
+            parse_ui_message(r#"{"t":"key","k":"Ctrl+Tab"}"#),
+            Some(UiEvent::Shortcut(Shortcut::NextTab))
+        );
+        assert_eq!(
+            parse_ui_message(r#"{"t":"key","k":"Ctrl+Shift+Tab"}"#),
+            Some(UiEvent::Shortcut(Shortcut::PrevTab))
+        );
+        assert_eq!(
+            parse_ui_message(r#"{"t":"key","k":"Ctrl+Shift+t"}"#),
+            Some(UiEvent::Shortcut(Shortcut::ReopenTab))
+        );
+        for n in 1..=9u8 {
+            let body = format!(r#"{{"t":"key","k":"Ctrl+{n}"}}"#);
+            assert_eq!(
+                parse_ui_message(&body),
+                Some(UiEvent::Shortcut(Shortcut::SelectTab(n)))
+            );
+        }
+        assert_eq!(parse_ui_message(r#"{"t":"key","k":"Ctrl+0"}"#), Some(UiEvent::Shortcut(Shortcut::ZoomReset)));
+    }
+
+    #[test]
+    fn init_script_lists_tab_shortcuts() {
+        let script = init_script(PopupPolicy::Background);
+        for needle in [
+            "'Ctrl+t'",
+            "'Ctrl+w'",
+            "'Ctrl+Tab'",
+            "'Ctrl+Shift+Tab'",
+            "'Ctrl+Shift+t'",
+            "'Ctrl+9'",
+        ] {
+            assert!(script.contains(needle), "스크립트에 {needle}가 없다");
+        }
+        assert!(init_script(PopupPolicy::Tab).contains("var popupPolicy = 4;"));
     }
 
     #[test]
