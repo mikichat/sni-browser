@@ -4,6 +4,26 @@
 
 0.1.0부터 0.7.2까지는 공개 릴리스 없이 개발했다. 공개 GitHub 릴리스는 0.8.0이 처음이다.
 
+## [0.9.0] - 2026-12-19
+
+### 추가됨
+
+- 탭을 지원한다. 탭 줄의 + 버튼이나 Ctrl+T로 새 탭을 열고, Ctrl+W로 현재 탭을 닫는다. 탭을 가운데 버튼으로 누르면 그 탭을 닫는다.
+- 탭 단축키를 더했다. Ctrl+Tab과 Ctrl+Shift+Tab으로 탭을 옮기고, Ctrl+1~8로 n번째 탭을, Ctrl+9로 마지막 탭을 고른다. Ctrl+Shift+T로 닫은 탭을 다시 연다.
+- 세션 복원을 더했다. 열린 탭을 `%APPDATA%\SNI Browser\session.json`에 저장하고 다음 실행 때 탭을 복원한다. 설정 `restore_session`(기본 켜짐)으로 끈다.
+- 팝업 정책 `tab`("새 탭")을 더했다. `target="_blank"` 새 창 요청을 새 탭으로 연다.
+- 프록시가 IPv6 주소로도 연결한다. 이름은 DoH에서 A와 AAAA를 함께 묻고, 연결은 IPv4 주소를 먼저, IPv6 주소를 뒤에 시도한다.
+
+### 변경됨
+
+- 버전을 0.9.0으로 올렸다(`app/Cargo.toml`, `app/Cargo.lock`, `installer/sni-browser.iss`, README).
+- README의 단축키 표를 탭 단축키에 맞춰 갱신했다. Shift가 든 Ctrl+Shift+Tab과 Ctrl+Shift+T를 단축키 예외로 적었다.
+- README의 알려진 한계에서 "IPv6 이름 해석 없음" 항목을 지웠다.
+
+### 수정됨
+
+- 간헐 실패하던 테스트 `proxy::tests::refused_port_is_reported_as_refused`를 정리했다. 테스트 포트는 동적 포트 범위(49152~65535) 아래에서 실행마다 다른 시작 점으로 고른다. 그래서 발신 연결의 출발 포트나 이전 실행의 TIME_WAIT 연결과 겹치는 일이 줄어든다.
+
 ## [0.8.1] - 2026-12-19
 
 ### 수정됨

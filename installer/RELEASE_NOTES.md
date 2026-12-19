@@ -1,13 +1,15 @@
-# SNI Browser 0.8.1
+# SNI Browser 0.9.0
 
 Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 그리고, 네트워크 연결은 앱 안에서 도는 로컬 프록시(127.0.0.1)가 맡는다. 프록시는 TLS ClientHello의 SNI를 나눠 보내고, 이름은 DNS over HTTPS(DoH)로 해석한다.
 
-이 릴리스는 0.8.0의 수정 릴리스다. 기능은 0.8.0과 같다.
+이 릴리스는 0.8.1에 탭 기능과 세션 복원을 더했다.
 
-## 수정 사항
+## 새 기능
 
-- 실행할 때 창이 최소화된 채 뜨던 문제: 원인은 아직 확정하지 못했다. 시작 직후 최소화 상태를 감지하면 창을 복원하고 앞으로 가져오며, 다음 재현 때 원인을 잡을 수 있도록 진단 기록을 남긴다.
-- 창 상태 변화(최소화·복원·포커스·보임·크기·전체 화면)를 시작 뒤 경과 시간과 함께 기록 파일(`%APPDATA%\SNI Browser\logs\sni-browser.log`)에 남긴다.
+- **탭**: + 버튼이나 Ctrl+T로 새 탭을 연다. Ctrl+W로 탭을 닫고, 가운데 버튼으로 눌러도 닫는다. Ctrl+Tab과 Ctrl+Shift+Tab으로 탭을 옮기고, Ctrl+1~8로 n번째 탭을, Ctrl+9로 마지막 탭을 고른다. Ctrl+Shift+T로 닫은 탭을 다시 연다.
+- **세션 복원**: 열린 탭을 저장하고 다음 실행 때 복원한다. 설정 `restore_session`(기본 켜짐)으로 끈다.
+- **팝업 정책 "새 탭"**: `target="_blank"` 새 창 요청을 새 탭으로 연다.
+- **프록시 IPv6 연결**: 이름은 A와 AAAA를 함께 해석하고, 연결은 IPv4 주소를 먼저, IPv6 주소를 뒤에 시도한다.
 
 ## 주요 기능
 
@@ -23,7 +25,7 @@ Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 
 
 ## 설치 방법
 
-1. `sni-browser-0.8.1-setup.exe`를 실행한다.
+1. `sni-browser-0.9.0-setup.exe`를 실행한다.
 2. 설치 언어를 고른다. 기본은 한국어이고 English도 고를 수 있다.
 3. 설치 위치는 `%LOCALAPPDATA%\Programs\SNI Browser`다. 기본 설치는 현재 사용자만 쓰므로 관리자 권한이 필요 없다.
 4. 바탕 화면 바로가기를 만들지 고른다. 기본값은 체크되어 있다. 시작 메뉴에도 바로가기가 생긴다.
@@ -52,18 +54,18 @@ Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 
 
 받은 설치 파일의 SHA256 값이 아래 값과 릴리스 자산 목록에 적힌 값과 같은지 확인한다. 값이 다르면 설치하지 않는다.
 
-- `sni-browser-0.8.1-setup.exe` SHA256: `d871cb0aeec962a3236b4ca3bc0b66e43f1c87eb7ea6b5daa3354cd40c7d24d9`
+- `sni-browser-0.9.0-setup.exe` SHA256: 설치 프로그램을 빌드한 뒤 적는다.
 
 PowerShell에서 다음을 실행한다.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\sni-browser-0.8.1-setup.exe
+Get-FileHash -Algorithm SHA256 .\sni-browser-0.9.0-setup.exe
 ```
 
 명령 프롬프트에서는 다음을 실행한다.
 
 ```bat
-certutil -hashfile sni-browser-0.8.1-setup.exe SHA256
+certutil -hashfile sni-browser-0.9.0-setup.exe SHA256
 ```
 
 ## 라이선스
