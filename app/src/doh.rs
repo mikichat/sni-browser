@@ -124,7 +124,6 @@ pub fn parse_records(buf: &[u8], expect_id: u16, want: u16) -> Result<Vec<IpAddr
 pub type ServerQuery = dyn Fn(Ipv4Addr, &[u8], &mut Vec<String>) -> Result<Vec<u8>, String> + Send + Sync;
 
 /// 앞 서버가 이 시간 안에 답하지 않으면 다음 서버에도 동시에 질의한다(happy-eyeballs 방식).
-#[allow(dead_code)]
 pub const HAPPY_DELAY: Duration = Duration::from_millis(300);
 
 /// 시도 하나의 결과: 서버 주소, 응답 또는 오류, 그 시도가 쌓은 로그.
@@ -133,7 +132,6 @@ type Attempt = (Ipv4Addr, Result<Vec<u8>, String>, Vec<String>);
 /// 서버들에 차례로 질의하되, `delay` 안에 답이 없거나 앞 서버가 실패하면 다음 서버를 더 보낸다.
 /// 먼저 온 성공 응답을 돌려주고, 늦게 온 응답은 버린다. 모두 실패하면 서버별 오류를 모아 Err를 돌려준다.
 /// `query`는 스레드로 옮겨 쓰므로 `Arc`로 받는다.
-#[allow(dead_code)]
 pub fn race_servers(
     servers: &[Ipv4Addr],
     query: Arc<ServerQuery>,

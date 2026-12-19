@@ -52,7 +52,7 @@ pub fn resolve(
     use_doh: bool,
     logs: &mut Vec<String>,
 ) -> Result<Ipv4Addr, String> {
-    let doh = |q: &[u8], l: &mut Vec<String>| tls::doh_query(cfg, q, l);
+    let doh = live_doh(cfg);
     resolve_with(&doh, host, use_doh, false, logs)
         .and_then(|(ips, src, _)| first(&ips, src))
         .map(|(ip, _)| ip)
@@ -60,6 +60,28 @@ pub fn resolve(
 
 /// DoH 질의 한 번을 맡는 함수. 질의 바이트와 로그를 받아 응답 바이트를 돌려준다. 실제 값은 `tls::doh_query`이고, 테스트는 가짜를 넣는다.
 type DohFn<'a> = dyn Fn(&[u8], &mut Vec<String>) -> Result<Vec<u8>, String> + Sync + 'a;
+
+/// 서버 목록을 `query`로 happy-eyeballs 방식으로 질의하는 DoH 함수를 만든다. 서버별 질의는 `query`가 맡는다.
+fn race_doh(
+    servers: Vec<Ipv4Addr>,
+    query: Arc<doh::ServerQuery>,
+    delay: Duration,
+) -> impl Fn(&[u8], &mut Vec<String>) -> Result<Vec<u8>, String> + Sync {
+    move |q: &[u8], l: &mut Vec<String>| doh::race_servers(&servers, query.clone(), q, delay, l)
+}
+
+/// 실제 서버별 DoH 질의. 연결 풀과 keep-alive는 `tls::doh_query_at`이 그대로 쓴다.
+fn live_server_query(cfg: &Arc<ClientConfig>) -> Arc<doh::ServerQuery> {
+    let cfg = cfg.clone();
+    Arc::new(move |ip: Ipv4Addr, q: &[u8], l: &mut Vec<String>| -> Result<Vec<u8>, String> {
+        tls::doh_query_at(&cfg, ip, q, l)
+    })
+}
+
+/// 실제 DoH 질의 함수. `tls::DOH_SERVERS`(1.1.1.1, 1.0.0.1, 8.8.8.8)에 `doh::HAPPY_DELAY` 간격으로 경쟁 질의한다.
+fn live_doh(cfg: &Arc<ClientConfig>) -> impl Fn(&[u8], &mut Vec<String>) -> Result<Vec<u8>, String> + Sync {
+    race_doh(tls::DOH_SERVERS.to_vec(), live_server_query(cfg), doh::HAPPY_DELAY)
+}
 
 /// 해석 결과: 주소 목록, 출처, DoH 응답의 최소 TTL(초, 모르면 None).
 type Resolved = (Vec<IpAddr>, Source, Option<u32>);
@@ -309,7 +331,7 @@ pub fn resolve_all_cached(
     use_doh: bool,
     logs: &mut Vec<String>,
 ) -> Result<(Vec<Ipv4Addr>, Source), String> {
-    let doh = |q: &[u8], l: &mut Vec<String>| tls::doh_query(cfg, q, l);
+    let doh = live_doh(cfg);
     lookup_cached(CACHE.get_or_init(DnsCache::default), &doh, host, use_doh, false, logs)
         .map(|(ips, src)| (ipv4_only(&ips), src))
 }
@@ -323,7 +345,7 @@ pub fn resolve_addrs_cached(
     use_doh: bool,
     logs: &mut Vec<String>,
 ) -> Result<(Vec<IpAddr>, Source), String> {
-    let doh = |q: &[u8], l: &mut Vec<String>| tls::doh_query(cfg, q, l);
+    let doh = live_doh(cfg);
     lookup_cached(CACHE.get_or_init(DnsCache::default), &doh, host, use_doh, true, logs)
 }
 
@@ -1039,6 +1061,27 @@ mod tests {
             first(&[IpAddr::V6(ip6()), ip4(1, 2, 3, 4)], Source::Doh).unwrap(),
             (Ipv4Addr::new(1, 2, 3, 4), Source::Doh)
         );
+    }
+
+    /// 첫 서버가 늦으면 다음 서버의 답을 쓰는지 본다. 실제와 같은 `race_doh` 조합을 가짜 서버 질의로 만든다.
+    #[test]
+    fn doh_race_uses_next_server_when_first_is_slow() {
+        let query: Arc<doh::ServerQuery> = Arc::new(move |ip: Ipv4Addr, q: &[u8], _l: &mut Vec<String>| -> Result<Vec<u8>, String> {
+            if ip == Ipv4Addr::new(10, 0, 0, 1) {
+                std::thread::sleep(Duration::from_millis(1500));
+                Ok(reply(q, &[(1, 300, vec![9, 9, 9, 9])]))
+            } else {
+                Ok(reply(q, &[(1, 300, vec![1, 2, 3, 4])]))
+            }
+        });
+        let servers = vec![Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2)];
+        let doh = race_doh(servers, query, Duration::from_millis(20));
+        let mut logs = Vec::new();
+        let started = Instant::now();
+        let (ips, src, _) = resolve_with(&doh, "example.com", true, false, &mut logs).unwrap();
+        assert_eq!((ips, src), (vec![ip4(1, 2, 3, 4)], Source::Doh));
+        assert!(started.elapsed() < Duration::from_millis(1000), "{:?}", started.elapsed());
+        assert!(logs.iter().any(|l| l.contains("10.0.0.2 먼저 응답")), "{logs:?}");
     }
 
     #[test]
