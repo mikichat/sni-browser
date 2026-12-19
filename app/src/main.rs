@@ -13,6 +13,7 @@ mod bookmarks;
 mod dns;
 mod doh;
 mod downloads;
+mod favicon;
 mod hello;
 mod history;
 mod html;
