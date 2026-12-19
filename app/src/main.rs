@@ -25,6 +25,7 @@ mod strategy;
 mod tls;
 mod webview;
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
@@ -33,10 +34,11 @@ use std::time::Instant;
 use eframe::egui;
 use rustls::ClientConfig;
 
+use omnibox::{Interpretation, SearchEngine};
 use proxy::ProxyConfig;
 use webview::{
-    BackgroundPopupEvent, BrowserView, OverlayRemoval, PopupPolicy, Shortcut, UiEvent, VideoStatus,
-    WebEvent, HIDDEN_POPUP_TTL_SECS,
+    BackgroundPopupEvent, BrowserView, EngineEvent, OverlayRemoval, PopupPolicy, Shortcut, UiEvent,
+    VideoStatus, WebEvent, HIDDEN_POPUP_TTL_SECS,
 };
 
 const FONT_PATH: &str = r"C:\Windows\Fonts\malgun.ttf";
@@ -112,6 +114,11 @@ fn main() -> eframe::Result<()> {
     if let Some(port) = proxy_only {
         run_proxy_only(port);
         return Ok(());
+    }
+
+    // 시작할 때 패닉 훅을 심어 패닉 내용을 %APPDATA%\SNI Browser\logs\crash-<unix>.txt에 남긴다.
+    if let Some(dir) = logs_dir() {
+        logfile::install_panic_hook(&dir);
     }
 
     // 설정 파일을 읽는다. 실패하면 기본값을 쓰고, 그 사실을 기록 패널 첫 줄에 남긴다.
@@ -206,6 +213,8 @@ struct Settings {
     block_ads: bool,
     /// 가림막·레이어 광고 제거. 기본은 켬이다.
     remove_overlays: bool,
+    /// 주소창에 주소로 보이지 않는 글을 넣었을 때 쓰는 검색 엔진. 기본은 Google이다.
+    search_engine: SearchEngine,
     /// 마지막으로 연 창의 안쪽 크기. 전체 화면일 때는 갱신하지 않는다.
     window: [f32; 2],
 }
@@ -219,6 +228,7 @@ impl Default for Settings {
             popup_policy: PopupPolicy::Background,
             block_ads: false,
             remove_overlays: true,
+            search_engine: SearchEngine::Google,
             window: DEFAULT_WINDOW,
         }
     }
@@ -291,8 +301,14 @@ fn blocked_open_target(entry: &str) -> Option<&str> {
 /// 차단 목록 항목의 실제 주소에서 http(s) 호스트만 뽑는다. '이 도메인 차단' 버튼에 쓴다.
 /// 주소가 없거나 http(s)가 아니거나 호스트가 비면 None이다.
 fn blocked_entry_host(entry: &str) -> Option<String> {
-    let target = blocked_open_target(entry)?;
-    let (scheme, rest) = target.split_once("://")?;
+    url_host(blocked_open_target(entry)?)
+}
+
+/// http(s) 주소에서 소문자 호스트만 뽑는다. 사용자 정보·포트·경로는 뺀다.
+/// http(s)가 아니거나 호스트가 비어 있으면 None이다.
+fn url_host(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return None;
     }
@@ -335,10 +351,20 @@ fn can_open_blocked(entry: &str) -> bool {
     blocked_open_target(entry).is_some()
 }
 
+/// 앱 데이터 폴더(`%APPDATA%\SNI Browser`). `APPDATA` 환경 변수가 없으면 None이다.
+fn appdata_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("SNI Browser"))
+}
+
+/// 기록 파일 폴더(`%APPDATA%\SNI Browser\logs`).
+fn logs_dir() -> Option<PathBuf> {
+    appdata_dir().map(|d| d.join("logs"))
+}
+
 /// 설정 파일 경로. `APPDATA` 환경 변수가 없으면 실패한다.
-fn settings_path() -> Result<std::path::PathBuf, String> {
-    let appdata = std::env::var_os("APPDATA").ok_or("APPDATA 환경 변수가 없습니다")?;
-    Ok(std::path::PathBuf::from(appdata).join("SNI Browser").join("settings.json"))
+fn settings_path() -> Result<PathBuf, String> {
+    let dir = appdata_dir().ok_or("APPDATA 환경 변수가 없습니다")?;
+    Ok(dir.join("settings.json"))
 }
 
 /// 설정 파일을 읽는다. 파일을 읽지 못하면 실패하며, 항목 값이 잘못되면 그 항목만 기본값을 쓴다.
@@ -348,25 +374,35 @@ fn load_settings() -> Result<Settings, String> {
     Ok(parse_settings(&text))
 }
 
-/// 설정 파일을 쓴다. 상위 폴더가 없으면 만든다.
+/// 설정 파일을 임시 파일에 쓴 뒤 이름을 바꿔 교체한다. 상위 폴더가 없으면 만든다.
+/// 쓰는 도중 끊겨도 기존 설정 파일이 깨지지 않는다.
 fn save_settings(s: &Settings) -> Result<(), String> {
     let path = settings_path()?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    std::fs::write(&path, format_settings(s)).map_err(|e| format!("{}: {e}", path.display()))
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, format_settings(s)).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", path.display()));
+    }
+    Ok(())
 }
 
 /// 설정 값을 JSON 텍스트로 만든다. 값이 bool, 숫자, 문자열뿐이라 직접 쓴다.
 fn format_settings(s: &Settings) -> String {
     format!(
-        "{{\n  \"split_sni\": {},\n  \"use_doh\": {},\n  \"tls_record_split\": {},\n  \"popup_policy\": \"{}\",\n  \"block_ads\": {},\n  \"remove_overlays\": {},\n  \"window_width\": {},\n  \"window_height\": {}\n}}\n",
+        "{{\n  \"split_sni\": {},\n  \"use_doh\": {},\n  \"tls_record_split\": {},\n  \"popup_policy\": \"{}\",\n  \"block_ads\": {},\n  \"remove_overlays\": {},\n  \"search_engine\": \"{}\",\n  \"window_width\": {},\n  \"window_height\": {}\n}}\n",
         s.split_sni,
         s.use_doh,
         s.tls_record_split,
         popup_policy_key(s.popup_policy),
         s.block_ads,
         s.remove_overlays,
+        s.search_engine.key(),
         s.window[0],
         s.window[1]
     )
@@ -396,6 +432,10 @@ fn parse_settings(text: &str) -> Settings {
     let policy = json_raw(text, "popup_policy")
         .and_then(parse_popup_policy)
         .unwrap_or(d.popup_policy);
+    // 검색 엔진은 search_engine 문자열을 읽는다. 키가 없거나 모르는 값이면 Google이다.
+    let engine = json_raw(text, "search_engine")
+        .map(|v| SearchEngine::from_key(v.trim().trim_matches('"')))
+        .unwrap_or(d.search_engine);
     Settings {
         split_sni: flag("split_sni", d.split_sni),
         use_doh: flag("use_doh", d.use_doh),
@@ -403,6 +443,7 @@ fn parse_settings(text: &str) -> Settings {
         popup_policy: policy,
         block_ads: flag("block_ads", d.block_ads),
         remove_overlays: flag("remove_overlays", d.remove_overlays),
+        search_engine: engine,
         window: [size("window_width", d.window[0]), size("window_height", d.window[1])],
     }
 }
@@ -517,12 +558,17 @@ fn addr_id() -> egui::Id {
     egui::Id::new("address_bar")
 }
 
+/// 페이지 내 찾기 입력칸의 egui 식별자.
+fn find_id() -> egui::Id {
+    egui::Id::new("find_bar")
+}
+
 /// egui에 포커스가 있을 때 누른 단축키를 찾는다. 수정키는 키 이벤트에 붙은 값으로 본다.
 /// 프레임의 수정키 상태는 빠르게 눌렀다 뗀 키를 놓치므로 쓰지 않는다. Shift가 섞이면 단축키가 아니다.
 fn egui_shortcut(i: &egui::InputState) -> Option<Shortcut> {
     use egui::Key;
     // (Ctrl 필요, Alt 필요, 키, 단축키). 웹뷰 쪽 조합과 같아야 한다.
-    const TABLE: [(bool, bool, Key, Shortcut); 7] = [
+    const TABLE: [(bool, bool, Key, Shortcut); 13] = [
         (true, false, Key::L, Shortcut::FocusAddress),
         (false, false, Key::F6, Shortcut::FocusAddress),
         (false, true, Key::ArrowLeft, Shortcut::Back),
@@ -530,12 +576,22 @@ fn egui_shortcut(i: &egui::InputState) -> Option<Shortcut> {
         (false, false, Key::F5, Shortcut::Reload),
         (true, false, Key::R, Shortcut::Reload),
         (false, false, Key::Escape, Shortcut::Escape),
+        (true, false, Key::D, Shortcut::ToggleBookmark),
+        (true, false, Key::F, Shortcut::Find),
+        (true, false, Key::Equals, Shortcut::ZoomIn),
+        (true, false, Key::Plus, Shortcut::ZoomIn),
+        (true, false, Key::Minus, Shortcut::ZoomOut),
+        (true, false, Key::Num0, Shortcut::ZoomReset),
     ];
     i.events.iter().find_map(|event| match event {
-        egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } if !modifiers.shift => TABLE
-            .iter()
-            .find(|(ctrl, alt, k, _)| k == key && *ctrl == modifiers.ctrl && *alt == modifiers.alt)
-            .map(|(_, _, _, sc)| *sc),
+        egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+            if !modifiers.shift || (modifiers.ctrl && *key == Key::Plus) =>
+        {
+            TABLE
+                .iter()
+                .find(|(ctrl, alt, k, _)| k == key && *ctrl == modifiers.ctrl && *alt == modifiers.alt)
+                .map(|(_, _, _, sc)| *sc)
+        }
         _ => None,
     })
 }
@@ -578,6 +634,32 @@ struct App {
     view: Option<BrowserView>,
     // 프록시나 웹뷰 생성 실패 문구. 있으면 본문 자리에 보여 준다.
     view_error: Option<String>,
+    // 지금 페이지 주소와 마지막으로 사이트 규칙을 적용한 호스트.
+    current_url: String,
+    applied_site_host: Option<String>,
+    // 주소창 자동완성 드롭다운 후보 (url, 표시 문구)와 지금 목록을 만든 입력.
+    suggestions: Vec<(String, String)>,
+    suggest_for: String,
+    // 자동완성에서 고른 항목. None이면 Enter는 입력한 글자로 이동한다.
+    suggest_index: Option<usize>,
+    // 북마크·방문 기록·사이트별 설정 저장소.
+    bookmarks: bookmarks::Bookmarks,
+    history: history::History,
+    sites: site_settings::SiteSettings,
+    // 기록 파일. 열지 못하면 None이다.
+    logfile: Option<logfile::LogFile>,
+    // 주소창 검색 엔진.
+    search_engine: SearchEngine,
+    // 페이지 배율(1.0 = 100%).
+    zoom: f64,
+    // 페이지 내 찾기 막대 상태.
+    find_open: bool,
+    find_query: String,
+    find_focus: bool,
+    find_count: Option<u32>,
+    find_found: bool,
+    // 다운로드 목록.
+    downloads: downloads::DownloadList,
     logs: Vec<String>,
     log_rx: Receiver<String>,
     // screenshot mode
@@ -590,6 +672,27 @@ struct App {
 impl App {
     fn new(screenshot_path: Option<String>, start_url: String, saved: Settings, load_note: String) -> Self {
         let (log_tx, log_rx) = channel::<String>();
+        let data_dir = appdata_dir();
+        // 기록 파일을 연다. 실패해도 앱은 그대로 시작한다.
+        let logfile = logs_dir().and_then(|dir| match logfile::LogFile::open(&dir, logfile::MAX_BYTES, logfile::KEEP) {
+            Ok(file) => Some(file),
+            Err(e) => {
+                eprintln!("기록 파일을 열지 못했습니다: {e}");
+                None
+            }
+        });
+        let bookmarks = match &data_dir {
+            Some(dir) => bookmarks::load(&dir.join("bookmarks.json")),
+            None => bookmarks::load(std::path::Path::new("bookmarks.json")),
+        };
+        let history = match &data_dir {
+            Some(dir) => history::History::load(dir.join("history.json")),
+            None => history::History::load("history.json"),
+        };
+        let sites = match site_settings::default_path() {
+            Some(path) => site_settings::SiteSettings::load(&path),
+            None => site_settings::SiteSettings::load(std::path::Path::new("sites.json")),
+        };
         let settings = Arc::new(ProxyConfig {
             split_sni: AtomicBool::new(saved.split_sni),
             use_doh: AtomicBool::new(saved.use_doh),
@@ -603,12 +706,12 @@ impl App {
                 Err(e) => (None, Some(format!("프록시를 시작하지 못했습니다: {e}"))),
             };
 
-        Self {
+        let app = Self {
             addr: start_url.clone(),
             addr_focused: false,
             focus_addr: false,
             select_addr: false,
-            start_url,
+            start_url: start_url.clone(),
             title: APP_NAME.to_owned(),
             loading: false,
             web_rect: egui::Rect::NOTHING,
@@ -625,55 +728,55 @@ impl App {
             proxy_port,
             view: None,
             view_error,
-            logs: vec![load_note],
+            current_url: start_url.clone(),
+            applied_site_host: None,
+            suggestions: Vec::new(),
+            suggest_for: String::new(),
+            suggest_index: None,
+            bookmarks,
+            history,
+            sites,
+            logfile,
+            search_engine: saved.search_engine,
+            zoom: page_tools::zoom_reset(),
+            find_open: false,
+            find_query: String::new(),
+            find_focus: false,
+            find_count: None,
+            find_found: false,
+            downloads: downloads::DownloadList::new(),
+            logs: vec![load_note.clone()],
             log_rx,
             screenshot_path,
             frames: 0,
             shot_requested: false,
             shot_saved: false,
+        };
+        if let Some(file) = &app.logfile {
+            file.write_line(&load_note);
         }
+        app
     }
 
-    /// 프록시 로그를 가져와 기록 패널에 붙인다. 최근 `LOG_LIMIT`줄만 남긴다.
-    fn drain_logs(&mut self) {
-        self.logs.extend(self.log_rx.try_iter());
+    /// 기록 패널에 한 줄을 남기고 기록 파일에도 같은 줄을 쓴다.
+    fn push_log(&mut self, line: impl Into<String>) {
+        let line = line.into();
+        if let Some(file) = &self.logfile {
+            file.write_line(&line);
+        }
+        self.logs.push(line);
         if self.logs.len() > LOG_LIMIT {
             let extra = self.logs.len() - LOG_LIMIT;
             self.logs.drain(0..extra);
         }
     }
 
-    /// 웹뷰가 차단한 새 창 요청을 기록 패널에 남기고 차단 목록에 넣는다.
-    fn drain_blocked_popups(&mut self) {
-        let Some(view) = &self.view else {
-            return;
-        };
-        for url in view.poll_blocked_popups() {
-            self.logs.push(format!("팝업 차단: {url}"));
-            self.blocked_count += 1;
-            keep_recent(&mut self.blocked_recent, url);
-        }
-    }
-
-    /// 숨긴 팝업 웹뷰의 열기·닫힘 사건을 기록 패널에 남기고, 연 팝업은 차단 목록 메뉴에도 넣는다.
-    fn drain_background_popups(&mut self) {
-        let Some(view) = &self.view else {
-            return;
-        };
-        for event in view.poll_background_popups() {
-            match event {
-                BackgroundPopupEvent::Opened { url } => {
-                    self.logs.push(background_open_log(&url));
-                    self.blocked_count += 1;
-                    keep_recent(
-                        &mut self.blocked_recent,
-                        format!("{BACKGROUND_OPEN_PREFIX}{url}"),
-                    );
-                }
-                BackgroundPopupEvent::Closed { host } => {
-                    self.logs.push(background_closed_log(&host));
-                }
-            }
+    /// 프록시 로그를 가져와 기록 패널과 기록 파일에 남긴다.
+    fn drain_logs(&mut self) {
+        // 수신기를 빌린 채 self를 바꾸지 않도록 먼저 모은다.
+        let lines: Vec<String> = self.log_rx.try_iter().collect();
+        for line in lines {
+            self.push_log(line);
         }
     }
 
@@ -681,87 +784,637 @@ impl App {
     fn block_domain(&mut self, host: &str) {
         let domain = dns::registrable_domain(host);
         let result = proxy::add_user_block_domain(&domain);
-        self.logs.push(block_domain_log(&domain, &result));
+        let line = block_domain_log(&domain, &result);
+        self.push_log(line);
     }
 
-    /// 모든 프레임이 보고한 가림막·레이어 광고 제거 결과를 받아 기록 패널에 남긴다.
-    /// 같은 페이지에서 같은 종류·호스트가 반복되면 한 줄로 묶는다.
-    fn drain_overlay_removals(&mut self) {
-        let Some(view) = &self.view else {
-            return;
-        };
-        for removal in view.poll_overlay_removals() {
-            if let Some(line) = self.overlay_log.update(&removal) {
-                self.logs.push(line);
-            }
+    /// 지금 페이지 주소의 호스트. http(s)가 아니거나 호스트가 없으면 None이다.
+    fn current_host(&self) -> Option<String> {
+        url_host(&self.current_url)
+    }
+
+    /// 이 사이트에 적용할 가림막·레이어 광고 제거 값. 사이트 규칙이 있으면 전역 값보다 우선한다.
+    fn effective_remove_overlays(&self, host: &str) -> bool {
+        self.sites
+            .rule_for_host(host)
+            .and_then(|rule| rule.remove_overlays)
+            .unwrap_or(self.remove_overlays)
+    }
+
+    /// 이 사이트에 적용할 팝업 정책. 사이트 규칙이 있으면 전역 값보다 우선한다.
+    fn effective_popup_policy(&self, host: &str) -> PopupPolicy {
+        self.sites
+            .rule_for_host(host)
+            .and_then(|rule| rule.popup_policy.as_deref())
+            .and_then(parse_popup_policy)
+            .unwrap_or(self.popup_policy)
+    }
+
+    /// 이 사이트에 적용할 자동재생 모드. 0=전역(허용), 1=허용, 2=차단.
+    fn effective_autoplay_mode(&self, host: &str) -> u8 {
+        match self.sites.rule_for_host(host).and_then(|rule| rule.autoplay) {
+            Some(true) => 1,
+            Some(false) => 2,
+            None => 0,
         }
     }
 
-    /// 모든 프레임이 보고한 video 재생 상태를 받아 기록 패널에 남긴다.
-    fn drain_video_status(&mut self) {
-        let Some(view) = &self.view else {
+    /// 페이지 주소의 호스트가 바뀌었을 때 사이트별 설정을 웹뷰에 반영한다.
+    fn apply_site_for_url(&mut self, url: &str) {
+        let host = url_host(url);
+        if host == self.applied_site_host {
             return;
+        }
+        let remove_overlays = match host.as_deref() {
+            Some(h) => self.effective_remove_overlays(h),
+            None => self.remove_overlays,
         };
-        for status in view.poll_video_status() {
-            if let Some(line) = self.video_log.update(&status) {
-                self.logs.push(line);
+        let popup_policy = match host.as_deref() {
+            Some(h) => self.effective_popup_policy(h),
+            None => self.popup_policy,
+        };
+        let autoplay = host.as_deref().map(|h| self.effective_autoplay_mode(h)).unwrap_or(0);
+        if let Some(view) = &self.view {
+            view.set_remove_overlays(remove_overlays);
+            view.set_popup_policy(popup_policy);
+            view.set_site_autoplay(autoplay);
+        }
+        if let Some(h) = host.as_deref() {
+            if self.sites.rule_for_host(h).is_some() {
+                let autoplay_label = match autoplay {
+                    1 => "허용",
+                    2 => "차단",
+                    _ => "전역",
+                };
+                let line = format!(
+                    "사이트별 설정 적용: {h} (가림막 {}, 팝업 {}, 자동재생 {})",
+                    onoff(remove_overlays),
+                    popup_policy_label(popup_policy),
+                    autoplay_label
+                );
+                self.push_log(line);
             }
         }
+        self.applied_site_host = host;
     }
 
-    /// 웹뷰 이벤트를 처리한다. 주소창에 입력 중이면 주소는 바꾸지 않는다.
-    fn drain_web_events(&mut self, ctx: &egui::Context) {
-        let Some(view) = &self.view else {
-            return;
-        };
-        for event in view.poll_events() {
-            match event {
-                WebEvent::UrlChanged(url) => {
-                    // 최상위 주소가 바뀌면 이전 페이지에서 차단된 팝업 기록과 영상 상태를 비운다.
-                    self.blocked_count = 0;
-                    self.blocked_recent.clear();
-                    self.video_log.clear();
-                    self.overlay_log.clear();
-                    if !self.addr_focused {
-                        self.addr = url;
-                    }
-                }
-                WebEvent::TitleChanged(title) => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-                        "{title} - {APP_NAME}"
-                    )));
-                    self.title = title;
-                }
-                WebEvent::LoadStarted => {
-                    self.loading = true;
-                    self.logs.push("페이지 불러오기 시작".to_owned());
-                }
-                WebEvent::LoadFinished => {
-                    self.loading = false;
-                    self.logs.push("페이지 불러오기 완료".to_owned());
-                }
-            }
+    /// 사이트 목록을 바꾼 뒤 저장하고 지금 페이지에 다시 적용한다.
+    fn commit_site_settings(&mut self, note: String) {
+        if let Err(e) = self.sites.save() {
+            self.push_log(format!("사이트별 설정 저장 실패: {e}"));
+        } else {
+            self.push_log(note);
         }
+        self.applied_site_host = None;
+        let url = self.current_url.clone();
+        self.apply_site_for_url(&url);
     }
 
-    /// 웹뷰에서 온 단축키·포커스·전체 화면 이벤트를 처리한다.
-    fn drain_ui_events(&mut self, ctx: &egui::Context) {
+    /// 페이지마다 초기화하는 상태(차단 팝업 수·영상·가림막 묶음·찾기 결과)를 비운다.
+    fn reset_page_state(&mut self) {
+        self.blocked_count = 0;
+        self.blocked_recent.clear();
+        self.video_log.clear();
+        self.overlay_log.clear();
+        self.find_count = None;
+        self.find_found = false;
+    }
+
+    /// 웹뷰가 보낸 모든 사건을 발생 순서대로 처리한다. 화면 상태와 기록 파일도 여기서 갱신한다.
+    fn drain_engine_events(&mut self, ctx: &egui::Context) {
         let events = match &self.view {
-            Some(view) => view.poll_ui_events(),
+            Some(view) => view.poll_engine_events(),
             None => return,
         };
         for event in events {
             match event {
-                UiEvent::Shortcut(sc) => self.apply_shortcut(ctx, sc),
-                UiEvent::PageFocused => self.release_address_focus(ctx),
-                UiEvent::PagePressed => {
-                    self.release_address_focus(ctx);
-                    self.web_cmd(|v| v.focus());
+                EngineEvent::Web(web) => match web {
+                    WebEvent::UrlChanged(url) => {
+                        self.current_url = url.clone();
+                        self.reset_page_state();
+                        if !self.addr_focused {
+                            self.addr = url.clone();
+                            self.suggestions.clear();
+                            self.suggest_index = None;
+                            self.suggest_for.clear();
+                        }
+                        self.apply_site_for_url(&url);
+                    }
+                    WebEvent::TitleChanged(title) => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+                            "{title} - {APP_NAME}"
+                        )));
+                        self.title = title.clone();
+                        if !self.current_url.is_empty() {
+                            self.history.set_title(&self.current_url, &title);
+                            if let Err(e) = self.history.save() {
+                                self.push_log(format!("방문 기록 저장 실패: {e}"));
+                            }
+                        }
+                    }
+                    WebEvent::LoadStarted => {
+                        self.loading = true;
+                        // 같은 주소를 다시 불러올 때도 이전 페이지의 보고가 새 상태를 더럽히지 않게 한다.
+                        self.reset_page_state();
+                        if let Some(url) = self.view.as_ref().and_then(|v| v.url()) {
+                            self.current_url = url.clone();
+                            self.apply_site_for_url(&url);
+                        }
+                        self.push_log("페이지 불러오기 시작");
+                    }
+                    WebEvent::LoadFinished => {
+                        self.loading = false;
+                        self.push_log("페이지 불러오기 완료");
+                        let url = self
+                            .view
+                            .as_ref()
+                            .and_then(|v| v.url())
+                            .filter(|u| !u.is_empty())
+                            .unwrap_or_else(|| self.current_url.clone());
+                        if !url.is_empty() && !url.to_ascii_lowercase().starts_with("about:") {
+                            self.history.record(&url, &self.title, history::now_unix());
+                            self.history.prune(history::DEFAULT_MAX_ENTRIES);
+                            if let Err(e) = self.history.save() {
+                                self.push_log(format!("방문 기록 저장 실패: {e}"));
+                            }
+                        }
+                        if self.find_open && !self.find_query.is_empty() {
+                            self.run_find(true);
+                        }
+                    }
+                },
+                EngineEvent::Ui(ui_event) => match ui_event {
+                    UiEvent::Shortcut(sc) => self.apply_shortcut(ctx, sc),
+                    UiEvent::PageFocused => self.release_address_focus(ctx),
+                    UiEvent::PagePressed => {
+                        self.release_address_focus(ctx);
+                        self.web_cmd(|v| v.focus());
+                    }
+                    UiEvent::Fullscreen(on) => {
+                        self.fullscreen = on;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+                    }
+                },
+                EngineEvent::Blocked(url) => {
+                    self.push_log(format!("팝업 차단: {url}"));
+                    self.blocked_count += 1;
+                    keep_recent(&mut self.blocked_recent, url);
                 }
-                UiEvent::Fullscreen(on) => {
-                    self.fullscreen = on;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+                EngineEvent::Background(event) => match event {
+                    BackgroundPopupEvent::Opened { url } => {
+                        let line = background_open_log(&url);
+                        self.push_log(line);
+                        self.blocked_count += 1;
+                        keep_recent(
+                            &mut self.blocked_recent,
+                            format!("{BACKGROUND_OPEN_PREFIX}{url}"),
+                        );
+                    }
+                    BackgroundPopupEvent::Closed { host } => {
+                        let line = background_closed_log(&host);
+                        self.push_log(line);
+                    }
+                },
+                EngineEvent::Video(status) => {
+                    if let Some(line) = self.video_log.update(&status) {
+                        self.push_log(line);
+                    }
                 }
+                EngineEvent::Overlay(removal) => {
+                    if let Some(line) = self.overlay_log.update(&removal) {
+                        self.push_log(line);
+                    }
+                }
+                EngineEvent::Find { query, found, count } => {
+                    if query == self.find_query {
+                        self.find_found = found;
+                        self.find_count = Some(count);
+                    }
+                }
+                EngineEvent::DownloadStarted { url, path } => {
+                    let id = self.downloads.start(&url, &path, history::now_unix());
+                    let line = self
+                        .downloads
+                        .items()
+                        .iter()
+                        .rev()
+                        .find(|item| item.id == id)
+                        .map(downloads::log_line);
+                    if let Some(line) = line {
+                        self.push_log(line);
+                    }
+                }
+                EngineEvent::DownloadFinished { url, path, success } => {
+                    let finished = self.downloads.finish(
+                        &url,
+                        path.as_deref(),
+                        success,
+                        history::now_unix(),
+                    );
+                    let line = finished
+                        .and_then(|id| self.downloads.items().iter().find(|item| item.id == id))
+                        .map(downloads::log_line)
+                        .unwrap_or_else(|| {
+                            format!("다운로드 {}: {url}", if success { "완료" } else { "실패" })
+                        });
+                    self.push_log(line);
+                }
+            }
+        }
+    }
+
+    /// 북마크를 넣거나 뺀다. 툴바 ☆ 버튼과 Ctrl+D가 부른다.
+    fn toggle_bookmark(&mut self) {
+        let url = self.current_url.trim().to_string();
+        if url.is_empty() || url.to_ascii_lowercase().starts_with("about:") {
+            self.push_log("이 페이지는 북마크에 넣을 수 없습니다");
+            return;
+        }
+        if self.bookmarks.contains(&url) {
+            self.bookmarks.remove(&url);
+            if let Err(e) = self.bookmarks.save() {
+                self.push_log(format!("북마크 저장 실패: {e}"));
+            } else {
+                self.push_log(format!("북마크 삭제: {url}"));
+            }
+        } else if self.bookmarks.is_full() {
+            self.push_log(format!(
+                "북마크가 가득 찼습니다 (최대 {}개)",
+                bookmarks::MAX_BOOKMARKS
+            ));
+        } else {
+            let title = if self.title.trim().is_empty() || self.title == APP_NAME {
+                url.clone()
+            } else {
+                self.title.clone()
+            };
+            self.bookmarks.add(&title, &url);
+            if let Err(e) = self.bookmarks.save() {
+                self.push_log(format!("북마크 저장 실패: {e}"));
+            } else {
+                self.push_log(format!("북마크 추가: {title} ({url})"));
+            }
+        }
+    }
+
+    /// 방문 기록을 지우고 파일에도 반영한다.
+    fn clear_history(&mut self) {
+        self.history.clear();
+        if let Err(e) = self.history.save() {
+            self.push_log(format!("방문 기록 저장 실패: {e}"));
+        } else {
+            self.push_log("방문 기록 지움");
+        }
+        self.suggestions.clear();
+        self.suggest_index = None;
+        self.suggest_for.clear();
+    }
+
+    /// 주소창 입력에 맞는 자동완성 후보(방문 기록, 북마크)를 다시 만든다.
+    fn update_suggestions(&mut self) {
+        let query = self.addr.trim().to_string();
+        if !self.addr_focused || query.is_empty() {
+            self.suggestions.clear();
+            self.suggest_index = None;
+            self.suggest_for.clear();
+            return;
+        }
+        if query != self.suggest_for {
+            self.suggest_for = query.clone();
+            self.suggest_index = None;
+        }
+        let mut list: Vec<(String, String)> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for visit in self.history.suggest(&query, 6) {
+            if !seen.insert(visit.url.clone()) {
+                continue;
+            }
+            let label = if visit.title.trim().is_empty() {
+                visit.url.clone()
+            } else {
+                format!("{} — {}", visit.title, visit.url)
+            };
+            list.push((visit.url.clone(), label));
+        }
+        for mark in self.bookmarks.search(&query) {
+            if list.len() >= 8 {
+                break;
+            }
+            if !seen.insert(mark.url.clone()) {
+                continue;
+            }
+            let label = if mark.title.trim().is_empty() {
+                mark.url.clone()
+            } else {
+                format!("★ {} — {}", mark.title, mark.url)
+            };
+            list.push((mark.url.clone(), label));
+        }
+        list.truncate(8);
+        self.suggestions = list;
+        if self.suggest_index.is_some_and(|i| i >= self.suggestions.len()) {
+            self.suggest_index = None;
+        }
+    }
+
+    /// 자동완성 목록에서 고른 항목이나 입력한 글자로 이동한다.
+    fn go(&mut self) {
+        if let Some(index) = self.suggest_index {
+            if let Some((url, _)) = self.suggestions.get(index).cloned() {
+                self.navigate_to(&url);
+                return;
+            }
+        }
+        let input = self.addr.trim().to_string();
+        if input.is_empty() {
+            return;
+        }
+        let url = match omnibox::interpret(&input, self.search_engine) {
+            Interpretation::Url(url) => url,
+            Interpretation::Search(url) => url,
+        };
+        self.navigate_to(&url);
+    }
+
+    /// 주소로 이동하고 주소창·자동완성 목록을 정리한다.
+    fn navigate_to(&mut self, url: &str) {
+        let url = url.trim().to_string();
+        if url.is_empty() {
+            return;
+        }
+        self.addr = url.clone();
+        self.suggestions.clear();
+        self.suggest_index = None;
+        self.suggest_for.clear();
+        self.web_cmd(|v| v.navigate(&url));
+    }
+
+    /// 페이지 배율을 바꾸고 기록 패널에 남긴다.
+    fn set_zoom(&mut self, factor: f64) {
+        self.zoom = factor;
+        self.web_cmd(|v| v.set_zoom(factor));
+        self.push_log(format!("페이지 배율: {}", page_tools::zoom_label(factor)));
+    }
+
+    /// 찾기 입력줄을 열고 입력칸에 포커스를 준다.
+    fn open_find(&mut self) {
+        self.find_open = true;
+        self.find_focus = true;
+        // 웹뷰가 키보드 포커스를 가졌으면 부모 창으로 돌려야 찾기 입력을 받는다.
+        self.web_cmd(|v| v.focus_parent());
+    }
+
+    /// 찾기 입력줄을 닫고 페이지의 선택을 푼다.
+    fn close_find(&mut self, ctx: &egui::Context) {
+        self.find_open = false;
+        self.find_focus = false;
+        self.find_count = None;
+        self.find_found = false;
+        ctx.memory_mut(|m| m.surrender_focus(find_id()));
+        let js = page_tools::clear_find_script();
+        self.web_cmd(|v| v.eval(&js));
+        self.web_cmd(|v| v.focus());
+    }
+
+    /// 지금 찾기 글자로 페이지를 찾는다. forward=false면 이전 항목으로 간다.
+    fn run_find(&mut self, forward: bool) {
+        if self.find_query.is_empty() {
+            let js = page_tools::clear_find_script();
+            self.web_cmd(|v| v.eval(&js));
+            self.find_count = None;
+            self.find_found = false;
+            return;
+        }
+        let js = page_tools::find_script(&self.find_query, forward, false);
+        self.web_cmd(|v| v.eval(&js));
+    }
+
+    /// 툴바의 북마크 메뉴. 항목을 누르면 이동하고 ✕를 누르면 목록에서 뺀다.
+    fn bookmarks_menu(&mut self, ui: &mut egui::Ui) {
+        let mut open_url: Option<String> = None;
+        let mut remove_url: Option<String> = None;
+        ui.menu_button(format!("북마크 {}", self.bookmarks.list().len()), |ui| {
+            if self.bookmarks.list().is_empty() {
+                ui.add_enabled(false, egui::Button::new("북마크가 없습니다"));
+            }
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for mark in self.bookmarks.list() {
+                    let label: String = if mark.title.trim().is_empty() {
+                        mark.url.clone()
+                    } else {
+                        mark.title.clone()
+                    };
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(label.chars().take(48).collect::<String>())
+                            .on_hover_text(&mark.url)
+                            .clicked()
+                        {
+                            open_url = Some(mark.url.clone());
+                            ui.close_menu();
+                        }
+                        if ui.button("✕").on_hover_text("북마크에서 뺍니다").clicked() {
+                            remove_url = Some(mark.url.clone());
+                            ui.close_menu();
+                        }
+                    });
+                }
+            });
+        });
+        if let Some(url) = remove_url {
+            self.bookmarks.remove(&url);
+            if let Err(e) = self.bookmarks.save() {
+                self.push_log(format!("북마크 저장 실패: {e}"));
+            } else {
+                self.push_log(format!("북마크 삭제: {url}"));
+            }
+        }
+        if let Some(url) = open_url {
+            self.navigate_to(&url);
+        }
+    }
+
+    /// 툴바의 방문 기록 메뉴. 최근 방문을 보여 주고 기록을 지울 수 있다.
+    fn history_menu(&mut self, ui: &mut egui::Ui) {
+        let mut open_url: Option<String> = None;
+        let mut clear = false;
+        let count = self.history.entries().len();
+        ui.menu_button(format!("기록 {count}"), |ui| {
+            if ui.button("기록 지우기").clicked() {
+                clear = true;
+                ui.close_menu();
+            }
+            ui.separator();
+            if self.history.entries().is_empty() {
+                ui.add_enabled(false, egui::Button::new("방문 기록이 없습니다"));
+            }
+            let recent: Vec<history::Visit> =
+                self.history.entries().iter().rev().take(30).cloned().collect();
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for visit in &recent {
+                    let label = if visit.title.trim().is_empty() {
+                        visit.url.clone()
+                    } else {
+                        format!("{} — {}", visit.title, visit.url)
+                    };
+                    if ui
+                        .button(label.chars().take(72).collect::<String>())
+                        .on_hover_text(&visit.url)
+                        .clicked()
+                    {
+                        open_url = Some(visit.url.clone());
+                        ui.close_menu();
+                    }
+                }
+            });
+        });
+        if clear {
+            self.clear_history();
+        }
+        if let Some(url) = open_url {
+            self.navigate_to(&url);
+        }
+    }
+
+    /// 툴바의 '이 사이트' 메뉴. 지금 등록 도메인에만 적용되는 규칙을 바꾼다.
+    fn site_menu(&mut self, ui: &mut egui::Ui) {
+        let Some(host) = self.current_host() else {
+            return;
+        };
+        let domain = dns::registrable_domain(&host);
+        if domain.is_empty() {
+            return;
+        }
+        let has_rule = self.sites.rule_for_host(&host).is_some();
+        let overlays_on = self.effective_remove_overlays(&host);
+        let popup_now = self.effective_popup_policy(&host);
+        let autoplay_mode = self.effective_autoplay_mode(&host);
+        let mut toggle_overlays = false;
+        let mut toggle_autoplay = false;
+        let mut set_popup: Option<Option<&'static str>> = None;
+        let mut reset = false;
+        ui.menu_button("이 사이트", |ui| {
+            ui.label(egui::RichText::new(&domain).strong());
+            ui.separator();
+            let mut overlays = overlays_on;
+            if ui
+                .checkbox(&mut overlays, "가림막·레이어 광고 제거")
+                .on_hover_text("이 사이트에만 적용합니다.")
+                .changed()
+            {
+                toggle_overlays = true;
+                ui.close_menu();
+            }
+            let mut auto_blocked = autoplay_mode == 2;
+            if ui
+                .checkbox(&mut auto_blocked, "자동재생 차단")
+                .on_hover_text("이 사이트에서 영상이 저절로 재생되지 않게 합니다.")
+                .changed()
+            {
+                toggle_autoplay = true;
+                ui.close_menu();
+            }
+            ui.menu_button(format!("팝업: {}", popup_policy_label(popup_now)), |ui| {
+                if ui.button("전역 설정 따름").clicked() {
+                    set_popup = Some(None);
+                    ui.close_menu();
+                }
+                for p in [
+                    PopupPolicy::Background,
+                    PopupPolicy::FakeOpen,
+                    PopupPolicy::Block,
+                    PopupPolicy::SameView,
+                ] {
+                    if ui.button(popup_policy_label(p)).clicked() {
+                        set_popup = Some(Some(popup_policy_key(p)));
+                        ui.close_menu();
+                    }
+                }
+            });
+            ui.separator();
+            if ui
+                .add_enabled(has_rule, egui::Button::new("이 사이트 설정 지우기"))
+                .clicked()
+            {
+                reset = true;
+                ui.close_menu();
+            }
+        });
+        if reset {
+            self.sites.remove(&domain);
+            let note = format!("사이트별 설정 지움: {domain}");
+            self.commit_site_settings(note);
+        } else if toggle_overlays {
+            let next = !overlays_on;
+            self.sites.set(&domain, |rule| rule.remove_overlays = Some(next));
+            let note = format!("사이트별 설정: {domain} 가림막 {}", onoff(next));
+            self.commit_site_settings(note);
+        } else if toggle_autoplay {
+            let next = autoplay_mode != 2;
+            self.sites.set(&domain, |rule| rule.autoplay = Some(next));
+            let note = format!(
+                "사이트별 설정: {domain} 자동재생 {}",
+                if next { "허용" } else { "차단" }
+            );
+            self.commit_site_settings(note);
+        } else if let Some(popup) = set_popup {
+            self.sites.set(&domain, |rule| {
+                rule.popup_policy = popup.map(str::to_string);
+            });
+            let label = popup
+                .and_then(parse_popup_policy)
+                .map(popup_policy_label)
+                .unwrap_or("전역 설정 따름");
+            let note = format!("사이트별 설정: {domain} 팝업 {label}");
+            self.commit_site_settings(note);
+        }
+    }
+
+    /// 툴바의 다운로드 메뉴. 받는 중·받은 파일을 보여 주고 탐색기에서 폴더를 연다.
+    fn downloads_menu(&mut self, ui: &mut egui::Ui) {
+        let active = self
+            .downloads
+            .items()
+            .iter()
+            .filter(|item| item.state == downloads::DlState::Started)
+            .count();
+        let mut open_path: Option<PathBuf> = None;
+        let mut clear_finished = false;
+        ui.menu_button(format!("다운로드 {active}"), |ui| {
+            if ui.button("완료 항목 지우기").clicked() {
+                clear_finished = true;
+                ui.close_menu();
+            }
+            ui.separator();
+            if self.downloads.items().is_empty() {
+                ui.add_enabled(false, egui::Button::new("다운로드가 없습니다"));
+            }
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for item in self.downloads.items().iter().rev() {
+                    let state = match item.state {
+                        downloads::DlState::Started => "받는 중",
+                        downloads::DlState::Completed => "완료",
+                        downloads::DlState::Failed => "실패",
+                    };
+                    let name = downloads::display_name(&item.path);
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{name} ({state})"))
+                            .on_hover_text(item.url.as_str());
+                        if ui.button("폴더 열기").clicked() {
+                            open_path = Some(item.path.clone());
+                            ui.close_menu();
+                        }
+                    });
+                }
+            });
+        });
+        if clear_finished {
+            self.downloads.clear_finished();
+        }
+        if let Some(path) = open_path {
+            let (program, args) = downloads::open_folder_command(&path);
+            if let Err(e) = std::process::Command::new(&program).args(&args).spawn() {
+                self.push_log(format!("다운로드 폴더를 열지 못했습니다: {e}"));
             }
         }
     }
@@ -791,12 +1444,29 @@ impl App {
             Shortcut::Forward => self.web_cmd(|v| v.go_forward()),
             Shortcut::Reload => self.web_cmd(|v| v.reload()),
             Shortcut::Escape => {
-                if self.addr_focused {
+                if self.find_open {
+                    // 찾기 입력줄이 열려 있으면 찾기를 닫고 페이지로 포커스를 준다.
+                    self.close_find(ctx);
+                } else if self.addr_focused {
                     // 입력 중인 글자를 버리고(release가 현재 페이지 주소로 되돌린다) 웹뷰로 포커스를 준다.
                     self.release_address_focus(ctx);
                     self.web_cmd(|v| v.focus());
                 }
             }
+            Shortcut::ZoomIn => {
+                let next = page_tools::zoom_in(self.zoom);
+                self.set_zoom(next);
+            }
+            Shortcut::ZoomOut => {
+                let next = page_tools::zoom_out(self.zoom);
+                self.set_zoom(next);
+            }
+            Shortcut::ZoomReset => {
+                let next = page_tools::zoom_reset();
+                self.set_zoom(next);
+            }
+            Shortcut::ToggleBookmark => self.toggle_bookmark(),
+            Shortcut::Find => self.open_find(),
         }
     }
 
@@ -806,70 +1476,66 @@ impl App {
             return;
         };
         if let Err(e) = f(view) {
-            self.logs.push(format!("웹뷰 오류: {e}"));
+            self.push_log(format!("웹뷰 오류: {e}"));
         }
     }
 
     /// 진행 중인 페이지 로드를 멈춘다. 멈춘 결과는 기록 패널의 로드 완료 줄로 확인한다.
     fn stop_loading(&mut self) {
-        self.logs.push("페이지 불러오기 중지 요청".to_owned());
+        self.push_log("페이지 불러오기 중지 요청");
         self.web_cmd(|v| v.stop());
         self.loading = false;
     }
 
-    /// 주소창의 내용으로 이동한다. 스킴이 없으면 https://를 붙인다.
-    fn go(&mut self) {
-        let url = self.addr.trim().to_string();
-        if url.is_empty() {
-            return;
+    /// 지금 설정을 파일에 저장한다. 실패하면 기록 패널에 남긴다.
+    fn save_current_settings(&mut self) {
+        let settings = self.current_settings();
+        if let Err(e) = save_settings(&settings) {
+            self.push_log(format!("설정 저장 실패: {e}"));
         }
-        let url = if url.starts_with("http://") || url.starts_with("https://") {
-            url
-        } else {
-            format!("https://{url}")
-        };
-        self.addr = url.clone();
-        self.web_cmd(|v| v.navigate(&url));
     }
 
     /// 체크박스 값이 바뀌었을 때 기록 패널에 한 줄을 남기고 설정 파일에 저장한다.
     fn on_setting_changed(&mut self, name: &str, on: bool) {
-        self.logs.push(format!(
+        self.push_log(format!(
             "{name}: {}. 새 연결부터 적용되며, 이미 열린 연결은 그대로입니다.",
             onoff(on)
         ));
-        if let Err(e) = save_settings(&self.current_settings()) {
-            self.logs.push(format!("설정 저장 실패: {e}"));
-        }
+        self.save_current_settings();
     }
 
     /// 팝업 콤보가 바뀌었을 때 웹뷰 정책을 바꾸고 설정 파일에 저장한다.
     /// window.open을 감싼 스크립트는 페이지에 심겨 있으므로 다음 페이지 로드부터 새 정책을 쓴다.
     fn on_popup_policy_changed(&mut self) {
+        // 사이트 규칙이 있으면 그 사이트에는 규칙의 정책을 그대로 둔다.
+        let effective = self
+            .current_host()
+            .map(|h| self.effective_popup_policy(&h))
+            .unwrap_or(self.popup_policy);
         if let Some(view) = &self.view {
-            view.set_popup_policy(self.popup_policy);
+            view.set_popup_policy(effective);
         }
-        self.logs.push(format!(
+        self.push_log(format!(
             "팝업 설정: {}. 다음 페이지 로드부터 적용됩니다.",
             popup_policy_label(self.popup_policy)
         ));
-        if let Err(e) = save_settings(&self.current_settings()) {
-            self.logs.push(format!("설정 저장 실패: {e}"));
-        }
+        self.save_current_settings();
     }
 
     /// 가림막·레이어 광고 제거 체크박스가 바뀌었을 때 모든 프레임에 바로 반영하고 설정 파일에 저장한다.
     fn on_remove_overlays_changed(&mut self) {
+        let effective = self
+            .current_host()
+            .map(|h| self.effective_remove_overlays(&h))
+            .unwrap_or(self.remove_overlays);
         if let Some(view) = &self.view {
-            view.set_remove_overlays(self.remove_overlays);
+            view.set_remove_overlays(effective);
         }
-        self.logs.push(format!(
+        self.push_log(format!(
             "가림막·레이어 광고 제거: {}. 지금 페이지부터 바로 적용됩니다.",
             onoff(self.remove_overlays)
         ));
-        if let Err(e) = save_settings(&self.current_settings()) {
-            self.logs.push(format!("설정 저장 실패: {e}"));
-        }
+        self.save_current_settings();
     }
 
     /// 지금 값을 설정 항목으로 모은다.
@@ -881,6 +1547,7 @@ impl App {
             popup_policy: self.popup_policy,
             block_ads: self.settings.block_ads.load(Ordering::Relaxed),
             remove_overlays: self.remove_overlays,
+            search_engine: self.search_engine,
             window: self.window,
         }
     }
@@ -907,17 +1574,13 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.drain_logs();
-        // egui에 포커스가 있을 때의 단축키. 웹뷰에 포커스가 있을 때는 drain_ui_events가 처리한다.
+        // egui에 포커스가 있을 때의 단축키. 웹뷰에 포커스가 있을 때는 엔진 이벤트의 UiEvent가 처리한다.
         if let Some(sc) = ctx.input(egui_shortcut) {
             self.apply_shortcut(ctx, sc);
         }
-        // 차단 기록을 먼저 받은 뒤 주소 변경을 처리해야, 같은 프레임에서 이전 페이지의 기록이 비워진다.
-        self.drain_blocked_popups();
-        self.drain_background_popups();
-        self.drain_overlay_removals();
-        self.drain_web_events(ctx);
-        self.drain_video_status();
-        self.drain_ui_events(ctx);
+        // 웹뷰 사건을 발생 순서대로 처리한다. 로드 시작·주소 변경 때 이전 페이지 상태를 비운다.
+        self.drain_engine_events(ctx);
+        self.update_suggestions();
 
         // 전체 화면이 아닐 때의 창 크기를 기억해 두었다가 종료할 때 저장한다.
         if !self.fullscreen {
@@ -984,11 +1647,28 @@ impl eframe::App for App {
                     if ui.button("■").clicked() {
                         self.stop_loading();
                     }
+                    let marked = self.bookmarks.contains(&self.current_url);
+                    let star = if marked { "★" } else { "☆" };
+                    if ui
+                        .button(star)
+                        .on_hover_text(if marked {
+                            "현재 페이지를 북마크에서 뺍니다 (Ctrl+D)"
+                        } else {
+                            "현재 페이지를 북마크에 넣습니다 (Ctrl+D)"
+                        })
+                        .clicked()
+                    {
+                        self.toggle_bookmark();
+                    }
                     ui.separator();
                     if self.loading {
                         ui.spinner();
                     }
                     ui.label(egui::RichText::new(&self.title).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(format!("배율 {}", page_tools::zoom_label(self.zoom)))
+                            .on_hover_text("Ctrl+= 확대, Ctrl+- 축소, Ctrl+0 원래 크기");
+                    });
                 });
                 ui.horizontal(|ui| {
                     // 포커스와 전체 선택은 TextEdit를 그리기 전에 적용해야 같은 프레임에 보인다.
@@ -1011,10 +1691,31 @@ impl eframe::App for App {
                     let edit = ui.add(
                         egui::TextEdit::singleline(&mut self.addr)
                             .id(addr_id())
-                            .hint_text("주소를 입력하세요 (예: https://example.com)")
+                            .hint_text("주소 또는 검색어를 입력하세요")
                             .desired_width(ui.available_width() - 70.0),
                     );
                     self.addr_focused = edit.has_focus();
+                    if edit.has_focus() && !self.suggestions.is_empty() {
+                        let (down, up) = ui.input(|i| {
+                            (
+                                i.key_pressed(egui::Key::ArrowDown),
+                                i.key_pressed(egui::Key::ArrowUp),
+                            )
+                        });
+                        let len = self.suggestions.len();
+                        if down {
+                            self.suggest_index = Some(match self.suggest_index {
+                                Some(i) => (i + 1) % len,
+                                None => 0,
+                            });
+                        }
+                        if up {
+                            self.suggest_index = Some(match self.suggest_index {
+                                Some(0) | None => len - 1,
+                                Some(i) => i - 1,
+                            });
+                        }
+                    }
                     if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         self.go();
                     }
@@ -1022,7 +1723,85 @@ impl eframe::App for App {
                         self.go();
                     }
                 });
-                ui.horizontal(|ui| {
+                if self.addr_focused && !self.suggestions.is_empty() {
+                    let mut chosen: Option<String> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for (i, (url, label)) in self.suggestions.iter().enumerate() {
+                            let selected = self.suggest_index == Some(i);
+                            let text = if selected {
+                                format!("▶ {label}")
+                            } else {
+                                label.clone()
+                            };
+                            if ui.selectable_label(selected, text).on_hover_text(url).clicked() {
+                                chosen = Some(url.clone());
+                            }
+                        }
+                    });
+                    if let Some(url) = chosen {
+                        self.navigate_to(&url);
+                        ui.ctx().memory_mut(|m| m.surrender_focus(addr_id()));
+                        self.addr_focused = false;
+                        self.web_cmd(|v| v.focus());
+                    }
+                }
+                if self.find_open {
+                    ui.horizontal(|ui| {
+                        ui.label("찾기:");
+                        if self.find_focus {
+                            ui.ctx().memory_mut(|m| m.request_focus(find_id()));
+                            self.find_focus = false;
+                        }
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut self.find_query)
+                                .id(find_id())
+                                .hint_text("페이지에서 찾을 글자")
+                                .desired_width(220.0),
+                        );
+                        if edit.changed() {
+                            self.run_find(true);
+                        }
+                        let (enter, shift) = ui.input(|i| {
+                            (i.key_pressed(egui::Key::Enter), i.modifiers.shift)
+                        });
+                        if enter && (edit.has_focus() || edit.lost_focus()) && self.find_open {
+                            self.run_find(!shift);
+                            // Enter로 입력칸 포커스가 풀리면 다시 주어 연속 검색을 이어 간다.
+                            ui.ctx().memory_mut(|m| m.request_focus(find_id()));
+                        }
+                        if ui
+                            .button("▲")
+                            .on_hover_text("이전 항목 (Shift+Enter)")
+                            .clicked()
+                        {
+                            self.run_find(false);
+                        }
+                        if ui
+                            .button("▼")
+                            .on_hover_text("다음 항목 (Enter)")
+                            .clicked()
+                        {
+                            self.run_find(true);
+                        }
+                        let status = match self.find_count {
+                            Some(0) => "일치 없음".to_string(),
+                            Some(n) if self.find_found => format!("일치 {n}건"),
+                            Some(n) => format!("일치 {n}건 (아래쪽 없음)"),
+                            None => String::new(),
+                        };
+                        if !status.is_empty() {
+                            ui.label(status);
+                        }
+                        if ui
+                            .button("닫기")
+                            .on_hover_text("찾기 닫기 (Esc)")
+                            .clicked()
+                        {
+                            self.close_find(ui.ctx());
+                        }
+                    });
+                }
+                ui.horizontal_wrapped(|ui| {
                     let mut split = self.settings.split_sni.load(Ordering::Relaxed);
                     let r = ui
                         .checkbox(&mut split, "SNI 쪼개기")
@@ -1126,6 +1905,30 @@ impl eframe::App for App {
                             self.block_domain(&host);
                         }
                     }
+                    ui.separator();
+                    ui.label("검색:");
+                    let mut engine = self.search_engine;
+                    egui::ComboBox::from_id_salt("search_engine")
+                        .selected_text(engine.label())
+                        .show_ui(ui, |ui| {
+                            for e in SearchEngine::ALL {
+                                ui.selectable_value(&mut engine, e, e.label());
+                            }
+                        })
+                        .response
+                        .on_hover_text("주소로 보이지 않는 글을 검색할 때 쓰는 엔진입니다. settings.json의 search_engine에 저장됩니다.");
+                    if engine != self.search_engine {
+                        self.search_engine = engine;
+                        self.push_log(format!(
+                            "검색 엔진: {}. 주소창 검색에 사용합니다.",
+                            engine.label()
+                        ));
+                        self.save_current_settings();
+                    }
+                    self.bookmarks_menu(ui);
+                    self.history_menu(ui);
+                    self.site_menu(ui);
+                    self.downloads_menu(ui);
                 });
                 ui.add_space(4.0);
             });
@@ -1143,6 +1946,18 @@ impl eframe::App for App {
                     if ui.button(toggle).clicked() {
                         self.log_open = !self.log_open;
                     }
+                    let stats = proxy::stats();
+                    ui.separator();
+                    ui.label(format!(
+                        "연결 {} · 활성 {} · ↑{} ↓{} · 차단 {} · 실패 {}",
+                        stats.connections,
+                        stats.active,
+                        downloads::human_size(stats.bytes_up),
+                        downloads::human_size(stats.bytes_down),
+                        stats.blocked,
+                        stats.failures
+                    ))
+                    .on_hover_text("프록시 연결 통계입니다. 활성은 지금 처리 중인 연결 수이고 나머지는 시작 뒤 누적값입니다.");
                 });
                 if self.log_open {
                     egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
@@ -1180,7 +1995,7 @@ impl eframe::App for App {
                 }
                 if let Some(view) = &self.view {
                     if let Err(e) = view.set_rect(rect, ppp) {
-                        self.logs.push(format!("웹뷰 위치 오류: {e}"));
+                        self.push_log(format!("웹뷰 위치 오류: {e}"));
                     }
                 }
                 if let Some(err) = &self.view_error {
@@ -1456,15 +2271,48 @@ mod tests {
             popup_policy: PopupPolicy::Block,
             block_ads: true,
             remove_overlays: false,
+            search_engine: SearchEngine::DuckDuckGo,
             window: [900.5, 640.0],
         };
         let text = format_settings(&s);
         assert!(text.contains("\"popup_policy\": \"block\""));
         assert!(text.contains("\"block_ads\": true"));
         assert!(text.contains("\"remove_overlays\": false"));
+        assert!(text.contains("\"search_engine\": \"duckduckgo\""));
         // 예전 bool 키는 더 이상 쓰지 않는다.
         assert!(!text.contains("popup_block"));
         assert_eq!(parse_settings(&text), s);
+    }
+
+    #[test]
+    fn search_engine_defaults_to_google_and_round_trips() {
+        assert_eq!(Settings::default().search_engine, SearchEngine::Google);
+        assert_eq!(parse_settings("").search_engine, SearchEngine::Google);
+        assert!(format_settings(&Settings::default()).contains("\"search_engine\": \"google\""));
+        for (key, engine) in [
+            ("duckduckgo", SearchEngine::DuckDuckGo),
+            ("bing", SearchEngine::Bing),
+            ("naver", SearchEngine::Naver),
+            ("google", SearchEngine::Google),
+        ] {
+            let text = format!("{{\"search_engine\": \"{key}\"}}");
+            assert_eq!(parse_settings(&text).search_engine, engine);
+        }
+        // 모르는 값은 기본값 Google이다.
+        assert_eq!(
+            parse_settings("{\"search_engine\": \"wat\"}").search_engine,
+            SearchEngine::Google
+        );
+    }
+
+    #[test]
+    fn url_host_reads_http_hosts_only() {
+        assert_eq!(url_host("https://Example.COM:8443/a?b#c"), Some("example.com".to_string()));
+        assert_eq!(url_host("http://user:pw@sub.example.org/x"), Some("sub.example.org".to_string()));
+        assert_eq!(url_host("https://example.com."), Some("example.com".to_string()));
+        assert_eq!(url_host("file:///C:/x.html"), None);
+        assert_eq!(url_host("about:blank"), None);
+        assert_eq!(url_host("https:///nohost"), None);
     }
 
     #[test]

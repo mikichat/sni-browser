@@ -262,11 +262,9 @@ fn send_first_flight(
 }
 
 fn finish_handshake(conn: &mut ClientConnection, stream: &mut TcpStream) -> Result<(), String> {
-    for _ in 0..8 {
-        if !conn.is_handshaking() {
-            flush_tls(conn, stream)?;
-            return Ok(());
-        }
+    // 읽기 횟수 제한 없이 핸드셰이크가 끝날 때까지 반복한다. 소켓의 읽기 제한 시간이 지나면
+    // read_tls가 오류를 돌려주므로 무한 대기하지 않는다.
+    while conn.is_handshaking() {
         let n = conn
             .read_tls(stream)
             .map_err(|e| format!("TLS 읽기 실패: {e}"))?;
@@ -277,9 +275,7 @@ fn finish_handshake(conn: &mut ClientConnection, stream: &mut TcpStream) -> Resu
             .map_err(|e| format!("TLS 처리 실패: {e}"))?;
         flush_tls(conn, stream)?;
     }
-    if conn.is_handshaking() {
-        return Err("핸드셰이크가 끝나지 않았습니다".into());
-    }
+    flush_tls(conn, stream)?;
     Ok(())
 }
 
@@ -487,25 +483,6 @@ pub fn http_plain(ip: Ipv4Addr, port: u16, request: &[u8]) -> Result<Vec<u8>, St
     let mut raw = Vec::new();
     let _ = stream.read_to_end(&mut raw);
     Ok(raw)
-}
-
-/// DNS over HTTPS: POSTs the wire-format query to DOH_SERVERS in order and
-/// returns the first answer. Every failed server is logged.
-pub fn doh_query(cfg: &Arc<ClientConfig>, query: &[u8], logs: &mut Vec<String>) -> Result<Vec<u8>, String> {
-    let mut failures = Vec::new();
-    for ip in DOH_SERVERS {
-        match doh_query_at(cfg, ip, query, logs) {
-            Ok(answer) => {
-                logs.push(format!("DoH {ip} 응답: {}바이트", answer.len()));
-                return Ok(answer);
-            }
-            Err(e) => {
-                logs.push(format!("DoH {ip} 실패: {e}"));
-                failures.push(format!("{ip} {e}"));
-            }
-        }
-    }
-    Err(format!("모든 DoH 서버 실패 — {}", failures.join(" / ")))
 }
 
 /// DoH 연결 풀의 최대 크기. 쉬고 있는 연결을 이만큼만 둔다.
@@ -1064,7 +1041,7 @@ mod tests {
         for host in hosts {
             let q = doh::build_query(0x4321, host);
             let mut logs = Vec::new();
-            let answer = doh_query(&cfg, &q, &mut logs).unwrap_or_else(|e| panic!("{host}: {e}\n{logs:?}"));
+            let answer = doh_query_at(&cfg, DOH_SERVERS[0], &q, &mut logs).unwrap_or_else(|e| panic!("{host}: {e}\n{logs:?}"));
             let addrs = doh::parse_answers(&answer, 0x4321).unwrap_or_else(|e| panic!("{host}: {e}"));
             assert!(!addrs.is_empty(), "{host}: A 레코드가 없습니다");
             println!("{host}: {logs:?}");

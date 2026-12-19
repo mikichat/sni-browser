@@ -46,10 +46,10 @@ pub fn is_valid_popup_policy(value: &str) -> bool {
     matches!(value, "background" | "fake" | "block" | "same")
 }
 
-/// 설정 파일 기본 경로(`%APPDATA%\SNI Browser\site_settings.json`)다. `APPDATA`가 없으면 None이다.
+/// 설정 파일 기본 경로(`%APPDATA%\SNI Browser\sites.json`)다. `APPDATA`가 없으면 None이다.
 pub fn default_path() -> Option<PathBuf> {
     std::env::var_os("APPDATA")
-        .map(|appdata| Path::new(&appdata).join("SNI Browser").join("site_settings.json"))
+        .map(|appdata| Path::new(&appdata).join("SNI Browser").join("sites.json"))
 }
 
 /// 도메인을 비교용 형태로 바꾼다. 앞뒤 공백, 점, 대괄호를 떼고 소문자로 만든다.

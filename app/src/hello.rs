@@ -56,7 +56,8 @@ pub fn find_sni(buf: &[u8]) -> Option<(usize, usize)> {
             let name_type = buf[p + 2];
             let name_len = u16::from_be_bytes([buf[p + 3], buf[p + 4]]) as usize;
             let start = p + 5;
-            if name_type == 0 && name_len > 0 && start + name_len <= buf.len() {
+            // 이름 길이가 SNI 확장 데이터(elen바이트) 안에 들어와야 한다. 확장 경계를 넘어 뒤 확장의 바이트를 이름으로 읽지 않는다.
+            if name_type == 0 && name_len > 0 && 5 + name_len <= elen && start + name_len <= buf.len() {
                 return Some((start, name_len));
             }
             return None;
@@ -246,7 +247,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "버그: SNI 확장 데이터보다 긴 이름 길이를 거부하지 않아 뒤 확장의 바이트를 이름으로 읽는다"]
     fn name_longer_than_its_extension_is_rejected() {
         // 확장 데이터는 8바이트뿐인데 이름 길이를 20이라고 적었다. 뒤 패딩 확장까지 이름으로 읽히면 버그다.
         let mut data = vec![0x00, 0x08, 0x00, 0x00, 0x14];

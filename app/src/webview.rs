@@ -63,6 +63,35 @@ pub enum Shortcut {
     Reload,
     /// Esc: 주소창 편집 중이면 편집을 버린다.
     Escape,
+    /// Ctrl+=: 페이지를 한 단계 확대한다.
+    ZoomIn,
+    /// Ctrl+-: 페이지를 한 단계 축소한다.
+    ZoomOut,
+    /// Ctrl+0: 페이지 배율을 원래대로 되돌린다.
+    ZoomReset,
+    /// Ctrl+D: 현재 페이지를 북마크에 넣는다.
+    ToggleBookmark,
+    /// Ctrl+F: 페이지 내 찾기 막대를 연다.
+    Find,
+}
+
+/// 웹뷰가 앱으로 보내는 모든 사건을 발생 순서대로 담는 이벤트. `BrowserView::poll_engine_events`로 받는다.
+/// 웹 이벤트와 차단·배경 팝업·영상·가림막·다운로드·찾기 보고가 한 채널에 같은 순서로 들어와,
+/// 같은 주소를 다시 불러올 때 이전 페이지의 보고가 새 페이지 상태를 더럽히지 않는다.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EngineEvent {
+    Web(WebEvent),
+    Ui(UiEvent),
+    Blocked(String),
+    Background(BackgroundPopupEvent),
+    Video(VideoStatus),
+    Overlay(OverlayRemoval),
+    /// 페이지 내 찾기 보고. query, 찾았는지, 일치 수.
+    Find { query: String, found: bool, count: u32 },
+    /// 다운로드 시작. path는 저장하기로 정한 경로다.
+    DownloadStarted { url: String, path: PathBuf },
+    /// 다운로드 끝. success가 false면 실패 또는 취소다.
+    DownloadFinished { url: String, path: Option<PathBuf>, success: bool },
 }
 
 /// 새 창 요청(window.open, target=_blank)을 어떻게 처리할지. 기본값은 Block이다.
@@ -148,6 +177,12 @@ pub struct BrowserView {
     background_events: Receiver<BackgroundPopupEvent>,
     // 이벤트가 오면 다시 그리도록 등록하는 egui Context. set_repaint_context로 넣는다.
     repaint: Arc<OnceLock<egui::Context>>,
+    // 모든 사건을 발생 순서대로 받는 채널. poll_engine_events가 쓴다.
+    ordered: Receiver<EngineEvent>,
+    // 순서 채널의 송신단. 만료된 숨긴 팝업의 닫힘 사건을 넣을 때 쓴다.
+    ordered_tx: Sender<EngineEvent>,
+    // 사이트별 자동재생 설정. 0=전역(허용), 1=허용, 2=차단.
+    site_autoplay: Arc<AtomicU8>,
 }
 
 impl BrowserView {
@@ -206,9 +241,11 @@ impl BrowserView {
         let (video_tx, video_status) = channel::<VideoStatus>();
         let (overlay_tx, overlay_removals) = channel::<OverlayRemoval>();
         let (background_tx, background_events) = channel::<BackgroundPopupEvent>();
+        let (ordered_tx, ordered) = channel::<EngineEvent>();
         let hidden_popups = Rc::new(RefCell::new(HiddenPopups::default()));
         let popup_policy = Arc::new(AtomicU8::new(initial_policy as u8));
         let remove_overlays_flag = Arc::new(AtomicBool::new(remove_overlays));
+        let site_autoplay = Arc::new(AtomicU8::new(0));
         let repaint: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
         // 새 창 요청 핸들러 안에서도 자식 웹뷰를 만들 수 있게 부모 창 핸들을 복사해 둔다.
         let hidden_parent = ParentHandle(
@@ -231,12 +268,14 @@ impl BrowserView {
         let notify = {
             let wake = wake.clone();
             let sent = sent.clone();
+            let ordered_tx = ordered_tx.clone();
             move |event: WebEvent| {
                 let Some(event) = dedupe(&mut sent.borrow_mut(), event) else {
                     return;
                 };
-                // 수신 측이 이미 사라졌다면 이벤트를 버린다.
-                let _ = event_tx.send(event);
+                // 수신 측이 이미 사라졌다면 이벤트를 버린다. 순서 채널에도 같은 사건을 넣는다.
+                let _ = event_tx.send(event.clone());
+                let _ = ordered_tx.send(EngineEvent::Web(event));
                 wake();
             }
         };
@@ -265,6 +304,7 @@ impl BrowserView {
                 let wake = wake.clone();
                 let blocked_tx = blocked_tx.clone();
                 let overlay_tx = overlay_tx.clone();
+                let ordered_tx = ordered_tx.clone();
                 move |request| {
                     let body = request.body();
                     // 주소·제목 메시지는 웹 이벤트로, 단축키·포커스·전체 화면은 조작 이벤트로 보낸다.
@@ -272,43 +312,66 @@ impl BrowserView {
                     if let Some(event) = parse_ipc_message(body) {
                         notify(event);
                     } else if let Some(event) = parse_ui_message(body) {
-                        // 수신 측이 이미 사라졌다면 이벤트를 버린다.
+                        // 수신 측이 이미 사라졌다면 이벤트를 버린다. 순서 채널에도 같은 사건을 넣는다.
                         let _ = ui_tx.send(event);
+                        let _ = ordered_tx.send(EngineEvent::Ui(event));
                         wake();
                     } else if let Some(label) = parse_popup_message(body) {
-                        let _ = blocked_tx.send(label);
+                        let _ = blocked_tx.send(label.clone());
+                        let _ = ordered_tx.send(EngineEvent::Blocked(label));
                         wake();
                     } else if let Some(status) = parse_video_message(body) {
-                        let _ = video_tx.send(status);
+                        let _ = video_tx.send(status.clone());
+                        let _ = ordered_tx.send(EngineEvent::Video(status));
                         wake();
                     } else if let Some(removal) = parse_overlay_message(body) {
-                        let _ = overlay_tx.send(removal);
+                        let _ = overlay_tx.send(removal.clone());
+                        let _ = ordered_tx.send(EngineEvent::Overlay(removal));
+                        wake();
+                    } else if let Some((query, found, count)) = parse_find_message(body) {
+                        let _ = ordered_tx.send(EngineEvent::Find { query, found, count });
                         wake();
                     }
                 }
             })
-            .with_download_started_handler(|_url, path| {
-                // 사용자 Downloads 폴더로 저장한다. 폴더를 못 찾으면 WebView2 기본 경로를 쓴다.
-                let target = downloads_dir()
-                    .and_then(|dir| download_target(&dir, path.as_path(), |p| p.exists()));
-                if let Some(target) = target {
-                    eprintln!("다운로드 저장 경로: {}", target.display());
-                    *path = target;
+            .with_download_started_handler({
+                let ordered_tx = ordered_tx.clone();
+                let wake = wake.clone();
+                move |url, path| {
+                    // 사용자 Downloads 폴더로 저장한다. 폴더를 못 찾으면 WebView2 기본 경로를 쓴다.
+                    let target = downloads_dir()
+                        .and_then(|dir| download_target(&dir, path.as_path(), |p| p.exists()));
+                    if let Some(target) = target {
+                        eprintln!("다운로드 저장 경로: {}", target.display());
+                        *path = target;
+                    }
+                    let _ = ordered_tx.send(EngineEvent::DownloadStarted { url, path: path.clone() });
+                    wake();
+                    true
                 }
-                true
+            })
+            .with_download_completed_handler({
+                let ordered_tx = ordered_tx.clone();
+                let wake = wake.clone();
+                move |url, path, success| {
+                    let _ = ordered_tx.send(EngineEvent::DownloadFinished { url, path, success });
+                    wake();
+                }
             })
             .with_new_window_req_handler({
                 let wake = wake.clone();
                 let popup_policy = popup_policy.clone();
                 let hidden_popups = hidden_popups.clone();
                 let background_tx = background_tx.clone();
+                let ordered_tx = ordered_tx.clone();
                 let repaint = repaint.clone();
                 move |new_url, features| {
                     // 새 창은 만들지 않는다. SameView면 poll_events가 같은 웹뷰에서 열고, Block이면 차단 목록에 남긴다.
                     let policy = PopupPolicy::from_u8(popup_policy.load(Ordering::Relaxed));
                     match decide_popup(policy, &new_url) {
                         PopupAction::Block(label) => {
-                            let _ = blocked_tx.send(label);
+                            let _ = blocked_tx.send(label.clone());
+                            let _ = ordered_tx.send(EngineEvent::Blocked(label));
                             wake();
                             NewWindowResponse::Deny
                         }
@@ -346,7 +409,8 @@ impl BrowserView {
                                         .borrow_mut()
                                         .add(url, view, Instant::now());
                                     for event in events {
-                                        let _ = background_tx.send(event);
+                                        let _ = background_tx.send(event.clone());
+                                        let _ = ordered_tx.send(EngineEvent::Background(event));
                                     }
                                     if let Some(ctx) = repaint.get() {
                                         ctx.request_repaint_after(HIDDEN_POPUP_TTL);
@@ -356,7 +420,9 @@ impl BrowserView {
                                 }
                                 Err(e) => {
                                     eprintln!("뒤에서 열 팝업 웹뷰 생성 실패: {e}");
-                                    let _ = blocked_tx.send(blocked_label(&url));
+                                    let label = blocked_label(&url);
+                                    let _ = blocked_tx.send(label.clone());
+                                    let _ = ordered_tx.send(EngineEvent::Blocked(label));
                                     wake();
                                     NewWindowResponse::Deny
                                 }
@@ -383,6 +449,9 @@ impl BrowserView {
             background_tx,
             background_events,
             repaint,
+            ordered,
+            ordered_tx,
+            site_autoplay,
         })
     }
 
@@ -461,6 +530,8 @@ impl BrowserView {
 
     /// 쌓인 이벤트를 모두 가져온다. 새 창 요청은 여기서 같은 웹뷰의 탐색으로 처리한다.
     /// 페이지 로드 이벤트가 있으면 지금 정책을 최상위 문서와 모든 프레임에 다시 심는다.
+    /// 앱 본체는 순서를 보장하는 `poll_engine_events`만 쓰고, 예제 호환을 위해 남긴다.
+    #[allow(dead_code)]
     pub fn poll_events(&self) -> Vec<WebEvent> {
         self.expire_hidden_popups();
         while let Ok(url) = self.pending_urls.try_recv() {
@@ -477,6 +548,62 @@ impl BrowserView {
             self.apply_remove_overlays_now();
         }
         events
+    }
+
+    /// 발생 순서대로 쌓인 모든 사건을 가져온다. 앱 본체가 이 하나만 부르면 된다.
+    /// 이전 채널들(`events`, `ui_events`, `blocked_urls`, `video_status`, `overlay_removals`, `background_events`)에
+    /// 남은 사본은 여기서 비워 메모리에 쌓이지 않게 한다. 같은 동작(같은 화면 열기, 숨긴 팝업 만료, 로드 때 정책 재적용)도 함께 한다.
+    pub fn poll_engine_events(&self) -> Vec<EngineEvent> {
+        self.expire_hidden_popups();
+        while let Ok(url) = self.pending_urls.try_recv() {
+            if let Err(e) = self.webview.load_url(&url) {
+                eprintln!("새 창 요청을 같은 웹뷰에서 여는 데 실패했다: {e}");
+            }
+        }
+        let events: Vec<EngineEvent> = self.ordered.try_iter().collect();
+        if events.iter().any(|e| {
+            matches!(
+                e,
+                EngineEvent::Web(WebEvent::LoadStarted | WebEvent::LoadFinished)
+            )
+        }) {
+            self.apply_popup_policy_now();
+            self.apply_remove_overlays_now();
+            self.apply_site_autoplay_now();
+        }
+        // 이전 채널에 쌓인 사본은 버린다. 같은 사건이 순서 채널에 이미 들어 있다.
+        let _ = self.events.try_iter().count();
+        let _ = self.ui_events.try_iter().count();
+        let _ = self.blocked_urls.try_iter().count();
+        let _ = self.video_status.try_iter().count();
+        let _ = self.overlay_removals.try_iter().count();
+        let _ = self.background_events.try_iter().count();
+        events
+    }
+
+    /// 페이지 배율을 바꾼다(1.0이 100%).
+    pub fn set_zoom(&self, factor: f64) -> Result<(), String> {
+        self.webview.zoom(factor).map_err(|e| e.to_string())
+    }
+
+    /// 페이지에서 JS를 실행한다. 찾기 스크립트처럼 결과를 IPC로 따로 받는 스크립트에 쓴다.
+    pub fn eval(&self, js: &str) -> Result<(), String> {
+        self.webview.evaluate_script(js).map_err(|e| e.to_string())
+    }
+
+    /// 사이트별 자동재생 설정을 바꾼다. 0=전역(허용), 1=허용, 2=차단.
+    /// 지금 문서와 모든 하위 프레임에 바로 알리고, 다음 페이지 로드 때도 다시 심는다.
+    pub fn set_site_autoplay(&self, mode: u8) {
+        let mode = if mode <= 2 { mode } else { 0 };
+        self.site_autoplay.store(mode, Ordering::Relaxed);
+        self.apply_site_autoplay_now();
+    }
+
+    /// 지금 사이트 자동재생 설정을 최상위 문서에 알린다. 초기화 스크립트가 하위 프레임 전체에 다시 알린다.
+    fn apply_site_autoplay_now(&self) {
+        let mode = self.site_autoplay.load(Ordering::Relaxed);
+        let js = format!("window.__sniSetSiteAutoplay && window.__sniSetSiteAutoplay({mode})");
+        let _ = self.webview.evaluate_script(&js);
     }
 
     /// 새 창 요청 처리 방식을 바꾼다. 새 창 핸들러에는 바로, 각 프레임의 window.open 스크립트에는
@@ -527,7 +654,8 @@ impl BrowserView {
         let now = Instant::now();
         let events = self.hidden_popups.borrow_mut().expire(now);
         for event in events {
-            let _ = self.background_tx.send(event);
+            let _ = self.background_tx.send(event.clone());
+            let _ = self.ordered_tx.send(EngineEvent::Background(event));
         }
         if let Some(ctx) = self.repaint.get() {
             if let Some(wait) = self.hidden_popups.borrow().next_expiry_after(now) {
@@ -563,7 +691,8 @@ impl BrowserView {
         self.overlay_removals.try_iter().collect()
     }
 
-    /// 쌓인 단축키·포커스·전체 화면 이벤트를 모두 가져온다.
+    /// 쌓인 단축키·포커스·전체 화면 이벤트를 모두 가져온다. 예제 호환을 위해 남긴다.
+    #[allow(dead_code)]
     pub fn poll_ui_events(&self) -> Vec<UiEvent> {
         self.ui_events.try_iter().collect()
     }
@@ -864,6 +993,8 @@ fn init_script_with(initial_policy: PopupPolicy, remove_overlays: bool) -> Strin
   var popupPolicy = __SNI_INITIAL_POLICY__;
   // 가림막·레이어 광고 제거 켬·끔. 앱 시작 설정이 박히고, window.__sniSetRemoveOverlays로 바뀐다.
   var removeOverlays = __SNI_INITIAL_REMOVE_OVERLAYS__;
+  // 사이트별 자동재생 설정. 0=전역(브라우저 허용), 1=이 사이트에서 허용, 2=이 사이트에서 차단.
+  var siteAutoplay = 0;
   // 앱이 켜고 끈 값을 같은 출처 페이지 이동에도 이어 간다. 저장소를 못 쓰면 초기값을 쓴다.
   try {
     var storedOverlays = window.sessionStorage ? window.sessionStorage.getItem('__sniRemoveOverlays') : null;
@@ -904,6 +1035,31 @@ fn init_script_with(initial_policy: PopupPolicy, remove_overlays: bool) -> Strin
       if (window.sessionStorage) window.sessionStorage.setItem('__sniRemoveOverlays', on ? '1' : '0');
     } catch (e) {}
   }
+  function forwardAutoplay(mode) {
+    try {
+      for (var i = 0; i < window.frames.length; i++) {
+        window.frames[i].postMessage({ sni: BRIDGE, msg: { t: 'autoplay', m: mode } }, '*');
+      }
+    } catch (e) {}
+  }
+  function userActivated() {
+    try { return !!(navigator.userActivation && navigator.userActivation.hasBeenActive); } catch (e) { return true; }
+  }
+  // 사이트별 자동재생: 1이면 video/audio 재생을 시도하고, 2이면 사용자 입력이 없을 때 재생을 멈춘다.
+  function applyAutoplayPolicy() {
+    if (siteAutoplay === 0) return;
+    try {
+      var media = document.querySelectorAll('video, audio');
+      for (var i = 0; i < media.length; i++) {
+        var m = media[i];
+        if (siteAutoplay === 1) {
+          try { var p = m.play(); if (p && p.catch) p.catch(function () {}); } catch (e) {}
+        } else if (siteAutoplay === 2 && !userActivated()) {
+          try { m.pause(); } catch (e) {}
+        }
+      }
+    } catch (e) {}
+  }
 
   if (isTop) {
     // 앱이 문서 로드 때 evaluate_script로 부른다.
@@ -917,6 +1073,12 @@ fn init_script_with(initial_policy: PopupPolicy, remove_overlays: bool) -> Strin
       rememberOverlays(removeOverlays);
       forwardOverlays(removeOverlays);
       if (removeOverlays) scanAllOverlays();
+    };
+    window.__sniSetSiteAutoplay = function (mode) {
+      if (typeof mode !== 'number') return;
+      siteAutoplay = (mode === 1 || mode === 2) ? mode : 0;
+      forwardAutoplay(siteAutoplay);
+      applyAutoplayPolicy();
     };
   } else {
     // 최상위 프레임에 지금 정책과 가림막 제거 설정을 묻는다. 답은 아래 message 리스너가 받는다.
@@ -962,6 +1124,12 @@ fn init_script_with(initial_policy: PopupPolicy, remove_overlays: bool) -> Strin
           e.source.postMessage({ sni: BRIDGE, msg: { t: 'overlays', on: removeOverlays } }, '*');
         } catch (err) {}
       }
+      return;
+    }
+    if (m.t === 'autoplay') {
+      siteAutoplay = (m.m === 1 || m.m === 2) ? m.m : 0;
+      forwardAutoplay(siteAutoplay);
+      applyAutoplayPolicy();
       return;
     }
     if (RELAYED.indexOf(m.t) < 0) return;
@@ -1153,6 +1321,10 @@ fn init_script_with(initial_policy: PopupPolicy, remove_overlays: bool) -> Strin
       var now = Date.now();
       if (now - (v.__sniLastReport || 0) >= VIDEO_INTERVAL_MS) report();
     });
+    // 사이트별 자동재생 차단(2)이면 사용자 입력 전에 시작된 재생을 바로 멈춘다.
+    v.addEventListener('play', function () {
+      if (siteAutoplay === 2 && !userActivated()) { try { v.pause(); } catch (e) {} }
+    });
     // 이미 재생 중이거나 위치가 0이 아닌 video는 붙이자마자 한 번 보고한다.
     try {
       if (!v.paused || Number(v.currentTime) > 0) report();
@@ -1277,8 +1449,59 @@ fn init_script_with(initial_policy: PopupPolicy, remove_overlays: bool) -> Strin
     } catch (e) { return false; }
     return true;
   }
+  // opacity나 visibility 전환이 걸린 요소는 1초 뒤에 다시 판정한다. 타이머는 한 번에 하나만 둔다.
+  var overlayRecheckTimer = null;
+  function scheduleOverlayRecheck() {
+    if (overlayRecheckTimer) return;
+    try {
+      overlayRecheckTimer = setTimeout(function () { overlayRecheckTimer = null; scanAllOverlays(); }, 1000);
+    } catch (e) {}
+  }
+  function transitionMs(s) {
+    var t = String(s || '').trim().toLowerCase();
+    if (!t) return 0;
+    if (t.slice(-2) === 'ms') return parseFloat(t) || 0;
+    if (t.slice(-1) === 's') return (parseFloat(t) || 0) * 1000;
+    return 0;
+  }
+  // opacity 또는 visibility 전환 시간이 걸려 있고 요소를 처음 본 지 1초가 안 됐으면 true다.
+  function opacityTransitionPending(el, st) {
+    var props = String(st.transitionProperty || '').split(',');
+    var durs = String(st.transitionDuration || '').split(',');
+    var pending = false;
+    for (var i = 0; i < props.length; i++) {
+      var p = props[i].replace(/^\s+|\s+$/g, '').toLowerCase();
+      var d = durs.length ? transitionMs(durs[Math.min(i, durs.length - 1)]) : 0;
+      if (d > 0 && (p === 'opacity' || p === 'visibility' || p === 'all')) { pending = true; break; }
+    }
+    if (!pending) return false;
+    var since = el.__sniOverlaySince || 0;
+    var now = Date.now();
+    if (!since) {
+      try { el.__sniOverlaySince = now; } catch (e) {}
+      return true;
+    }
+    return now - since < 1000;
+  }
+  function hasBackdropFilter(st) {
+    var b = st.backdropFilter || st.webkitBackdropFilter || '';
+    b = String(b).replace(/^\s+|\s+$/g, '').toLowerCase();
+    return b !== '' && b !== 'none';
+  }
+  // 가림막 범위: a[href] 요소 자체, 또는 자식 요소가 a[href] 하나뿐인 요소.
+  function isAnchorOrSingleAnchorWrapper(el) {
+    try {
+      if (el.tagName === 'A' && (el.hasAttribute('href') || el.href)) return true;
+      var kids = el.children;
+      if (!kids || kids.length !== 1) return false;
+      var only = kids[0];
+      if (!only || only.tagName !== 'A' || !(only.hasAttribute('href') || only.href)) return false;
+      return String(el.textContent || '') === String(only.textContent || '');
+    } catch (e) { return false; }
+  }
   // 가림막: 고정·절대 위치, 뷰포트 90% 이상, z-index 1000 이상, 보이는 내용 없음,
-  // 배경 투명 또는 opacity 0.1 미만, pointer-events가 none이 아님.
+  // 배경 투명(알파 0)이고 backdrop-filter 없음, pointer-events가 none이 아님, a[href] 하나만으로 이루어짐.
+  // opacity는 투명 판정에 쓰지 않는다. opacity/visibility 전환이 걸려 있으면 판정을 1초 미룬다.
   function isCatcher(el) {
     try {
       if (!el || el.nodeType !== 1) return false;
@@ -1289,11 +1512,11 @@ fn init_script_with(initial_policy: PopupPolicy, remove_overlays: bool) -> Strin
       if (st.position !== 'fixed' && st.position !== 'absolute') return false;
       if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse') return false;
       if (st.pointerEvents === 'none') return false;
+      if (opacityTransitionPending(el, st)) { scheduleOverlayRecheck(); return false; }
       var z = parseInt(st.zIndex, 10);
       if (!(z >= 1000)) return false;
-      var opacity = parseFloat(st.opacity);
-      if (isNaN(opacity)) opacity = 1;
-      if (!isTransparentColor(st.backgroundColor) && !(opacity < 0.1)) return false;
+      if (!isTransparentColor(st.backgroundColor) || hasBackdropFilter(st)) return false;
+      if (!isAnchorOrSingleAnchorWrapper(el)) return false;
       var size = viewportSize();
       if (size.w <= 0 || size.h <= 0) return false;
       var r = el.getBoundingClientRect();
@@ -1354,7 +1577,32 @@ fn init_script_with(initial_policy: PopupPolicy, remove_overlays: bool) -> Strin
     } catch (e) {}
     return false;
   }
-  // 레이어 광고: 고정 위치, 뷰포트 면적의 60% 미만, (srcdoc/about:blank iframe 포함) 또는 광고형 id·class 토큰.
+  // iframe 밖의 보이는 글자를 모은다(공백 제외, 20자에서 멈춤).
+  function visibleTextOutsideFrames(el) {
+    var total = '';
+    try {
+      var walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null);
+      var node = walker.nextNode();
+      while (node) {
+        var skip = false;
+        var p = node.parentNode;
+        while (p && p !== el) {
+          var t = p.nodeName;
+          if (t === 'IFRAME' || t === 'SCRIPT' || t === 'STYLE' || t === 'NOSCRIPT') { skip = true; break; }
+          p = p.parentNode;
+        }
+        if (!skip) {
+          total += String(node.nodeValue || '').replace(/\s+/g, '');
+          if (total.length >= 20) return total;
+        }
+        node = walker.nextNode();
+      }
+    } catch (e) {}
+    return total;
+  }
+  // 레이어 광고: 고정 위치, 뷰포트 면적의 60% 미만, srcdoc 또는 about:blank(또는 src 없음) iframe을 품음,
+  // 그리고 (광고형 id·class 토큰 일치 또는 iframe 밖 보이는 텍스트가 20자 미만)일 때만 지운다.
+  // 글자와 버튼이 있는 고정 띠(쿠키 배너, 팝업 메뉴, 안내 띠)는 남긴다.
   function isLayer(el) {
     try {
       if (!el || el.nodeType !== 1) return false;
@@ -1369,7 +1617,8 @@ fn init_script_with(initial_policy: PopupPolicy, remove_overlays: bool) -> Strin
       var size = viewportSize();
       if (size.w <= 0 || size.h <= 0) return false;
       if (!(visibleArea(r, size.w, size.h) < size.w * size.h * 0.6)) return false;
-      if (!(containsBlankFrame(el) || hasAdToken(el))) return false;
+      if (!containsBlankFrame(el)) return false;
+      if (!(hasAdToken(el) || visibleTextOutsideFrames(el).length < 20)) return false;
       return !hasProtectedContent(el);
     } catch (e) { return false; }
   }
@@ -1479,57 +1728,11 @@ fn init_script_with(initial_policy: PopupPolicy, remove_overlays: bool) -> Strin
     watchOverlayDocument();
     if (overlayObservedDoc !== before) scanAllOverlays();
   }
-  function findCatcherAncestor(target) {
-    var el = target && target.nodeType === 1 ? target : null;
-    var depth = 0;
-    while (el && el.nodeType === 1 && depth < 8) {
-      if (el.tagName === 'HTML' || el.tagName === 'BODY' || el.tagName === 'HEAD') return null;
-      if (isCatcher(el)) return el;
-      el = el.parentNode;
-      depth++;
-    }
-    return null;
-  }
-  // 캡처 단계 pointerdown: 대상이 가림막이면 그 자리에서 무력화하고 원래 이벤트를 버린 뒤,
-  // elementFromPoint로 드러난 실제 요소에 click을 한 번 넘긴다.
-  function onOverlayPointerDown(e) {
-    if (!removeOverlays) return;
-    var catcher = findCatcherAncestor(e.target);
-    if (!catcher) return;
-    var x = e.clientX;
-    var y = e.clientY;
-    var button = typeof e.button === 'number' ? e.button : 0;
-    try {
-      e.preventDefault();
-      e.stopImmediatePropagation();
-    } catch (err) {}
-    removeCatcher(catcher);
-    var under = null;
-    for (var k = 0; k < 5; k++) {
-      try { under = document.elementFromPoint(x, y); } catch (err) { under = null; break; }
-      if (!under || under.nodeType !== 1) break;
-      if (under === document.documentElement || under === document.body) break;
-      var next = findCatcherAncestor(under);
-      if (!next) break;
-      removeCatcher(next);
-      under = null;
-    }
-    if (!under || under === document.documentElement || under === document.body) return;
-    try {
-      under.dispatchEvent(new MouseEvent('click', {
-        bubbles: true,
-        cancelable: true,
-        view: window,
-        clientX: x,
-        clientY: y,
-        button: button
-      }));
-    } catch (err) {}
-  }
+  // 가림막 제거는 관찰자(MutationObserver)와 DOM 준비 시점의 선제 검사만으로 한다.
+  // pointerdown에서 이벤트를 가로채거나 합성 click을 다시 보내지 않는다.
   try {
     overlayObserver = new MutationObserver(onOverlayMutations);
   } catch (e) {}
-  window.addEventListener('pointerdown', onOverlayPointerDown, true);
   watchOverlayDocument();
   if (document.readyState !== 'loading') scanAllOverlays();
 
@@ -1576,10 +1779,16 @@ fn init_script_with(initial_policy: PopupPolicy, remove_overlays: bool) -> Strin
 
   // 페이지에 포커스가 있을 때도 단축키를 앱이 처리하도록 keydown을 보낸다. 처리하는 키는 페이지 동작을 막는다.
   // Esc는 전체 화면 해제 같은 페이지 동작에 쓰이므로 막지 않는다. 주소창에서의 Esc는 앱이 판단한다.
-  var SHORTCUTS = ['Ctrl+l', 'F6', 'Alt+ArrowLeft', 'Alt+ArrowRight', 'F5', 'Ctrl+r', 'Escape'];
+  var SHORTCUTS = ['Ctrl+l', 'F6', 'Alt+ArrowLeft', 'Alt+ArrowRight', 'F5', 'Ctrl+r', 'Escape', 'Ctrl+d', 'Ctrl+f', 'Ctrl+=', 'Ctrl+-', 'Ctrl+0'];
   window.addEventListener('keydown', function (e) {
     var key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
     var combo = (e.ctrlKey ? 'Ctrl+' : '') + (e.altKey ? 'Alt+' : '') + (e.shiftKey ? 'Shift+' : '') + key;
+    // 확대·축소는 Shift가 섞인 '+'나 숫자패드 키도 같은 단축키로 본다.
+    if (e.ctrlKey && !e.altKey) {
+      if (e.code === 'NumpadAdd' || key === '=' || key === '+') combo = 'Ctrl+=';
+      else if (e.code === 'NumpadSubtract' || key === '-') combo = 'Ctrl+-';
+      else if (e.code === 'Numpad0' || key === '0') combo = 'Ctrl+0';
+    }
     if (SHORTCUTS.indexOf(combo) < 0) return;
     if (combo !== 'Escape') e.preventDefault();
     send({ t: 'key', k: combo });
@@ -1691,8 +1900,67 @@ fn parse_shortcut(combo: &str) -> Option<Shortcut> {
         "Alt+ArrowRight" => Some(Shortcut::Forward),
         "F5" | "Ctrl+r" => Some(Shortcut::Reload),
         "Escape" => Some(Shortcut::Escape),
+        "Ctrl+=" | "Ctrl++" => Some(Shortcut::ZoomIn),
+        "Ctrl+-" => Some(Shortcut::ZoomOut),
+        "Ctrl+0" => Some(Shortcut::ZoomReset),
+        "Ctrl+d" => Some(Shortcut::ToggleBookmark),
+        "Ctrl+f" => Some(Shortcut::Find),
         _ => None,
     }
+}
+
+/// 찾기 스크립트가 보낸 JSON(`{"type":"find","query":..,"found":bool,"count":n}`)을 (질의, 찾았는지, 일치 수)로 푼다.
+/// 형식이 맞지 않거나 count가 999를 넘으면 None이다.
+fn parse_find_message(body: &str) -> Option<(String, bool, u32)> {
+    if !body.contains("\"type\":\"find\"") && !body.contains("\"type\": \"find\"") {
+        // 키 순서가 달라도 type이 find인지 확인한다.
+        let t = parse_flat_object(body);
+        let is_find = t.as_ref().is_some_and(|f| field(f, "type").as_deref() == Some("find"));
+        if !is_find {
+            return None;
+        }
+    }
+    let query = json_value_after(body, "\"query\"")?;
+    let query = {
+        let mut chars = query.chars().peekable();
+        parse_json_string(&mut chars)?
+    };
+    let found_raw = json_raw_after(body, "\"found\"")?;
+    let found = if found_raw.starts_with("true") {
+        true
+    } else if found_raw.starts_with("false") {
+        false
+    } else {
+        return None;
+    };
+    let count_raw = json_raw_after(body, "\"count\"")?;
+    let digits: String = count_raw.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let count: u32 = digits.parse().ok()?;
+    if count > 999 {
+        return None;
+    }
+    // 뒤에 소수부가 붙은 숫자(예: 3.5)는 거부한다.
+    let rest = &count_raw[digits.len()..];
+    if rest.starts_with('.') || rest.starts_with('e') || rest.starts_with('E') {
+        return None;
+    }
+    Some((query, found, count))
+}
+
+/// JSON 텍스트에서 `"key"` 뒤의 값을 찾아 그 위치부터의 나머지를 돌려준다.
+fn json_value_after<'a>(text: &'a str, quoted_key: &str) -> Option<&'a str> {
+    let (_, after) = text.split_once(quoted_key)?;
+    let after = after.trim_start();
+    let after = after.strip_prefix(':')?.trim_start();
+    Some(after)
+}
+
+/// 공백을 건너뛴 값의 나머지.
+fn json_raw_after<'a>(text: &'a str, quoted_key: &str) -> Option<&'a str> {
+    json_value_after(text, quoted_key).map(|s| s.trim_start())
 }
 
 /// 값이 모두 문자열인 평평한 JSON 객체를 (키, 값) 목록으로 푼다. 다른 형식이면 None이다.
@@ -2272,30 +2540,32 @@ mod tests {
     fn init_script_removes_catchers_and_layer_ads() {
         let script = init_script(PopupPolicy::Block);
         for needle in [
-            // 세 검사 지점: DOMContentLoaded, MutationObserver(자식·속성), 캡처 단계 pointerdown
+            // 검사 지점: DOMContentLoaded, MutationObserver(자식·속성), 문서 재확인
             "DOMContentLoaded",
             "observe(doc, { childList: true, subtree: true, attributes: true })",
-            "addEventListener('pointerdown', onOverlayPointerDown, true)",
-            "preventDefault()",
-            "stopImmediatePropagation()",
-            "document.elementFromPoint(x, y)",
-            "dispatchEvent(new MouseEvent('click'",
-            // catcher 판정 조건
+            "watchOverlaysTick()",
+            "scanAllOverlays()",
+            // catcher 판정 조건: 알파 0 배경, backdrop-filter 없음, a[href] 하나만 덮는 전체 화면 가림막
             "function isCatcher(el)",
             "st.position !== 'fixed' && st.position !== 'absolute'",
             "parseInt(st.zIndex, 10)",
             "z >= 1000",
             "st.pointerEvents === 'none'",
             "isTransparentColor(st.backgroundColor)",
-            "opacity < 0.1",
+            "hasBackdropFilter(st)",
+            "isAnchorOrSingleAnchorWrapper(el)",
+            "opacityTransitionPending(el, st)",
+            "scheduleOverlayRecheck()",
             "size.w * size.h * 0.9",
             "hasNoVisibleContent(el)",
-            "'img, video, iframe, svg, canvas'",
-            // layer 판정 조건과 오탐 방지
+            "var CONTENT_TAGS = 'img, video, iframe, svg, canvas'",
+            // layer 판정 조건과 오탐 방지: blank frame + (광고 토큰 또는 iframe 밖 글자 20자 미만)
             "function isLayer(el)",
             "st.position !== 'fixed'",
             "size.w * size.h * 0.6",
-            "containsBlankFrame(el) || hasAdToken(el)",
+            "if (!containsBlankFrame(el)) return false;",
+            "hasAdToken(el) || visibleTextOutsideFrames(el).length < 20",
+            "function visibleTextOutsideFrames(el)",
             "f.hasAttribute('srcdoc')",
             "s === 'about:blank'",
             "ad|ads|advert|banner|popup|promo|msg-im",
@@ -2318,6 +2588,10 @@ mod tests {
         ] {
             assert!(script.contains(needle), "스크립트에 {needle}가 없다");
         }
+        // 가림막은 관찰자와 선제 검사로만 지운다. pointerdown 가로채기와 합성 click 재전송은 없다.
+        assert!(!script.contains("onOverlayPointerDown"));
+        assert!(!script.contains("dispatchEvent(new MouseEvent('click'"));
+        assert!(!script.contains("stopImmediatePropagation()"));
         assert!(!script.contains("__SNI_INITIAL_REMOVE_OVERLAYS__"));
         // 오타 방지: role=dialog는 주석에만 있고 실제 코드는 속성 선택자로 본다.
         assert!(script.contains("getAttribute('role')"));

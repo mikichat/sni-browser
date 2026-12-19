@@ -540,7 +540,7 @@ impl AdBlocklist {
 fn load(path: Option<&Path>, now: Instant) -> BlockState {
     let (user, mtime) = match path {
         Some(p) => (
-            fs::read_to_string(p).map(|t| parse_rules(&t)).unwrap_or_default(),
+            fs::read(p).map(|b| parse_rules(&decode_text(&b))).unwrap_or_default(),
             file_mtime(p),
         ),
         None => (Vec::new(), None),
@@ -560,6 +560,23 @@ fn load(path: Option<&Path>, now: Instant) -> BlockState {
 /// 파일 수정 시각. 파일이 없거나 읽을 수 없으면 None이다.
 fn file_mtime(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// 파일 바이트를 텍스트로 해독한다. UTF-8 BOM(EF BB BF), UTF-16 LE BOM(FF FE), UTF-16 BE BOM(FE FF)을 판별하고,
+/// BOM이 없으면 UTF-8로 보고 잘못된 바이트는 대체 문자로 바꾼다. 사용자 차단 목록 읽기와 추가가 같은 규칙을 쓰게 한 곳에 둔다.
+pub fn decode_text(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(rest).into_owned();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 /// 사용자 목록 텍스트를 규칙으로 바꾼다. 한 줄에 규칙 하나이고, `#` 뒤는 주석이다.

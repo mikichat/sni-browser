@@ -1,10 +1,10 @@
 //! 로컬 HTTP 프록시. CONNECT는 첫 TLS 레코드(ClientHello)를 SNI 근처에서 나눠 보내고, 평문 HTTP는 absolute-form을 origin-form으로 바꿔 중계한다.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use rustls::ClientConfig;
 
 use crate::dns::{self, AdBlocklist, Source};
+use crate::strategy::{next_after_failure, Strategy, StrategyMemory};
 use crate::tls::{find_sub, first_flight_plan, split_plan};
 
 /// 요청 헤더의 최대 크기.
@@ -30,6 +31,59 @@ const PIECE_GAP: Duration = Duration::from_millis(2);
 const RELAY_BUF: usize = 64 * 1024;
 /// 중계 중 두 방향 모두 데이터가 없으면 연결을 닫기까지 기다리는 시간.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// 첫 전송 뒤 서버의 첫 응답 바이트를 기다리는 시간. 이 안에 연결이 닫히거나 리셋되면 다음 전략으로 재시도한다.
+const FIRST_RESPONSE_WAIT: Duration = Duration::from_secs(5);
+/// 호스트별 성공 전략을 기억하는 기간.
+const STRATEGY_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+/// 전략 기억을 파일에 저장하는 최소 간격.
+const STRATEGY_SAVE_INTERVAL: Duration = Duration::from_secs(3);
+/// 프록시가 시작할 때 정하는 전략 기억 파일 경로. 테스트가 부르는 start_with_resolver에서는 None이라 실제 APPDATA를 건드리지 않는다.
+static STRATEGY_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// 마지막으로 전략 기억을 저장한 때. 여러 연결이 한꺼번에 보고해도 이 간격 안에는 한 번만 쓴다.
+static STRATEGY_LAST_SAVE: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// 전략 기억 파일 경로(`%APPDATA%\SNI Browser\strategy.json`).
+fn strategy_store_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("SNI Browser").join("strategy.json"))
+}
+
+/// 체크박스로 정한 기본 전략. SNI 쪼개기와 TLS 레코드 분할의 켬·끔 조합에 맞춘다.
+fn default_strategy(settings: &ProxyConfig) -> Strategy {
+    match (
+        settings.split_sni.load(Ordering::Relaxed),
+        settings.tls_record_split.load(Ordering::Relaxed),
+    ) {
+        (true, true) => Strategy::Both,
+        (true, false) => Strategy::TcpSplit,
+        (false, true) => Strategy::RecordSplit,
+        (false, false) => Strategy::Plain,
+    }
+}
+
+/// 전략이 쓰는 (SNI 쪼개기, TLS 레코드 분할) 값.
+fn strategy_flags(s: Strategy) -> (bool, bool) {
+    match s {
+        Strategy::Plain => (false, false),
+        Strategy::TcpSplit => (true, false),
+        Strategy::RecordSplit => (false, true),
+        Strategy::Both => (true, true),
+    }
+}
+
+/// 전략 보고를 기억에 남기고, 간격이 지났으면 파일에 저장한다. 저장 실패는 무시한다.
+fn report_strategy(mem: &StrategyMemory, file: &Option<PathBuf>, host: &str, s: Strategy, ok: bool) {
+    mem.report(host, s, ok);
+    let Some(path) = file else {
+        return;
+    };
+    let mut last = STRATEGY_LAST_SAVE.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|t| t.elapsed() < STRATEGY_SAVE_INTERVAL) {
+        return;
+    }
+    if mem.save(path).is_ok() {
+        *last = Some(Instant::now());
+    }
+}
 
 /// 받은 연결 수, 분할한 연결 수, 오류 수. 프로세스 시작 뒤 누적한다.
 static CONNS: AtomicU64 = AtomicU64::new(0);
@@ -76,6 +130,8 @@ pub fn start(
     // 사용자 차단 목록은 프록시를 시작할 때 한 번 읽고, 그 뒤에는 판정할 때 60초마다 수정 시각을 본다.
     let blocks = Arc::new(AdBlocklist::new(dns::user_blocklist_path(), Instant::now()));
     *ACTIVE_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()) = Some(blocks.clone());
+    // 전략 기억 파일은 앱 프록시를 시작할 때만 정한다. 단위 테스트는 파일을 건드리지 않는다.
+    *STRATEGY_FILE.lock().unwrap_or_else(|e| e.into_inner()) = strategy_store_path();
     start_with_resolver(port, resolver, settings, blocks, log)
 }
 
@@ -135,15 +191,32 @@ fn start_with_resolver(
         .local_addr()
         .map_err(|e| format!("프록시 주소 확인 실패: {e}"))?
         .port();
+    // 호스트별 성공 전략 기억. 앱 프록시일 때만 파일에서 읽는다.
+    let strategy_file = STRATEGY_FILE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let strategy = Arc::new(StrategyMemory::new(STRATEGY_TTL));
+    if let Some(path) = &strategy_file {
+        let loaded = strategy.load(path);
+        if loaded > 0 {
+            let _ = log.send(format!("우회 전략 기억 불러옴: {loaded}개 호스트"));
+        }
+    }
     let _ = log.send(format!("프록시 대기 중 127.0.0.1:{actual}"));
     let _ = log.send(format!("광고 차단 목록 {}", blocks.describe()));
     let handle = thread::spawn(move || {
         for stream in listener.incoming() {
             match stream {
                 Ok(stream) => {
-                    let (resolver, settings, blocks, log) =
-                        (resolver.clone(), settings.clone(), blocks.clone(), log.clone());
-                    thread::spawn(move || {
+                    let (resolver, settings, blocks, log, strategy, strategy_file) = (
+                        resolver.clone(),
+                        settings.clone(),
+                        blocks.clone(),
+                        log.clone(),
+                        strategy.clone(),
+                        strategy_file.clone(),
+                    );
+                    // 스레드를 만들지 못하면 그 연결만 닫는다(클로저가 버려지며 stream도 닫힌다).
+                    let err_log = log.clone();
+                    let spawned = thread::Builder::new().name("proxy-conn".into()).spawn(move || {
                         let _live = LiveGuard::new();
                         CONNS.fetch_add(1, Ordering::Relaxed);
                         let tag = stream
@@ -156,9 +229,15 @@ fn start_with_resolver(
                             resolver: &*resolver,
                             settings: &*settings,
                             blocks: &*blocks,
+                            strategy: &strategy,
+                            strategy_file: &strategy_file,
                         };
                         handle_client(stream, &ctx);
                     });
+                    if let Err(e) = spawned {
+                        ERRORS.fetch_add(1, Ordering::Relaxed);
+                        let _ = err_log.send(format!("연결 처리 스레드를 만들지 못해 연결을 닫음: {e}"));
+                    }
                 }
                 Err(e) => {
                     ERRORS.fetch_add(1, Ordering::Relaxed);
@@ -193,6 +272,8 @@ struct Ctx<'a> {
     resolver: &'a Resolver,
     settings: &'a ProxyConfig,
     blocks: &'a AdBlocklist,
+    strategy: &'a StrategyMemory,
+    strategy_file: &'a Option<PathBuf>,
 }
 
 impl Ctx<'_> {
@@ -241,7 +322,37 @@ fn handle_client(mut client: TcpStream, ctx: &Ctx) {
     }
 }
 
+/// 첫 서버 응답을 기다린 결과.
+enum Probe {
+    /// 서버가 보낸 첫 바이트를 클라이언트로 전달했다.
+    Data,
+    /// 제한 시간 안에 아무 데이터도 오지 않았다. 연결이 살아 있으므로 중계로 넘긴다.
+    Timeout,
+    /// 첫 응답 전에 서버가 닫았거나 연결이 리셋됐다. 다음 전략으로 재시도할 수 있다.
+    Failed(String),
+}
+
+/// 첫 전송 뒤 서버의 첫 응답을 기다린다. 데이터가 오면 바로 클라이언트로 넘긴다.
+fn probe_first_response(upstream: &mut TcpStream, client: &mut TcpStream) -> Probe {
+    let _ = upstream.set_read_timeout(Some(FIRST_RESPONSE_WAIT));
+    let mut buf = [0u8; 8192];
+    match upstream.read(&mut buf) {
+        Ok(0) => Probe::Failed("첫 응답 전에 서버가 연결을 닫음".into()),
+        Ok(n) => {
+            if let Err(e) = client.write_all(&buf[..n]) {
+                return Probe::Failed(format!("클라이언트 쓰기 실패: {e}"));
+            }
+            BYTES_DOWN.fetch_add(n as u64, Ordering::Relaxed);
+            Probe::Data
+        }
+        Err(e) if is_idle(&e) => Probe::Timeout,
+        Err(e) => Probe::Failed(format!("첫 응답 전에 연결 오류: {e}")),
+    }
+}
+
 /// CONNECT 터널: 주소 확인과 연결 → 200 응답 → 첫 TLS 레코드를 나눠 보냄 → 양방향 중계.
+/// 호스트별로 기억한 전략(없으면 체크박스 기본 전략)으로 보내고, 첫 서버 응답 전에 연결이 끊기거나
+/// 리셋되면 `next_after_failure`의 다음 전략으로 다시 시도하며 성공·실패를 기억에 보고한다.
 fn tunnel(mut client: TcpStream, target: &str, rest: Vec<u8>, ctx: &Ctx) {
     let Some((host, port)) = parse_authority(target) else {
         return reply(&mut client, ctx, "400 Bad Request", "CONNECT 대상은 host:port 형식이어야 합니다");
@@ -249,7 +360,7 @@ fn tunnel(mut client: TcpStream, target: &str, rest: Vec<u8>, ctx: &Ctx) {
     if ctx.ad_blocked(host) {
         return deny(&mut client, ctx, host);
     }
-    let (mut upstream, addr, src) = match open_upstream(host, port, ctx) {
+    let (mut upstream, mut addr, mut src) = match open_upstream(host, port, ctx) {
         Ok(v) => v,
         Err((_, e)) => return reply(&mut client, ctx, "502 Bad Gateway", &e),
     };
@@ -264,28 +375,92 @@ fn tunnel(mut client: TcpStream, target: &str, rest: Vec<u8>, ctx: &Ctx) {
         Ok(v) => v,
         Err(e) => return ctx.fail(format!("첫 TLS 레코드 읽기 실패: {e}")),
     };
-    let split_on = ctx.settings.split_sni.load(Ordering::Relaxed);
-    let record_on = ctx.settings.tls_record_split.load(Ordering::Relaxed);
-    let (bytes, ranges, reason) = plan_first(&first, is_tls, record_on, split_on);
-    if let Err(e) = write_pieces(&mut upstream, &bytes, &ranges) {
-        return ctx.fail(format!("업스트림 쓰기 실패: {e}"));
-    }
-    BYTES_UP.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-    if !extra.is_empty() {
-        if let Err(e) = upstream.write_all(&extra) {
+    if !is_tls {
+        // TLS 레코드가 아니면 전략과 상관없이 한 덩어리로 보내고 바로 중계한다.
+        let (bytes, ranges, reason) = plan_first(&first, false, false, false);
+        if let Err(e) = write_pieces(&mut upstream, &bytes, &ranges) {
             return ctx.fail(format!("업스트림 쓰기 실패: {e}"));
         }
-        BYTES_UP.fetch_add(extra.len() as u64, Ordering::Relaxed);
+        BYTES_UP.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        if !extra.is_empty() {
+            if let Err(e) = upstream.write_all(&extra) {
+                return ctx.fail(format!("업스트림 쓰기 실패: {e}"));
+            }
+            BYTES_UP.fetch_add(extra.len() as u64, Ordering::Relaxed);
+        }
+        ctx.say(format!(
+            "{host}:{port} → {} ({}), 첫 전송 {}바이트 · {reason}",
+            addr.ip(),
+            src.label(),
+            bytes.len()
+        ));
+        return relay_and_log(client, upstream, ctx);
     }
-    if ranges.len() > 1 {
-        SPLITS.fetch_add(1, Ordering::Relaxed);
+    let mut strategy = ctx.strategy.pick(host, default_strategy(ctx.settings));
+    let mut tries = 0u32;
+    loop {
+        tries += 1;
+        let (split_on, record_on) = strategy_flags(strategy);
+        let (bytes, ranges, reason) = plan_first(&first, true, record_on, split_on);
+        if let Err(e) = write_pieces(&mut upstream, &bytes, &ranges) {
+            return ctx.fail(format!("업스트림 쓰기 실패: {e}"));
+        }
+        BYTES_UP.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        if !extra.is_empty() {
+            if let Err(e) = upstream.write_all(&extra) {
+                return ctx.fail(format!("업스트림 쓰기 실패: {e}"));
+            }
+            BYTES_UP.fetch_add(extra.len() as u64, Ordering::Relaxed);
+        }
+        if ranges.len() > 1 {
+            SPLITS.fetch_add(1, Ordering::Relaxed);
+        }
+        ctx.say(format!(
+            "{host}:{port} → {} ({}), 첫 전송 {}바이트 · {reason}",
+            addr.ip(),
+            src.label(),
+            bytes.len()
+        ));
+        match probe_first_response(&mut upstream, &mut client) {
+            Probe::Data | Probe::Timeout => {
+                report_strategy(ctx.strategy, ctx.strategy_file, host, strategy, true);
+                break;
+            }
+            Probe::Failed(why) => {
+                report_strategy(ctx.strategy, ctx.strategy_file, host, strategy, false);
+                let Some(next) = next_after_failure(strategy) else {
+                    ctx.fail(format!("{host} 모든 우회 전략 실패: {why}"));
+                    let _ = upstream.shutdown(Shutdown::Both);
+                    let _ = client.shutdown(Shutdown::Both);
+                    return;
+                };
+                let (new_upstream, new_addr, new_src) = match open_upstream(host, port, ctx) {
+                    Ok(v) => v,
+                    Err((_, e)) => {
+                        ctx.fail(format!("전략 전환 뒤 업스트림 재연결 실패: {e}"));
+                        let _ = client.shutdown(Shutdown::Both);
+                        return;
+                    }
+                };
+                upstream = new_upstream;
+                addr = new_addr;
+                src = new_src;
+                let prev = strategy;
+                strategy = next;
+                ctx.say(format!(
+                    "전략 전환: {host} {}→{}",
+                    prev.label(),
+                    strategy.label()
+                ));
+                if tries >= 8 {
+                    ctx.fail(format!("{host} 우회 전략 재시도 한도 초과: {why}"));
+                    let _ = upstream.shutdown(Shutdown::Both);
+                    let _ = client.shutdown(Shutdown::Both);
+                    return;
+                }
+            }
+        }
     }
-    ctx.say(format!(
-        "{host}:{port} → {} ({}), 첫 전송 {}바이트 · {reason}",
-        addr.ip(),
-        src.label(),
-        bytes.len()
-    ));
     relay_and_log(client, upstream, ctx);
 }
 
@@ -782,13 +957,16 @@ fn add_user_rule_at(path: &Path, host: &str) -> Result<(), String> {
 }
 
 /// 정규화한 도메인을 `path`에 한 줄로 더한다. 파일이나 폴더가 없으면 만든다. 이미 있으면 아무것도 쓰지 않는다.
+/// 파일은 dns::decode_text로 해독해 UTF-8 BOM과 UTF-16 LE/BE BOM을 모두 읽고, 더할 때는 UTF-8(BOM 없음)로
+/// 임시 파일에 다시 쓴 뒤 이름을 바꿔 교체한다.
 fn append_user_rule(path: &Path, host: &str) -> Result<(), String> {
     let rule = normalize_user_domain(host)?;
-    let text = match fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(format!("차단 목록을 읽지 못했습니다: {e}")),
     };
+    let text = dns::decode_text(&bytes);
     if dns::parse_rules(&text).contains(&rule) {
         return Ok(());
     }
@@ -796,13 +974,20 @@ fn append_user_rule(path: &Path, host: &str) -> Result<(), String> {
         fs::create_dir_all(dir).map_err(|e| format!("차단 목록 폴더를 만들지 못했습니다: {e}"))?;
     }
     let lead = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| format!("차단 목록을 열지 못했습니다: {e}"))?;
-    file.write_all(format!("{lead}{rule}\n").as_bytes())
-        .map_err(|e| format!("차단 목록에 쓰지 못했습니다: {e}"))
+    let mut content = String::with_capacity(text.len() + lead.len() + rule.len() + 1);
+    content.push_str(&text);
+    content.push_str(lead);
+    content.push_str(&rule);
+    content.push('\n');
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    fs::write(&tmp, content.as_bytes())
+        .map_err(|e| format!("차단 목록 임시 파일에 쓰지 못했습니다: {e}"))?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("차단 목록을 바꿔 쓰지 못했습니다: {e}")
+    })
 }
 
 /// 사용자 입력을 목록 규칙으로 바꾼다. 소문자로 맞추고 앞뒤 공백과 점을 뗀다.
@@ -895,6 +1080,15 @@ mod tests {
         })
     }
 
+    /// 테스트용 전략 기억. 파일을 읽거나 쓰지 않는다.
+    fn test_strategy() -> &'static StrategyMemory {
+        static MEM: std::sync::OnceLock<StrategyMemory> = std::sync::OnceLock::new();
+        MEM.get_or_init(|| StrategyMemory::new(Duration::from_secs(60)))
+    }
+
+    /// 테스트 문맥의 전략 기억 파일 없음.
+    static NO_STRATEGY_FILE: Option<PathBuf> = None;
+
     /// 사용자 파일 없이 기본 목록만 쓰는 차단 목록.
     fn no_user_list() -> Arc<AdBlocklist> {
         Arc::new(AdBlocklist::new(None, Instant::now()))
@@ -974,7 +1168,15 @@ mod tests {
         c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
         write!(c, "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").unwrap();
         let head = read_head_text(&mut c);
-        assert!(head.starts_with("HTTP/1.1 200"), "응답: {head}");
+        if !head.starts_with("HTTP/1.1 200") {
+            // 502 본문에 실패 사유가 들어 있으므로 메시지에 함께 남긴다.
+            let mut body = Vec::new();
+            let mut buf = [0u8; 512];
+            if let Ok(n) = c.read(&mut buf) {
+                body.extend_from_slice(&buf[..n]);
+            }
+            panic!("응답: {} 본문: {}", head.replace("\r\n", " | "), String::from_utf8_lossy(&body));
+        }
         c
     }
 
@@ -1099,6 +1301,8 @@ mod tests {
             resolver: &*resolver,
             settings: &*cfg,
             blocks: &blocks,
+            strategy: test_strategy(),
+            strategy_file: &NO_STRATEGY_FILE,
         };
         let (v4, src4) = candidates("203.0.113.7", 443, &ctx).unwrap();
         assert_eq!(v4, vec![SocketAddr::from((Ipv4Addr::new(203, 0, 113, 7), 443))]);
@@ -1489,6 +1693,8 @@ mod tests {
             resolver: &*resolver,
             settings: &*cfg,
             blocks: &blocks,
+            strategy: test_strategy(),
+            strategy_file: &NO_STRATEGY_FILE,
         };
         let port = low_port();
         let (kind, msg) = open_upstream("127.0.0.1", port, &ctx).err().expect("닫힌 포트에 연결됐다");
@@ -1510,6 +1716,8 @@ mod tests {
             resolver: &*resolver,
             settings: &*cfg,
             blocks: &blocks,
+            strategy: test_strategy(),
+            strategy_file: &NO_STRATEGY_FILE,
         };
         let (kind, msg) = open_upstream("nowhere.example.test", 443, &ctx).err().expect("해석됐다");
         assert_eq!(kind, ConnectFailure::Dns, "{msg}");
@@ -1535,6 +1743,8 @@ mod tests {
             resolver: &*resolver,
             settings: &*cfg,
             blocks: &blocks,
+            strategy: test_strategy(),
+            strategy_file: &NO_STRATEGY_FILE,
         };
         let (kind, msg) = open_upstream("empty.example.test", 443, &ctx).err().expect("주소가 없다");
         assert_eq!(kind, ConnectFailure::Dns);

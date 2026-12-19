@@ -37,6 +37,9 @@ mod hello;
 #[path = "../src/tls.rs"]
 mod tls;
 #[allow(dead_code)]
+#[path = "../src/strategy.rs"]
+mod strategy;
+#[allow(dead_code)]
 #[path = "../src/proxy.rs"]
 mod proxy;
 #[allow(dead_code)]
