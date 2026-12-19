@@ -1,12 +1,13 @@
 //! 로컬 HTTP 프록시. CONNECT는 첫 TLS 레코드(ClientHello)를 SNI 근처에서 나눠 보내고, 평문 HTTP는 absolute-form을 origin-form으로 바꿔 중계한다.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -23,6 +24,8 @@ const HEAD_LIMIT: usize = 16 * 1024;
 const CLIENT_WAIT: Duration = Duration::from_secs(15);
 /// 업스트림 연결 한 번의 제한 시간. 주소가 여럿이면 각각에 적용한다.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// 연결 시도를 시작하는 간격. 첫 주소(IPv4)가 이 시간 안에 이어지지 않으면 다음 주소(IPv6 첫 주소)를 병렬로 시도한다.
+const IPV6_FALLBACK_DELAY: Duration = Duration::from_millis(250);
 /// 업스트림 연결 뒤 클라이언트가 첫 레코드를 보내야 하는 총 제한 시간.
 const FIRST_RECORD_WAIT: Duration = Duration::from_secs(30);
 /// 조각 사이 간격. tls.rs와 같은 값이다.
@@ -99,9 +102,12 @@ static BYTES_DOWN: AtomicU64 = AtomicU64::new(0);
 /// 지금 프록시가 쓰는 사용자 차단 목록. `start`가 등록하고, 도메인을 추가하면 이 목록을 바로 다시 읽는다.
 static ACTIVE_BLOCKS: Mutex<Option<Arc<AdBlocklist>>> = Mutex::new(None);
 
-/// 호스트를 IPv4 주소 목록으로 바꾸는 함수. (호스트, DoH 사용 여부, 로그 버퍼) → (주소 목록, 출처).
+/// 호스트를 주소 목록으로 바꾸는 함수. (호스트, DoH 사용 여부, 로그 버퍼) → (주소 목록, 출처). 목록은 IPv4가 먼저, IPv6가 뒤다.
 type Resolver =
-    dyn Fn(&str, bool, &mut Vec<String>) -> Result<(Vec<Ipv4Addr>, Source), String> + Send + Sync;
+    dyn Fn(&str, bool, &mut Vec<String>) -> Result<(Vec<IpAddr>, Source), String> + Send + Sync;
+
+/// 주소 하나에 TCP 연결을 거는 함수. 실제 값은 `TcpStream::connect`이고, 테스트는 가짜를 넣는다.
+type Connector = dyn Fn(SocketAddr) -> io::Result<TcpStream> + Send + Sync;
 
 /// 실행 중에도 바꿀 수 있는 설정. UI와 프록시가 `Arc`로 함께 든다.
 #[allow(dead_code)]
@@ -125,7 +131,7 @@ pub fn start(
 ) -> Result<(u16, JoinHandle<()>), String> {
     let resolver: Arc<Resolver> =
         Arc::new(move |host: &str, use_doh: bool, logs: &mut Vec<String>| {
-            dns::resolve_all_cached(&cfg, host, use_doh, logs)
+            dns::resolve_addrs_cached(&cfg, host, use_doh, logs)
         });
     // 사용자 차단 목록은 프록시를 시작할 때 한 번 읽고, 그 뒤에는 판정할 때 60초마다 수정 시각을 본다.
     let blocks = Arc::new(AdBlocklist::new(dns::user_blocklist_path(), Instant::now()));
@@ -390,7 +396,7 @@ fn tunnel(mut client: TcpStream, target: &str, rest: Vec<u8>, ctx: &Ctx) {
         }
         ctx.say(format!(
             "{host}:{port} → {} ({}), 첫 전송 {}바이트 · {reason}",
-            addr.ip(),
+            ip_label(addr.ip()),
             src.label(),
             bytes.len()
         ));
@@ -417,7 +423,7 @@ fn tunnel(mut client: TcpStream, target: &str, rest: Vec<u8>, ctx: &Ctx) {
         }
         ctx.say(format!(
             "{host}:{port} → {} ({}), 첫 전송 {}바이트 · {reason}",
-            addr.ip(),
+            ip_label(addr.ip()),
             src.label(),
             bytes.len()
         ));
@@ -487,7 +493,7 @@ fn forward_http(mut client: TcpStream, head: &[u8], rest: Vec<u8>, ctx: &Ctx) {
     BYTES_UP.fetch_add(rest.len() as u64, Ordering::Relaxed);
     ctx.say(format!(
         "{host}:{port} → {} ({}), 평문 HTTP라 분할 안 함",
-        addr.ip(),
+        ip_label(addr.ip()),
         src.label()
     ));
     relay_and_log(client, upstream, ctx);
@@ -581,7 +587,7 @@ fn candidates(host: &str, port: u16, ctx: &Ctx) -> Result<(Vec<SocketAddr>, Sour
     }
 }
 
-/// 주소를 차례로 시도해 업스트림에 연결한다. (연결, 연결된 주소, 출처)를 돌려준다.
+/// 주소를 happy-eyeballs 간이판으로 시도해 업스트림에 연결한다. (연결, 연결된 주소, 출처)를 돌려준다.
 /// 실패하면 사유와 로그 문구를 돌려준다.
 fn open_upstream(
     host: &str,
@@ -589,34 +595,109 @@ fn open_upstream(
     ctx: &Ctx,
 ) -> Result<(TcpStream, SocketAddr, Source), (ConnectFailure, String)> {
     let (addrs, src) = candidates(host, port, ctx)?;
-    let mut failures: Vec<(ConnectFailure, String)> = Vec::new();
-    for addr in addrs {
-        match connect_with_timeout(addr, CONNECT_TIMEOUT) {
-            Ok(stream) => {
-                let _ = stream.set_nodelay(true);
-                return Ok((stream, addr, src));
-            }
-            Err(e) => failures.push((ConnectFailure::from_io(&e), format!("{addr} — {e}"))),
-        }
-    }
-    let kind = common_kind(failures.iter().map(|(k, _)| *k));
-    let details: Vec<String> = failures.into_iter().map(|(_, d)| d).collect();
-    Err((
-        kind,
-        format!("연결 실패({}) {host}:{port} — {}", kind.label(), details.join(" / ")),
-    ))
+    let connect: Arc<Connector> = Arc::new(|addr: SocketAddr| TcpStream::connect(addr));
+    let (stream, addr) = happy_connect(&addrs, &connect, IPV6_FALLBACK_DELAY, CONNECT_TIMEOUT).map_err(
+        |failures| {
+            let kind = common_kind(failures.iter().map(|(k, _)| *k));
+            let details: Vec<String> = failures.into_iter().map(|(_, d)| d).collect();
+            (
+                kind,
+                format!("연결 실패({}) {host}:{port} — {}", kind.label(), details.join(" / ")),
+            )
+        },
+    )?;
+    let _ = stream.set_nodelay(true);
+    Ok((stream, addr, src))
 }
 
-/// `connect_timeout` 대신 일반 `connect`를 보조 스레드에서 실행하고 제한 시간만 기다린다.
-/// Windows의 `connect_timeout`은 성공을 돌려준 소켓이 나중에 종료 신호를 보내지 못하는 경우가 있어 중계가 멈췄다.
-/// 제한 시간이 지나면 보조 스레드가 만든 연결은 버려지고, 그때 소켓이 닫힌다.
-fn connect_with_timeout(addr: SocketAddr, limit: Duration) -> io::Result<TcpStream> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    thread::spawn(move || {
-        let _ = tx.send(TcpStream::connect(addr));
-    });
-    rx.recv_timeout(limit)
-        .unwrap_or_else(|_| Err(io::Error::new(ErrorKind::TimedOut, "연결 제한 시간 초과")))
+/// 연결 시도 순서를 만든다. 첫 주소 다음에 반대 계열(IPv4면 IPv6)의 첫 주소를 두고, 나머지는 원래 순서대로 둔다.
+/// 주소가 한 계열뿐이면 원래 순서와 같다.
+fn attempt_order(addrs: &[SocketAddr]) -> VecDeque<SocketAddr> {
+    let Some(&first) = addrs.first() else {
+        return VecDeque::new();
+    };
+    let alt = addrs.iter().copied().find(|a| a.is_ipv4() != first.is_ipv4());
+    let mut order = VecDeque::from([first]);
+    order.extend(alt);
+    order.extend(addrs[1..].iter().copied().filter(|a| *a != first && Some(*a) != alt));
+    order
+}
+
+/// 주소를 간이 happy-eyeballs로 연결한다. 첫 주소를 시도하고, `delay`마다 다음 주소를 병렬로 더 시도한다.
+/// 진행 중인 시도가 없으면(앞선 시도가 모두 실패) 기다리지 않고 바로 다음 주소를 시도한다.
+/// 시도 하나는 `limit` 안에 이어지지 않으면 시간 초과로 본다. 먼저 이어진 연결과 그 주소를 돌려준다.
+/// 모두 실패하면 주소별 (사유, 설명) 목록을 돌려준다.
+fn happy_connect(
+    addrs: &[SocketAddr],
+    connect: &Arc<Connector>,
+    delay: Duration,
+    limit: Duration,
+) -> Result<(TcpStream, SocketAddr), Vec<(ConnectFailure, String)>> {
+    let mut queue = attempt_order(addrs);
+    let (tx, rx) = mpsc::channel::<(SocketAddr, io::Result<TcpStream>)>();
+    // 진행 중인 시도: (주소, 시작 시각).
+    let mut inflight: Vec<(SocketAddr, Instant)> = Vec::new();
+    let mut failures: Vec<(ConnectFailure, String)> = Vec::new();
+    let mut next_at = Instant::now();
+    loop {
+        let now = Instant::now();
+        inflight.retain(|(addr, started)| {
+            if now.duration_since(*started) < limit {
+                return true;
+            }
+            let e = io::Error::new(ErrorKind::TimedOut, "연결 제한 시간 초과");
+            failures.push((ConnectFailure::from_io(&e), format!("{addr} — {e}")));
+            false
+        });
+        if inflight.is_empty() && queue.is_empty() {
+            return Err(failures);
+        }
+        if inflight.is_empty() || now >= next_at {
+            if let Some(addr) = queue.pop_front() {
+                let (connect, tx) = (connect.clone(), tx.clone());
+                // 스레드를 만들지 못하면 이 주소만 실패로 세고 다음 주소로 넘어간다.
+                let spawned = thread::Builder::new().name("proxy-connect".into()).spawn(move || {
+                    let _ = tx.send((addr, connect(addr)));
+                });
+                match spawned {
+                    Ok(_) => {
+                        inflight.push((addr, now));
+                        next_at = now + delay;
+                    }
+                    Err(e) => failures.push((ConnectFailure::Other, format!("{addr} — 스레드 생성 실패: {e}"))),
+                }
+            }
+        }
+        if inflight.is_empty() {
+            continue;
+        }
+        // 다음 시작 시각이나 가장 이른 제한 시간 가운데 먼저 오는 때까지 결과를 기다린다.
+        let mut wake = inflight.iter().map(|(_, started)| *started + limit).min().unwrap_or(next_at);
+        if !queue.is_empty() {
+            wake = wake.min(next_at);
+        }
+        match rx.recv_timeout(wake.saturating_duration_since(Instant::now())) {
+            Ok((addr, Ok(stream))) if inflight.iter().any(|(a, _)| *a == addr) => {
+                return Ok((stream, addr));
+            }
+            Ok((addr, Err(e))) if inflight.iter().any(|(a, _)| *a == addr) => {
+                inflight.retain(|(a, _)| *a != addr);
+                failures.push((ConnectFailure::from_io(&e), format!("{addr} — {e}")));
+            }
+            // 시간 초과로 버린 시도가 뒤늦게 이어지면 연결을 닫는다.
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Err(failures),
+        }
+    }
+}
+
+/// 로그에 쓰는 주소 표기. IPv6는 대괄호로 감싼다(`[::1]`). IPv4는 그대로다.
+fn ip_label(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    }
 }
 
 /// 클라이언트에 오류 응답을 보내고 연결을 닫는다. 같은 내용을 로그에도 남긴다.
@@ -1029,6 +1110,11 @@ mod tests {
     /// 겹치면 연결이 10048로 실패하거나 자기 자신에게 이어져 응답이 끝나지 않는다.
     /// 시작 포트를 실행마다 바꿔, 연속 실행 때 같은 포트 쌍이 이전 실행의 TIME_WAIT 연결과 겹치는 일을 줄인다.
     fn low_listener() -> TcpListener {
+        bind_low("127.0.0.1").expect("동적 포트 범위 아래에 빈 포트가 없다")
+    }
+
+    /// `host`의 동적 포트 범위 아래 빈 포트에 리스너를 연다. 시작 포트는 `low_listener`와 같다.
+    fn bind_low(host: &str) -> Option<TcpListener> {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.subsec_nanos())
@@ -1036,8 +1122,13 @@ mod tests {
         let start = 20_000 + nanos % 29_000;
         (start..49_152)
             .chain(20_000..start)
-            .find_map(|p| TcpListener::bind(("127.0.0.1", p as u16)).ok())
-            .expect("동적 포트 범위 아래에 빈 포트가 없다")
+            .find_map(|p| TcpListener::bind((host, p as u16)).ok())
+    }
+
+    /// `::1`(IPv6 루프백)의 동적 포트 범위 아래 리스너. 시스템에 IPv6 루프백이 없으면 None이다. 테스트는 None이면 건너뛴다.
+    fn low_listener_v6() -> Option<TcpListener> {
+        TcpListener::bind(("::1", 0)).ok()?;
+        bind_low("::1")
     }
 
     /// `low_listener`가 고른 빈 포트 번호. 리스너는 바로 닫는다.
@@ -1107,11 +1198,11 @@ mod tests {
     /// 호출 횟수를 세는 해석기. `ok`면 127.0.0.1을 주고, 아니면 실패한다.
     fn counting_resolver(calls: Arc<AtomicU64>, ok: bool) -> Arc<Resolver> {
         Arc::new(
-            move |host: &str, _doh: bool, logs: &mut Vec<String>| -> Result<(Vec<Ipv4Addr>, Source), String> {
+            move |host: &str, _doh: bool, logs: &mut Vec<String>| -> Result<(Vec<IpAddr>, Source), String> {
                 calls.fetch_add(1, Ordering::SeqCst);
                 logs.push(format!("테스트 해석 {host}"));
                 if ok {
-                    Ok((vec![Ipv4Addr::LOCALHOST], Source::System))
+                    Ok((vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], Source::System))
                 } else {
                     Err("테스트 해석 실패".into())
                 }
@@ -1122,9 +1213,9 @@ mod tests {
     /// 어떤 호스트든 127.0.0.1로 해석하는 테스트용 해석기.
     fn loopback_resolver() -> Arc<Resolver> {
         Arc::new(
-            |host: &str, _doh: bool, logs: &mut Vec<String>| -> Result<(Vec<Ipv4Addr>, Source), String> {
+            |host: &str, _doh: bool, logs: &mut Vec<String>| -> Result<(Vec<IpAddr>, Source), String> {
                 logs.push(format!("테스트 해석 {host}"));
-                Ok((vec![Ipv4Addr::LOCALHOST], Source::System))
+                Ok((vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], Source::System))
             },
         )
     }
@@ -1133,7 +1224,12 @@ mod tests {
     fn fake_upstream(expect: usize) -> (u16, JoinHandle<(Vec<usize>, Vec<u8>)>) {
         let listener = low_listener();
         let port = listener.local_addr().unwrap().port();
-        let h = thread::spawn(move || {
+        (port, fake_upstream_on(listener, expect))
+    }
+
+    /// `fake_upstream`과 같지만 이미 연 리스너(IPv6 포함)를 쓴다.
+    fn fake_upstream_on(listener: TcpListener, expect: usize) -> JoinHandle<(Vec<usize>, Vec<u8>)> {
+        thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
             s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
             let (mut sizes, mut got) = (Vec::new(), Vec::new());
@@ -1147,8 +1243,7 @@ mod tests {
                 got.extend_from_slice(&buf[..n]);
             }
             (sizes, got)
-        });
-        (port, h)
+        })
     }
 
     /// 헤더 끝(\r\n\r\n)까지 한 바이트씩 읽는다. TLS 데이터를 미리 읽지 않게 하려는 것이다.
@@ -1287,7 +1382,7 @@ mod tests {
         let calls = Arc::new(AtomicU64::new(0));
         let counter = calls.clone();
         let resolver: Arc<Resolver> = Arc::new(
-            move |_host: &str, _doh: bool, _logs: &mut Vec<String>| -> Result<(Vec<Ipv4Addr>, Source), String> {
+            move |_host: &str, _doh: bool, _logs: &mut Vec<String>| -> Result<(Vec<IpAddr>, Source), String> {
                 counter.fetch_add(1, Ordering::SeqCst);
                 Err("해석기를 부르면 안 된다".into())
             },
@@ -1317,6 +1412,178 @@ mod tests {
         assert_eq!(parse_authority("[::1]:443"), Some(("[::1]", 443)));
         assert_eq!(parse_authority("[::1]"), None);
         assert_eq!(parse_authority(":443"), None);
+    }
+
+    /// 주소 계열마다 다르게 동작하는 연결 함수. IPv4 주소는 `v4`, IPv6 주소는 `v6`가 처리한다.
+    fn scripted(
+        v4: impl Fn() -> io::Result<TcpStream> + Send + Sync + 'static,
+        v6: impl Fn() -> io::Result<TcpStream> + Send + Sync + 'static,
+    ) -> Arc<Connector> {
+        Arc::new(move |addr: SocketAddr| -> io::Result<TcpStream> {
+            if addr.is_ipv4() {
+                v4()
+            } else {
+                v6()
+            }
+        })
+    }
+
+    fn refused() -> io::Error {
+        io::Error::new(ErrorKind::ConnectionRefused, "테스트 거절")
+    }
+
+    #[test]
+    fn attempt_order_puts_first_ipv6_right_after_first_ipv4() {
+        let v4a: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let v4b: SocketAddr = "192.0.2.2:443".parse().unwrap();
+        let v6a: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let v6b: SocketAddr = "[2001:db8::2]:443".parse().unwrap();
+        assert_eq!(attempt_order(&[v4a, v4b, v6a, v6b]), VecDeque::from([v4a, v6a, v4b, v6b]));
+        assert_eq!(attempt_order(&[v6a, v6b]), VecDeque::from([v6a, v6b]));
+        assert_eq!(attempt_order(&[v4a, v4b]), VecDeque::from([v4a, v4b]));
+        assert!(attempt_order(&[]).is_empty());
+    }
+
+    #[test]
+    fn ip_label_brackets_only_ipv6() {
+        assert_eq!(ip_label(IpAddr::V4(Ipv4Addr::LOCALHOST)), "127.0.0.1");
+        assert_eq!(ip_label(IpAddr::V6(Ipv6Addr::LOCALHOST)), "[::1]");
+    }
+
+    #[test]
+    fn happy_connect_starts_ipv6_after_delay_when_ipv4_stalls() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let target = listener.local_addr().unwrap();
+        let v4: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let connect = scripted(
+            || {
+                thread::sleep(Duration::from_secs(3));
+                Err(io::Error::new(ErrorKind::TimedOut, "멈춘 IPv4"))
+            },
+            move || TcpStream::connect(target),
+        );
+        let started = Instant::now();
+        let (_s, addr) = happy_connect(&[v4, v6], &connect, IPV6_FALLBACK_DELAY, CONNECT_TIMEOUT).unwrap();
+        assert_eq!(addr, v6, "IPv4가 멈추면 IPv6 첫 주소가 이겨야 한다");
+        assert!(started.elapsed() >= Duration::from_millis(200), "IPv6는 지연 뒤에 시작해야 한다");
+        assert!(started.elapsed() < Duration::from_secs(2), "멈춘 IPv4를 기다리면 안 된다");
+    }
+
+    #[test]
+    fn happy_connect_keeps_ipv4_when_it_connects_within_delay() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let v4 = listener.local_addr().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let v6_calls = Arc::new(AtomicU64::new(0));
+        let counter = v6_calls.clone();
+        let connect = scripted(
+            move || TcpStream::connect(v4),
+            move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Err(refused())
+            },
+        );
+        let (_s, addr) = happy_connect(&[v4, v6], &connect, IPV6_FALLBACK_DELAY, CONNECT_TIMEOUT).unwrap();
+        assert_eq!(addr, v4);
+        assert_eq!(v6_calls.load(Ordering::SeqCst), 0, "IPv4가 지연 안에 이어지면 IPv6를 시도하지 않는다");
+    }
+
+    #[test]
+    fn happy_connect_moves_on_at_once_when_ipv4_is_refused() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let target = listener.local_addr().unwrap();
+        let v4: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let connect = scripted(|| Err(refused()), move || TcpStream::connect(target));
+        let started = Instant::now();
+        // 지연을 10초로 둬서, 기다렸다면 테스트 제한 시간을 넘기게 한다.
+        let (_s, addr) = happy_connect(&[v4, v6], &connect, Duration::from_secs(10), CONNECT_TIMEOUT).unwrap();
+        assert_eq!(addr, v6);
+        assert!(started.elapsed() < Duration::from_secs(5), "거절된 뒤에는 지연을 기다리면 안 된다");
+    }
+
+    #[test]
+    fn happy_connect_reports_every_failure_when_all_attempts_fail() {
+        let v4: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let connect = scripted(|| Err(refused()), || Err(refused()));
+        let failures = happy_connect(&[v4, v6], &connect, IPV6_FALLBACK_DELAY, CONNECT_TIMEOUT).unwrap_err();
+        assert_eq!(failures.len(), 2);
+        assert!(failures.iter().all(|(k, _)| *k == ConnectFailure::Refused));
+    }
+
+    #[test]
+    fn happy_connect_times_out_a_stalled_attempt() {
+        let v4: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let connect = scripted(
+            || {
+                thread::sleep(Duration::from_secs(2));
+                Err(refused())
+            },
+            || Err(refused()),
+        );
+        let failures =
+            happy_connect(&[v4], &connect, IPV6_FALLBACK_DELAY, Duration::from_millis(300)).unwrap_err();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].0, ConnectFailure::Timeout);
+    }
+
+    #[test]
+    fn connect_to_bracketed_ipv6_literal_is_forwarded_and_logged_in_brackets() {
+        let _g = serial();
+        let Some(upstream_listener) = low_listener_v6() else {
+            eprintln!("IPv6 루프백(::1)이 없어 건너뜀");
+            return;
+        };
+        let up_port = upstream_listener.local_addr().unwrap().port();
+        let hello = client_hello("www.example.test");
+        let upstream = fake_upstream_on(upstream_listener, hello.len());
+        let (tx, rx) = channel();
+        let (proxy_port, _h) =
+            start_with_resolver(low_port(), loopback_resolver(), settings_with(true, false), no_user_list(), tx)
+                .unwrap();
+
+        let mut c = connect_via(proxy_port, &format!("[::1]:{up_port}"));
+        c.write_all(&hello).unwrap();
+
+        let (_, got) = upstream.join().unwrap();
+        assert_eq!(got, hello, "업스트림이 받은 바이트가 원본과 다르다");
+        let line = wait_log(&rx, "→ [::1]");
+        assert!(line.contains("IP 리터럴"), "{line}");
+    }
+
+    #[test]
+    fn connect_falls_back_to_ipv6_when_ipv4_is_refused_through_proxy() {
+        let _g = serial();
+        let Some(v6_listener) = low_listener_v6() else {
+            eprintln!("IPv6 루프백(::1)이 없어 건너뜀");
+            return;
+        };
+        let port = v6_listener.local_addr().unwrap().port();
+        let hello = client_hello("www.example.test");
+        // 같은 포트의 127.0.0.1에는 리스너가 없으므로 IPv4 시도는 거절된다.
+        let upstream = fake_upstream_on(v6_listener, hello.len());
+        let resolver: Arc<Resolver> = Arc::new(
+            |host: &str, _doh: bool, logs: &mut Vec<String>| -> Result<(Vec<IpAddr>, Source), String> {
+                logs.push(format!("테스트 해석 {host}"));
+                Ok((
+                    vec![IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)],
+                    Source::Doh,
+                ))
+            },
+        );
+        let (tx, rx) = channel();
+        let (proxy_port, _h) =
+            start_with_resolver(low_port(), resolver, settings_with(true, false), no_user_list(), tx).unwrap();
+
+        let mut c = connect_via(proxy_port, &format!("www.example.test:{port}"));
+        c.write_all(&hello).unwrap();
+
+        let (_, got) = upstream.join().unwrap();
+        assert_eq!(got, hello, "업스트림이 받은 바이트가 원본과 다르다");
+        let line = wait_log(&rx, "→ [::1]");
+        assert!(line.contains("DoH"), "{line}");
     }
 
     #[test]
@@ -1730,7 +1997,7 @@ mod tests {
     #[test]
     fn empty_resolver_answer_is_dns_failure() {
         let resolver: Arc<Resolver> = Arc::new(
-            |_host: &str, _doh: bool, _logs: &mut Vec<String>| -> Result<(Vec<Ipv4Addr>, Source), String> {
+            |_host: &str, _doh: bool, _logs: &mut Vec<String>| -> Result<(Vec<IpAddr>, Source), String> {
                 Ok((Vec::new(), Source::System))
             },
         );

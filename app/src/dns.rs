@@ -338,7 +338,6 @@ pub fn resolve_all_cached(
 
 /// `resolve_all_cached`와 같은 캐시를 쓰되, DoH이면 AAAA도 묻고 IPv4 주소를 앞에, IPv6 주소를 뒤에 둔 목록을 돌려준다.
 /// 두 종류 요청은 캐시 항목을 따로 쓴다. 기존 호출자는 IPv4만 받으므로 `resolve_all_cached`의 시그니처는 그대로 둔다.
-#[allow(dead_code)]
 pub fn resolve_addrs_cached(
     cfg: &Arc<ClientConfig>,
     host: &str,
