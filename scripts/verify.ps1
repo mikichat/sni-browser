@@ -215,7 +215,7 @@ $examplesOk = $false
 
 try {
     # 1. 앱 빌드와 경고 집계
-    Write-Host '[1/8] cargo build (app/)'
+    Write-Host '[1/9] cargo build (app/)'
     $run = Invoke-Limited $cargo @('build') $app $TimeoutSec
     $buildOk = ($run.Code -eq 0 -and -not $run.TimedOut)
     if ($buildOk) {
@@ -227,7 +227,7 @@ try {
     Add-Row 'cargo build' (Get-Status $buildOk) $detail $run.Seconds
 
     # 2. 예제 빌드(play_check 포함)
-    Write-Host '[2/8] cargo build --examples'
+    Write-Host '[2/9] cargo build --examples'
     $run = Invoke-Limited $cargo @('build', '--examples') $app $TimeoutSec
     $examplesOk = ($run.Code -eq 0 -and -not $run.TimedOut)
     if ($examplesOk) {
@@ -239,7 +239,7 @@ try {
     Add-Row 'cargo build --examples' (Get-Status $examplesOk) $detail $run.Seconds
 
     # 3. 테스트 통과, 실패, 무시 수 파싱
-    Write-Host '[3/8] cargo test'
+    Write-Host '[3/9] cargo test'
     $run = Invoke-Limited $cargo @('test') $app $TimeoutSec
     $tests = Sum-Tests ($run.Out + "`n" + $run.Err)
     $testOk = ($run.Code -eq 0 -and -not $run.TimedOut -and $tests.Blocks -gt 0 -and $tests.Failed -eq 0)
@@ -254,7 +254,7 @@ try {
     Add-Row 'cargo test' (Get-Status $testOk) $detail $run.Seconds
 
     # 4. 자체 진단: 임시 폴더에서 --selftest www.youtube.com 이 OK로 끝나는지 본다
-    Write-Host '[4/8] exe --selftest www.youtube.com'
+    Write-Host '[4/9] exe --selftest www.youtube.com'
     if (-not $buildOk) {
         Add-Row '--selftest www.youtube.com' 'SKIP' '빌드 실패로 건너뜀' 0
     } else {
@@ -271,7 +271,7 @@ try {
     }
 
     # 5. 프록시 스모크: 빈 포트에 --proxy-only를 띄우고 curl.exe로 HTTP 200을 확인한 뒤 프로세스를 끈다
-    Write-Host '[5/8] exe --proxy-only (빈 포트) + curl.exe -x'
+    Write-Host '[5/9] exe --proxy-only (빈 포트) + curl.exe -x'
     if (-not $buildOk) {
         Add-Row 'curl -x 프록시 HTTP 200' 'SKIP' '빌드 실패로 건너뜀' 0
     } else {
@@ -280,7 +280,7 @@ try {
     }
 
     # 6. 유튜브 재생 판정(play_check). -Quick이면 생략한다
-    Write-Host '[6/8] examples play_check (유튜브 재생 판정)'
+    Write-Host '[6/9] examples play_check (유튜브 재생 판정)'
     if ($Quick) {
         Add-Row 'play_check 재생' 'SKIP' '-Quick 으로 생략' 0
     } elseif (-not $examplesOk) {
@@ -311,7 +311,7 @@ try {
     }
 
     # 7. 팝업 검사(popup_check). 새 창 요청이 차단되는지 본다. 없으면 SKIP, -Quick이면 생략한다
-    Write-Host '[7/8] examples popup_check (팝업 차단 검사)'
+    Write-Host '[7/9] examples popup_check (팝업 차단 검사)'
     if ($Quick) {
         Add-Row 'popup_check 팝업' 'SKIP' '-Quick 으로 생략' 0
     } elseif (-not $examplesOk) {
@@ -355,7 +355,7 @@ try {
     }
 
     # 8. 가림막 검사(overlay_check). 예제 파일이 없으면 SKIP하고 실패로 치지 않는다. -Quick이어도 실행한다
-    Write-Host '[8/8] examples overlay_check (가림막 검사)'
+    Write-Host '[8/9] examples overlay_check (가림막 검사)'
     if (-not (Test-Path -LiteralPath $overlaySource)) {
         Add-Row 'overlay_check 가림막' 'SKIP' 'overlay_check 예제 없음' 0
     } elseif (-not $examplesOk) {
@@ -386,6 +386,32 @@ try {
             Add-Row 'overlay_check 가림막' 'FAIL' $failLine.Trim() $run.Seconds
         } else {
             Add-Row 'overlay_check 가림막' 'FAIL' "결과 줄 확인 실패 · 종료 코드 $($run.Code)" $run.Seconds
+        }
+    }
+
+    # 9. 입력 회귀 검사(input_check). 릴리스 exe를 메인 창에 입력을 보내 기록 줄("입력: <종류> x,y")로 확인한다. exe가 없으면 SKIP하고 -Quick이어도 실행한다
+    Write-Host '[9/9] examples input_check (입력 회귀 검사)'
+    $releaseExe = Join-Path $target 'release\unicorn-https-browser.exe'
+    $inputExample = Join-Path $target 'debug\examples\input_check.exe'
+    if (-not (Test-Path -LiteralPath $releaseExe)) {
+        Add-Row 'input_check 입력' 'SKIP' 'release exe 없음' 0
+    } elseif (-not $examplesOk) {
+        Add-Row 'input_check 입력' 'SKIP' '예제 빌드 실패로 건너뜀' 0
+    } elseif (-not (Test-Path -LiteralPath $inputExample)) {
+        Add-Row 'input_check 입력' 'FAIL' 'input_check 실행 파일이 없다' 0
+    } else {
+        # 예제가 앱을 임시 APPDATA와 WEBVIEW2_USER_DATA_FOLDER로 띄우므로 실제 사용자 설정은 건드리지 않는다
+        $run = Invoke-Limited $inputExample @($releaseExe) $work $TimeoutSec
+        $okLine = Find-Line $run.Out 'INPUT_CHECK_OK'
+        $failLine = Find-Line $run.Out '^INPUT_CHECK_FAIL'
+        if ($run.TimedOut) {
+            Add-Row 'input_check 입력' 'FAIL' (Get-Note $run) $run.Seconds
+        } elseif ($okLine -and $run.Code -eq 0) {
+            Add-Row 'input_check 입력' 'PASS' $okLine.Trim() $run.Seconds
+        } elseif ($failLine) {
+            Add-Row 'input_check 입력' 'FAIL' $failLine.Trim() $run.Seconds
+        } else {
+            Add-Row 'input_check 입력' 'FAIL' "결과 줄 확인 실패 · 종료 코드 $($run.Code)" $run.Seconds
         }
     }
 
