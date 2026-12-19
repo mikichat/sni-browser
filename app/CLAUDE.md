@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 프로젝트 개요
 
-Windows용 Rust 데스크톱 브라우저다. 본문은 WebView2 자식 웹뷰(wry 0.58)가 그리고, 웹뷰는 앱 안의 로컬 HTTP 프록시(127.0.0.1, `src/proxy.rs`)만 쓴다. 프록시는 CONNECT 요청의 첫 TLS 레코드(ClientHello)를 SNI 근처에서 나눠 보내고, 이름은 DoH(1.1.1.1 → 1.0.0.1 → 8.8.8.8 순서 대체)로 해석한다. UI는 eframe 0.29 (glow) + egui 0.29, TLS는 rustls 0.23 (ring, webpki-roots)을 쓴다.
+Windows용 Rust 데스크톱 브라우저다. 본문은 WebView2 자식 웹뷰(wry 0.58)가 그리고, 웹뷰는 앱 안의 로컬 HTTP 프록시(127.0.0.1, `src/proxy.rs`)만 쓴다. 프록시는 CONNECT 요청의 첫 TLS 레코드(ClientHello)를 SNI 근처에서 나눠 보내고, 이름은 DoH(1.1.1.1, 1.0.0.1, 8.8.8.8에 질의 경쟁)로 해석한다. UI는 eframe 0.29 (glow) + egui 0.29, TLS는 rustls 0.23 (ring, webpki-roots)을 쓴다.
 
 원본 `UnicornHTTPS-core.dll`의 동작에 대한 기준은 `MECHANICS.md`다. 원본에서 확인한 내용과 추정한 내용의 구분도 거기 있다. `mechanics.json`은 값 목록이고 코드는 읽지 않는다.
 
@@ -41,8 +41,8 @@ Windows용 Rust 데스크톱 브라우저다. 본문은 WebView2 자식 웹뷰(w
 
 - `src/main.rs`: CLI 인자와 egui `App`. 상단 툴바(◀ ▶ ⟳ ■, 주소창, "이동", "SNI 쪼개기", "암호화 DNS (DoH)", "TLS 레코드 분할" 체크박스, "팝업:" 콤보박스("뒤에서 열기(권장)"·"가짜 열기"·"차단"·"같은 화면"), "광고 도메인 차단" 체크박스, 차단 목록이 있을 때 "차단된 팝업 N" 메뉴. 메뉴 항목의 "이 도메인 차단"은 호스트에서 등록 도메인(`dns::registrable_domain`)을 만들어 `blocklist.txt`에 한 줄 추가하고 결과를 기록에 남긴다), 본문 영역의 `BrowserView`, 하단 "패킷 처리 기록"(최근 400줄, "지우기"·"접기"·"펼치기")이 있다. 설정 파일 `settings.json`의 `popup_policy`는 `background`/`fake`/`block`/`same`이고 기본은 `background`며, 예전 `popup_block`(bool) 키는 더 이상 읽지 않는다(키가 없거나 모르는 값이면 예전 키만 있어도 `background`). 뒤에서 열기는 `뒤에서 연 팝업: <주소> (15초 후 닫음)`와 `뒤에서 연 팝업 닫음: <호스트>` 줄을 남긴다. `block_ads`는 기본 `false`이며 "광고 도메인 차단" 체크박스가 `ProxyConfig.block_ads` 원자값을 바꾼다. 이 값은 내장 목록에만 적용되고 사용자 규칙에는 영향을 주지 않는다. 정책을 바꾸면 `set_popup_policy`를 부르고 "다음 페이지 로드부터 적용됩니다" 로그를 남긴다. 영상 상태 줄은 `영상 재생 시작: <호스트>`, 10초 간격 `영상 재생 중: <호스트> t=<초>초`, `영상 일시정지`를 이 기록에 남긴다. 단축키는 `egui_shortcut`(egui에 포커스가 있을 때)과 웹뷰의 `UiEvent::Shortcut`(웹뷰에 포커스가 있을 때)이 같은 `apply_shortcut`으로 처리한다. 전체 화면이면 툴바와 기록 패널을 숨긴다. 시작할 때 `proxy::start(0, ...)`로 프록시를 띄우고 그 포트를 웹뷰 인자로 넘긴다. 텍스트 경로 `fetch()`는 `--selftest`에서만 쓴다.
 - `src/webview.rs`: `BrowserView`. wry 자식 웹뷰를 eframe 창 안에 붙이고 탐색, 이벤트, 다운로드를 감싼다. `stop`, `focus`, `focus_parent`, `url`을 쓴다. 초기화 스크립트(`init_script`)는 Ctrl+L, F6, Alt+←/→, F5, Ctrl+R, Esc를 잡아 IPC로 보내고(Esc 외에는 페이지 동작을 막는다), 포커스·마우스 누름·`fullscreenchange`를 알린다. SPA 주소 변경과 제목 변화, 모든 프레임의 `video` 재생 상태(`play`·`playing`·`pause`·`ended`, `timeupdate` 2초 간격, 이미 재생 중인 video는 붙이자마자 즉시)를 IPC로 보낸다. iframe에서 초기화 스크립트가 첫 `about:blank` 문서 시점에 실행되는 경우가 있어, 지금 `document`를 0.5초마다 다시 훑어 새 문서에 MutationObserver와 리스너를 다시 붙이고 늦게 추가된 video도 감시한다. 새 창 요청(`window.open`, `target="_blank"`)은 `PopupPolicy`가 정한다. `Background`(뒤에서 열기)는 `NewWindowResponse::Create`로 숨긴 웹뷰를 실제 창으로 넘겨주고(페이지의 `window.open`은 opener 관계가 있는 실제 창을 받는다), 팝업 주소를 화면에 보이지 않는 1×1 웹뷰에서 15초 동안 실제로 로드한 뒤 닫는다. 같은 환경(프로필·프록시 인자)을 쓰고, 동시에 최대 2개(초과 시 가장 오래된 것 교체)이며 소리를 끄고, 숨긴 웹뷰 안의 추가 팝업은 막는다. `FakeOpen`은 실제 창 없이 열린 것처럼 보이는 Proxy 창 객체를 돌려주고 `가짜 열기: <주소>`를 차단 목록에 남긴다. `Block`은 새 창을 만들지 않고 `null`을 돌려주며 주소를 차단 목록에 남기고, `SameView`는 같은 웹뷰에서 연다. 앱의 기본 정책은 `Background`이며 `new_with_policy`로 만들어 첫 페이지와 모든 프레임에 초기 정책을 박는다. 예제 호환을 위해 `BrowserView::new`의 기본값은 `Block`이다. 초기화 정책을 모든 프레임 스크립트에 박고, 최상위 프레임의 `window.__sniSetPopupPolicy`가 `postMessage`로 하위 프레임에 전파한다. `poll_events`가 `LoadStarted`/`LoadFinished`를 보면 현재 정책을 다시 심으므로 `set_popup_policy` 변경은 새 창 핸들러에 바로, 각 프레임 `window.open` 래퍼에는 다음 최상위 페이지 로드부터 적용된다. `poll_blocked_popups`가 차단 목록을, `poll_video_status`가 모든 프레임의 `VideoStatus`(프레임 주소, `current_time`, `paused`)를 가져온다. 웹뷰 인자는 `browser_args`가 만든다(`--disable-quic`, `--autoplay-policy=no-user-gesture-required`, `--proxy-server`). 사용자 데이터 폴더는 `%LOCALAPPDATA%\UnicornHttpsBrowser\WebView2`다. `examples/webview_demo.rs`, `play_check.rs`, `popup_check.rs`가 `#[path]`로 직접 불러 쓴다.
-- `src/proxy.rs`: 127.0.0.1의 HTTP 프록시다. 사용자 규칙(`blocklist.txt`)은 `block_ads`와 상관없이 항상 막고, 내장 목록은 `block_ads`(기본 끔)가 켜져 있을 때만 막는다. 차단 대상 CONNECT와 평문 HTTP 요청에는 업스트림 연결·이름 해석 없이 `403 Forbidden`(본문 `광고 도메인 차단`)을 보내고 `광고 도메인 차단: <호스트>` 로그를 남긴다. `add_user_block_domain`은 메뉴의 "이 도메인 차단"이 부르며 입력을 정규화해 `blocklist.txt`에 도메인 한 줄을 더하고 활성 목록을 즉시 다시 읽는다(다음 연결부터 적용, 이미 있으면 파일을 바꾸지 않고 성공). 규칙은 내장 33개(`dns.rs`의 `DEFAULT_AD_DOMAINS`)와 사용자 목록으로 나뉘며 `AdBlocklist::is_blocked_with(host, now, builtin)`로 판정한다. 사용자 목록은 한 줄에 도메인 하나, `#` 뒤 주석, 앞뒤 `.` 제거, 소문자, 공백 포함 줄 무시, 도메인과 하위 도메인 일치이며 60초마다 수정 시각을 확인해 바뀐 경우에만 다시 읽는다. 시작 로그는 `광고 차단 목록 기본 33개, 사용자 N개`다. CONNECT는 업스트림에 먼저 연결하고 200을 보낸 뒤, 클라이언트의 첫 TLS 레코드를 `split_plan` 구간대로 나눠 쓰고 양방향으로 중계한다. 평문 `http://` 요청은 origin-form으로 바꿔 전달하며 나누지 않는다. 다중 IP는 주소마다 5초 제한으로 순서대로 시도한다. 첫 레코드는 200 뒤 30초 안에 받아야 한다.
-- `src/dns.rs`: `resolve_all`은 IPv4 리터럴 → DoH(`tls::doh_query`) → 시스템 DNS 순서다. `resolve_all_cached`는 (소문자 호스트, DoH 여부)를 키로 캐시한다. 성공은 DoH 응답의 최소 A 레코드 TTL을 30초~5분으로 잘라 저장하고(TTL을 모르면 5분), 실패는 30초 부정 캐시한다. 같은 키의 동시 질의는 한 번만 보내고 결과를 나눈다. 캐시는 프록시만 쓰고, `--selftest`의 `fetch`는 캐시 없는 `resolve`를 쓴다.
+- `src/proxy.rs`: 127.0.0.1의 HTTP 프록시다. 사용자 규칙(`blocklist.txt`)은 `block_ads`와 상관없이 항상 막고, 내장 목록은 `block_ads`(기본 끔)가 켜져 있을 때만 막는다. 차단 대상 CONNECT와 평문 HTTP 요청에는 업스트림 연결·이름 해석 없이 `403 Forbidden`(본문 `광고 도메인 차단`)을 보내고 `광고 도메인 차단: <호스트>` 로그를 남긴다. `add_user_block_domain`은 메뉴의 "이 도메인 차단"이 부르며 입력을 정규화해 `blocklist.txt`에 도메인 한 줄을 더하고 활성 목록을 즉시 다시 읽는다(다음 연결부터 적용, 이미 있으면 파일을 바꾸지 않고 성공). 규칙은 내장 33개(`dns.rs`의 `DEFAULT_AD_DOMAINS`)와 사용자 목록으로 나뉘며 `AdBlocklist::is_blocked_with(host, now, builtin)`로 판정한다. 사용자 목록은 한 줄에 도메인 하나, `#` 뒤 주석, 앞뒤 `.` 제거, 소문자, 공백 포함 줄 무시, 도메인과 하위 도메인 일치이며 60초마다 수정 시각을 확인해 바뀐 경우에만 다시 읽는다. 시작 로그는 `광고 차단 목록 기본 33개, 사용자 N개`다. CONNECT는 업스트림에 먼저 연결하고 200을 보낸 뒤, 클라이언트의 첫 TLS 레코드를 `split_plan` 구간대로 나눠 쓰고 양방향으로 중계한다. 중계 중 양방향 모두 120초 동안 데이터가 오가지 않으면 연결을 끊는다. 평문 `http://` 요청은 origin-form으로 바꿔 전달하며 나누지 않는다. 다중 IP는 주소마다 5초 제한으로 순서대로 시도한다. 첫 레코드는 200 뒤 30초 안에 받아야 한다.
+- `src/dns.rs`: `resolve_all`은 IPv4 리터럴 → DoH 질의 경쟁(`tls::doh_query`, `1.1.1.1`·`1.0.0.1`·`8.8.8.8`에 질의해 먼저 받은 성공 응답을 쓴다) → 시스템 DNS 순서다. `resolve_all_cached`는 (소문자 호스트, DoH 여부)를 키로 캐시한다. 성공은 DoH 응답의 최소 A 레코드 TTL을 30초~5분으로 잘라 저장하고(TTL을 모르면 5분), 실패는 30초 부정 캐시한다. 같은 키의 동시 질의는 한 번만 보내고 결과를 나눈다. 캐시는 프록시만 쓰고, `--selftest`의 `fetch`는 캐시 없는 `resolve`를 쓴다.
 - `src/tls.rs`: `split_plan`(조각 구간을 계산하는 순수 함수), `send_first_flight`(ClientHello를 조각으로 쓰고 조각 사이 2ms를 쉰다), `connect_tls`, `http_over_tls`, `doh_query`(`DOH_SERVERS` 순서로 시도한다). DoH 연결은 쉬는 연결을 풀 전체에 최대 4개(`DOH_POOL_MAX`)까지 두고, keep-alive 응답이면 같은 서버 IP로 가는 다음 질의에 재사용한다. 재사용 연결이 실패하면 새 연결로 한 번 다시 한다. `dechunk`는 진단 경로(`fetch`)와 테스트에서 쓴다.
 - `src/hello.rs`: `find_sni()`가 ClientHello에서 SNI 호스트명의 오프셋과 길이를 찾는다. 찾지 못하면 분할하지 않는다.
 - `src/doh.rs`: DNS 질의 생성(`build_query`)과 A 레코드 파싱(`parse_answers`)을 맡는다.
@@ -54,6 +54,14 @@ Windows용 Rust 데스크톱 브라우저다. 본문은 WebView2 자식 웹뷰(w
 - `examples/overlay_check.rs`: 가림막·레이어 광고 제거 판정 하네스다(`OVERLAY_CHECK_OK`/`OVERLAY_CHECK_FAIL`). 로컬 HTTP 페이지만 쓴다.
 - `examples/webview_demo.rs`: 웹뷰 래퍼를 단독으로 띄우는 데모다.
 - `examples/dpi_probe.rs`: 분할 전략을 바꿔 가며 차단 여부를 보는 실험 도구다. 제품 코드가 아니다.
+- `src/bookmarks.rs`: 북마크 저장과 불러오기다(`%APPDATA%\SNI Browser\` 아래, 경로는 함수 인자로 받는다).
+- `src/history.rs`: 방문 기록 저장과 조회다.
+- `src/omnibox.rs`: 주소창 입력을 주소와 검색어로 나누고 방문 기록에서 자동완성 후보를 낸다. 검색 엔진은 `settings.json`의 `search_engine`(`google`·`duckduckgo`·`bing`·`naver`, 기본 `google`)이다.
+- `src/site_settings.rs`: 사이트(등록 도메인)별 설정을 `sites.json`에 저장한다.
+- `src/logfile.rs`: 패킷 처리 기록 파일(`logs\sni-browser.log`, 2MB × 3 회전)과 패닉 기록(`logs\crash-*.txt`)을 맡는다.
+- `src/page_tools.rs`: 확대·축소와 페이지 내 찾기를 맡는다.
+- `src/downloads.rs`: 다운로드 목록을 맡는다.
+- `src/strategy.rs`: 호스트별 우회 전략 기억(`strategy.json`)과 실패 시 다음 전략 선택을 맡는다.
 
 ## 워커 격리 규칙
 
@@ -78,7 +86,7 @@ Windows용 Rust 데스크톱 브라우저다. 본문은 WebView2 자식 웹뷰(w
 - 사실상 Windows 전용이다. 폰트 경로 `C:\Windows\Fonts\malgun.ttf`가 하드코딩되어 있다. 파일이 없으면 `install_fonts`가 조용히 넘어가서 기본 글꼴로 나오고 한글이 깨질 수 있다.
 - 창은 일반 실행에서 보통 창이다. `with_active(false)`와 `AlwaysOnBottom`은 `--screenshot` 모드에서만 켠다(`main.rs`). 스크린샷이 다른 창에 가려지지 않게 하려는 설정이다.
 - 분할 크기(첫 조각 1바이트, 나머지 64바이트 조각, 2ms 간격)는 원본에서 확인한 값이 아니라 이 프로젝트가 정한 값이다(`tls.rs`와 `proxy.rs`의 주석, `MECHANICS.md`의 estimated 항목).
-- 분할은 연결마다 한 번만 시도한다. 재시도 카운터나 순환 규칙은 구현하지 않았다.
+- 같은 호스트의 연결이 실패하면 다음 우회 전략으로 다시 시도한다. 성공한 전략은 호스트별로 `%APPDATA%\SNI Browser\strategy.json`에 기억한다(`src/strategy.rs`).
 - 체크박스 값(SNI 쪼개기, DoH, TLS 레코드 분할, 광고 도메인 차단)은 `ProxyConfig`의 원자값으로 프록시와 공유한다. 바꾸면 이후 새로 여는 연결부터 적용된다. 광고 도메인 차단은 기본값이 꺼짐이다.
 - 팝업 정책 값은 프록시와 무관하며 `ProxyConfig`를 거치지 않는다. 화면의 "팝업:" 콤보박스가 `popup_policy`(`background`/`fake`/`block`/`same`, 기본 `background`)로 저장하고 `set_popup_policy`로 웹뷰에 전달한다. 바꾸면 새 창 핸들러에는 바로, 각 프레임의 `window.open` 래퍼에는 다음 최상위 페이지 로드부터 적용된다. 앱 시작 시에는 저장된 정책이 첫 페이지와 모든 프레임에 바로 적용된다.
 - 팝업 정책은 새 창 요청만 다룬다. 같은 화면의 페이지 이동(스크립트 주소 변경, 리다이렉트)은 막지 않는다. `FakeOpen`과 `Block`은 새 창을 만들지 않으므로 팝업 안의 동작은 볼 수 없고, 창 객체에 기대는 스크립트에만 효과가 있다. `Background`는 화면에 없는 숨김 웹뷰에서 팝업 주소를 실제로 로드하므로 트래픽과 추적 쿠키가 생긴다. 가짜 창은 흔한 속성·메서드만 흉내 내는 Proxy 객체라 특수 API는 동작하지 않을 수 있다.
