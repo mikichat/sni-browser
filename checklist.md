@@ -424,3 +424,14 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 - [ ] r25-pool (MCode): 국가별 출구(필요할 때 연결, 10분 유휴 정리, 다른 나라로 넘어가지 않음), TCP+UDP 후보
 - [ ] r25-ui (Haiku): `sites.json` country, 패널 출구 나라 선택, 칩 "VPN JP"
 - [ ] 병합·실측·0.15.0(승인 필요)
+
+## 라운드 25 — 출구 풀 국가별 출구와 UDP 후보 (r25-pool 워커)
+
+- [x] `dial_in(.., Some("JP"))`: 건강한 JP 출구가 있으면 라우터 정책(사이트 고정·경쟁)으로 고르고, 없으면 JP 후보(가까운 순) 최대 2곳에 동시 연결해 첫 출구가 붙을 때까지 기다림. 실패는 `io::Error("<국가> 출구를 붙이지 못했습니다: <사유>")`, 다른 나라 출구로 넘어가지 않음
+- [x] 국가 출구 묶음(`CountryPool`): 국가당 최대 2개, 전체(기본+국가) 10개 상한, 10분 유휴(열린 연결·시도 중 없음) 시 닫음, 실패 서버 30분 기억·헬스 점검 교체 적용
+- [x] 기본 출구 후보는 국가 필터(`vpn_countries`) 유지, 국가 출구는 필터 무관. 후보에 UDP 포함(`pool_candidates`·`country_candidates`), `Proto::Tcp`는 `Session::connect`, `Proto::Udp`는 `Session::connect_udp` 호출(미지원이면 그 서버 실패)
+- [x] UDP 지연은 TCP connect로 잴 수 없어 VPN Gate 목록 `ping_ms`를 쓰고, 기본 출구 순서에서 TCP 우선 여유 25 ms(`UDP_LATENCY_MARGIN_MS`)를 더해 확실히 짧을 때만 UDP를 먼저 씀. 국가 출구는 TCP 후보를 가까운 순으로 먼저, 모자라거나 실패할 때만 UDP
+- [x] `status()`의 `ExitStatus`에 국가 출구 포함, `summary`에 "출구 0/1 연결됨 · JP 1" 형식. `SiteRouter`는 다른 출구 묶음(기본↔국가)의 고정을 버리고 새 묶음에서 경쟁·재고정
+- [x] `vpn_bench --country JP` 옵션 추가(example.com:80 GET, 2MB 다운로드 처리량)
+- [x] 실측(2026-12-21, 최신 목록 1,333,709바이트, `--country JP`): JP 출구 1(vpn615046637) 연결 1.01초(다른 JP 후보 1곳 AUTH_FAILED 건너뜀), example.com 200 OK 928바이트, 2MB 다운로드 0.61초 3.26 MB/s
+- [x] 검증: `cargo build` 경고 0, `cargo test` 899 통과·0 실패·16 무시(기준 889 + 신규 10)

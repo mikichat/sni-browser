@@ -266,3 +266,13 @@
 - 학습 목록은 빈 `Vec`과 `// R24 통합` 자리로 둔다. `routes.learned()`가 생기면 그 Vec을 채우고, "해제"의 `routes.forget`을 연결한다.
 - App의 `routes`는 아직 `ProxyConfig`와 다른 Arc다. 생성식은 이 Task 범위 밖이라 건드리지 않았고, 통합 때 `// R24 통합` 주석 자리에서 묶는다.
 - git: 이 브랜치(`mikichat/r24-ui`)에는 upstream이 없어 `git pull`을 할 수 없었다. 지휘자 지시에 따라 push하지 않았다.
+
+## 2026-12-21 라운드 25 — 출구 풀 국가별 출구와 UDP 후보 워커 결정
+
+- 국가 출구는 기본 출구(`State.exits`)와 따로 `CountryPool` 맵에 둔다. 목록 전체(`State.servers`)를 bootstrap에서 저장해 두고 국가 출구는 `vpn_countries` 필터와 무관하게 그 나라 서버만 고른다.
+- `dial_in(.., Some(code))`는 그 나라 건강한 출구가 없으면 후보 수만큼(최대 2, 전체 상한 10 안) 워커를 띄우고 Condvar로 첫 출구를 기다린다. 후보가 없거나 모두 실패하면 기다리지 않고 `io::Error(NotConnected, "<국가> 출구를 붙이지 못했습니다: <사유>")`로 끝낸다. 다리 연결 실패 재시도(fallback)도 같은 나라 출구 안에서만 한다.
+- 국가 출구 유휴 정리 기준 시각은 주입 가능한 `Core.clock`을 쓴다. `last_used`는 dial_in·시도 중·열린 연결이 있을 때 갱신하고, 10분 동안 활동이 없으면 health_check가 출구를 닫고 router.forget_exit를 부른다.
+- UDP 지연 측정: TCP connect 측정으로는 UDP 서버를 잴 수 없어 VPN Gate 목록의 `ping_ms`를 대신 쓴다(OpenVPN 하드 리셋 왕복 측정은 이번 범위에서 하지 않음). 기본 출구 순서는 UDP에 `UDP_LATENCY_MARGIN_MS=25`를 더해 TCP 40 ms와 UDP ping 5 ms일 때만 UDP가 앞선다(동률이면 TCP 먼저). 국가 출구는 TCP 후보(가까운 순)를 먼저 두고 UDP 후보를 뒤에 두어, TCP가 2개 미만이거나 실패했을 때만 UDP가 뽑힌다.
+- `Session::connect_udp`는 이 브랜치(a3946fe)에서 아직 미지원 오류를 돌려주므로 UDP 후보는 시도하면 실패로 기억된다. r25-udp 병합 뒤 그대로 동작한다.
+- `SiteRouter`는 고정 출구 id가 이번 route 호출의 출구 목록에 없으면(다른 묶음의 출구) 그 고정을 지우고 새 묶음에서 경쟁한다. 같은 사이트가 기본 출구에 고정된 뒤 국가 출구로 바뀌어도 다시 고정된다.
+- 실측 `vpn_bench --country JP`: JP 출구 1(vpn615046637) 1.01초 연결, example.com:80 200 OK, speed.cloudflare.com 2MB 0.61초 3.26 MB/s. 기본 출구 후보는 `countries: ["__none__"]`로 비워 국가 경로만 쓴다.
