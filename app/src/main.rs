@@ -56,6 +56,7 @@ use rustls::ClientConfig;
 
 use omnibox::{Interpretation, SearchEngine};
 use proxy::ProxyConfig;
+use vpn_api::{ExitId, ExitStatus, VpnDialer, VpnStatus};
 use tabstrip::{TabAction, TabView};
 use tabs::{TabId, Tabs};
 use theme::color;
@@ -75,6 +76,17 @@ const MAX_REDIRECTS: usize = 5;
 
 /// 패킷 처리 기록 패널에 남기는 최대 줄 수.
 const LOG_LIMIT: usize = 400;
+
+/// VPN 출구 수의 최소·최대와 기본값. 설정 파일의 `vpn_exits`도 이 범위로 자른다.
+const VPN_EXITS_MIN: usize = 1;
+const VPN_EXITS_MAX: usize = 6;
+const VPN_EXITS_DEFAULT: usize = 3;
+/// ⋯ 메뉴의 사이트 고정 목록에 보여 주는 최대 줄 수. 나머지는 "외 N개"로 센다.
+const VPN_PIN_LIST_MAX: usize = 10;
+/// VPN 출구 상태를 다시 읽는 간격. 패널이나 출구 목록이 열려 있을 때만 읽는다.
+const VPN_STATUS_INTERVAL: Duration = Duration::from_secs(1);
+/// VPN 첫 켬 때 기록에 한 번 남기고, VPN 모드가 켜져 있는 동안 패널에 보여 주는 안내.
+const VPN_NOTICE: &str = "무료 공개 VPN(VPN Gate) 운영자는 평문 트래픽을 볼 수 있습니다. HTTPS 인증서 검증은 그대로 유지됩니다. 로그인·결제는 주의하세요.";
 
 /// 명령줄에 주소가 없을 때 여는 주소.
 const HOME_URL: &str = "https://www.youtube.com/";
@@ -329,7 +341,7 @@ fn install_fonts(ctx: &egui::Context) {
 }
 
 /// 설정 파일(`%APPDATA%\SNI Browser\settings.json`)에 저장하는 값이다.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Settings {
     split_sni: bool,
     use_doh: bool,
@@ -352,6 +364,14 @@ struct Settings {
     check_updates: bool,
     /// 마지막 업데이트 확인 시각(유닉스 초). 0이면 한 번도 확인하지 않았다.
     last_update_check: u64,
+    /// VPN 모드(무료 공개 VPN 병렬). 기본은 끔이다.
+    vpn_mode: bool,
+    /// VPN 출구 수(1~6). 기본은 3이다.
+    vpn_exits: usize,
+    /// VPN 국가 약자 목록(쉼표 구분, 대문자). 빈 값이면 전체 국가다. 저장 전에 정규화한다.
+    vpn_countries: String,
+    /// VPN 첫 켬 안내를 이미 기록했는지. 기본은 아직 아님이다.
+    vpn_notice_seen: bool,
 }
 
 impl Default for Settings {
@@ -369,6 +389,10 @@ impl Default for Settings {
             log_panel_open: false,
             check_updates: true,
             last_update_check: 0,
+            vpn_mode: false,
+            vpn_exits: VPN_EXITS_DEFAULT,
+            vpn_countries: String::new(),
+            vpn_notice_seen: false,
         }
     }
 }
@@ -782,7 +806,7 @@ fn save_settings(s: &Settings) -> Result<(), String> {
 /// 설정 값을 JSON 텍스트로 만든다. 값이 bool, 숫자, 문자열뿐이라 직접 쓴다.
 fn format_settings(s: &Settings) -> String {
     format!(
-        "{{\n  \"split_sni\": {},\n  \"use_doh\": {},\n  \"tls_record_split\": {},\n  \"popup_policy\": \"{}\",\n  \"block_ads\": {},\n  \"remove_overlays\": {},\n  \"restore_session\": {},\n  \"log_panel_open\": {},\n  \"check_updates\": {},\n  \"last_update_check\": {},\n  \"search_engine\": \"{}\",\n  \"window_width\": {},\n  \"window_height\": {}\n}}\n",
+        "{{\n  \"split_sni\": {},\n  \"use_doh\": {},\n  \"tls_record_split\": {},\n  \"popup_policy\": \"{}\",\n  \"block_ads\": {},\n  \"remove_overlays\": {},\n  \"restore_session\": {},\n  \"log_panel_open\": {},\n  \"check_updates\": {},\n  \"last_update_check\": {},\n  \"vpn_mode\": {},\n  \"vpn_exits\": {},\n  \"vpn_countries\": \"{}\",\n  \"vpn_notice_seen\": {},\n  \"search_engine\": \"{}\",\n  \"window_width\": {},\n  \"window_height\": {}\n}}\n",
         s.split_sni,
         s.use_doh,
         s.tls_record_split,
@@ -793,6 +817,11 @@ fn format_settings(s: &Settings) -> String {
         s.log_panel_open,
         s.check_updates,
         s.last_update_check,
+        s.vpn_mode,
+        s.vpn_exits,
+        // 정규화한 값은 영문자와 쉼표뿐이라 따옴표 안에 그대로 써도 JSON이 깨지지 않는다.
+        normalize_vpn_countries(&s.vpn_countries),
+        s.vpn_notice_seen,
         s.search_engine.key(),
         s.window[0],
         s.window[1]
@@ -805,6 +834,16 @@ fn json_raw<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     let after = after.trim_start().strip_prefix(':')?.trim_start();
     let end = after.find([',', '}', '\n']).unwrap_or(after.len());
     Some(after[..end].trim())
+}
+
+/// JSON 텍스트에서 `"key": "문자열"`의 문자열 값을 찾는다. 값에 쉼표가 있어도 따옴표 사이 전부를 준다.
+/// 값이 문자열이 아니면 None이다.
+fn json_str(text: &str, key: &str) -> Option<String> {
+    let (_, after) = text.split_once(format!("\"{key}\"").as_str())?;
+    let after = after.trim_start().strip_prefix(':')?.trim_start();
+    let body = after.strip_prefix('"')?;
+    let end = body.find('"')?;
+    Some(body[..end].to_owned())
 }
 
 /// 설정 파일 본문을 읽는다. 없거나 잘못된 항목은 그 항목만 기본값을 쓴다.
@@ -842,6 +881,100 @@ fn parse_settings(text: &str) -> Settings {
         last_update_check: json_raw(text, "last_update_check")
             .and_then(|v| v.trim().trim_matches('"').parse::<u64>().ok())
             .unwrap_or(d.last_update_check),
+        vpn_mode: flag("vpn_mode", d.vpn_mode),
+        // 출구 수는 숫자로 읽고 1~6으로 자른다. 숫자가 아니면 기본값이다.
+        vpn_exits: json_raw(text, "vpn_exits")
+            .and_then(|v| v.parse::<i64>().ok())
+            .map(clamp_vpn_exits)
+            .unwrap_or(d.vpn_exits),
+        vpn_countries: json_str(text, "vpn_countries")
+            .map(|v| normalize_vpn_countries(&v))
+            .unwrap_or(d.vpn_countries),
+        vpn_notice_seen: flag("vpn_notice_seen", d.vpn_notice_seen),
+    }
+}
+
+/// 출구 수를 1~6 범위로 자른다.
+fn clamp_vpn_exits(n: i64) -> usize {
+    n.clamp(VPN_EXITS_MIN as i64, VPN_EXITS_MAX as i64) as usize
+}
+
+/// 국가 입력을 정규화한다. 영문자가 아닌 글자는 구분자로 보고, 대문자로 바꾸며, 중복을 뺀 뒤 쉼표로 잇는다.
+/// 입력이 비었으면 빈 문자열이고, 빈 값은 전체 국가를 뜻한다.
+fn normalize_vpn_countries(input: &str) -> String {
+    let mut codes: Vec<String> = Vec::new();
+    for token in input.split(|c: char| !c.is_ascii_alphabetic()) {
+        if token.is_empty() {
+            continue;
+        }
+        let code = token.to_ascii_uppercase();
+        if !codes.contains(&code) {
+            codes.push(code);
+        }
+    }
+    codes.join(",")
+}
+
+/// 우회 패널의 VPN 상태 한 줄. 모드가 꺼져 있으면 "꺼짐", 풀이 아직 상태 글을 주지 않으면 "출구 풀 미연결"이다.
+fn vpn_status_line(mode_on: bool, status: &VpnStatus) -> String {
+    if !mode_on {
+        return "꺼짐".to_owned();
+    }
+    let summary = status.summary.trim();
+    if summary.is_empty() {
+        "출구 풀 미연결".to_owned()
+    } else {
+        summary.to_owned()
+    }
+}
+
+/// 출구 한 줄의 글: 국가 · 서버 · 상태 · 지연 · 열린 연결.
+fn vpn_exit_line(exit: &ExitStatus) -> String {
+    let latency = match exit.latency_ms {
+        Some(ms) => format!("{ms:.0} ms"),
+        None => "지연 측정 전".to_owned(),
+    };
+    format!(
+        "{} · {} · {} · {} · 연결 {}",
+        exit.country, exit.server_host, exit.state, latency, exit.open_streams
+    )
+}
+
+/// 사이트 고정 한 줄: "사이트 → 출구 N (국가)". 출구 정보가 없으면 국가 자리를 "?"로 둔다.
+fn vpn_pin_line(site: &str, id: ExitId, exits: &[ExitStatus]) -> String {
+    let country = exits
+        .iter()
+        .find(|e| e.id == id)
+        .map_or("?", |e| e.country.as_str());
+    format!("{site} → 출구 {id} ({country})")
+}
+
+/// 스크린샷 시험용 가짜 출구 상태(`SNI_TEST_VPN_FAKE=1`, 스크린샷 모드). 실제 풀이 없을 때만 쓴다.
+/// 서버 주소는 문서용 대역(203.0.113.0/24)이고 사이트는 example.com, www.google.com만 쓴다.
+fn fake_vpn_status() -> VpnStatus {
+    let exit = |id: ExitId, country: &str, state: &str, latency: Option<f64>, streams: u32| ExitStatus {
+        id,
+        server_host: format!("203.0.113.{}", 10 + id),
+        country: country.to_owned(),
+        state: state.to_owned(),
+        tunnel_ip: None,
+        latency_ms: latency,
+        open_streams: streams,
+        bytes_in: 0,
+        bytes_out: 0,
+    };
+    VpnStatus {
+        running: true,
+        summary: "출구 2/3 연결됨 (가짜 상태)".to_owned(),
+        exits: vec![
+            exit(1, "JP", "정상", Some(182.0), 4),
+            exit(2, "KR", "정상", Some(9.0), 2),
+            exit(3, "JP", "실패: 시간 초과", None, 0),
+        ],
+        pins: vec![
+            ("example.com".to_owned(), 1),
+            ("www.google.com".to_owned(), 2),
+        ],
     }
 }
 
@@ -1191,6 +1324,15 @@ fn menu_empty_row(ui: &mut egui::Ui, text: &str) {
         egui::FontId::proportional(12.0),
         color::DIM,
     );
+}
+
+/// ⋯ 메뉴 안의 VPN 정보 한 줄(높이 26, 들여 씀). 메뉴 폭을 넘으면 글자를 줄이고, 전체 글은 마우스를 올리면 보인다.
+fn vpn_info_row(ui: &mut egui::Ui, text: &str) {
+    ui.horizontal(|ui| {
+        ui.add_space(18.0);
+        ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(color::DIM)).truncate())
+            .on_hover_text(text);
+    });
 }
 
 /// 자동완성 후보의 표시 글자를 만든다. 북마크 후보는 제목이 없어도 ★를 붙인다.
@@ -1817,6 +1959,19 @@ struct App {
     overlay_close_reason: Option<&'static str>,
     // 앱이 만들어진 시각. 창 상태 기록에 시작 뒤 경과 시간을 붙인다.
     started_at: Instant,
+    // VPN 모드 설정. 스위치와 출구 수, 국가 입력(정규화한 값)과 첫 켬 안내 여부를 설정 파일과 맞춘다.
+    vpn_mode: bool,
+    vpn_exits: usize,
+    vpn_countries: String,
+    vpn_countries_input: String,
+    vpn_notice_seen: bool,
+    // 출구 풀(R22 통합 전에는 None)과 마지막으로 읽은 상태. 패널이나 출구 목록이 열려 있을 때만 1초마다 다시 읽는다.
+    vpn_dialer: Option<Arc<dyn VpnDialer>>,
+    vpn_status: VpnStatus,
+    vpn_status_at: Option<Instant>,
+    vpn_menu_open: bool,
+    // 스크린샷 시험용 가짜 출구 상태를 쓸지. SNI_TEST_VPN_FAKE=1이고 스크린샷 모드일 때만 참이다.
+    vpn_fake: bool,
 }
 
 impl App {
@@ -1890,7 +2045,10 @@ impl App {
         } else {
             String::new()
         };
-        let app = Self {
+        // 스크린샷 시험용 가짜 VPN 출구 상태. 스크린샷 모드에서만 읽는다.
+        let vpn_fake = screenshot_path.is_some()
+            && std::env::var("SNI_TEST_VPN_FAKE").is_ok_and(|v| v == "1");
+        let mut app = Self {
             tabs,
             views: HashMap::new(),
             view_used: HashMap::new(),
@@ -1987,12 +2145,27 @@ impl App {
             trace_overlays: Vec::new(),
             overlay_close_reason: None,
             started_at: Instant::now(),
+            vpn_mode: saved.vpn_mode,
+            vpn_exits: saved.vpn_exits,
+            vpn_countries: saved.vpn_countries.clone(),
+            vpn_countries_input: saved.vpn_countries.clone(),
+            vpn_notice_seen: saved.vpn_notice_seen,
+            vpn_dialer: None,
+            vpn_status: VpnStatus::default(),
+            vpn_status_at: None,
+            // 스크린샷에서 가짜 출구 상태를 쓰면 ⋯ 메뉴의 VPN 출구 목록도 펼쳐 둔다.
+            vpn_menu_open: test_panel == "more" && vpn_fake,
+            vpn_fake,
         };
         if let Some(file) = &app.logfile {
             file.write_line(&load_note);
             if let Some(line) = app.logs.last() {
                 file.write_line(line);
             }
+        }
+        // 지난번에 VPN 모드를 켠 채로 끝났으면 다시 켠다.
+        if app.vpn_mode {
+            app.start_vpn();
         }
         app
     }
@@ -3620,7 +3793,7 @@ impl App {
         let doh = self.settings.use_doh.load(Ordering::Relaxed);
         let record = self.settings.tls_record_split.load(Ordering::Relaxed);
         let recent_failure = ui.input(|i| i.time) < self.failure_flash_until;
-        let chip = widgets::bypass_chip(ui, sni, doh, record, recent_failure)
+        let chip = widgets::bypass_chip(ui, sni, doh, record, recent_failure, self.vpn_mode)
             .on_hover_text("우회 설정 열기");
         self.chip_rect = chip.rect;
         if chip.clicked() {
@@ -3875,6 +4048,7 @@ impl App {
         if self.fullscreen {
             return rects;
         }
+        self.poll_vpn_status(ctx);
         let top = (self.nav_bottom - OVERLAY_TOP_OVERLAP).max(0.0);
         let max_h = (screen.bottom() - top - 12.0).max(120.0);
         if self.bypass_panel_open {
@@ -4088,6 +4262,19 @@ impl App {
         let mut open_blocked: Option<String> = None;
         let mut block_host: Option<String> = None;
         let mut block_this_site = false;
+        let mut new_vpn: Option<bool> = None;
+
+        // 맨 위: VPN 모드 스위치, 상태 한 줄, 첫 켬 뒤의 안내. 켜고 끄는 일은 아래에서 start_vpn·stop_vpn이 한다.
+        let vpn_on = self.vpn_mode;
+        let vpn_line = vpn_status_line(vpn_on, &self.vpn_status);
+        let mut v = vpn_on;
+        if widgets::switch_row(ui, "VPN 모드 (무료 공개 VPN 병렬)", Some(vpn_line.as_str()), &mut v) {
+            new_vpn = Some(v);
+        }
+        if vpn_on {
+            ui.label(egui::RichText::new(VPN_NOTICE).size(11.0).color(color::ALERT));
+        }
+        ui.separator();
 
         ui.horizontal(|ui| {
             let title = host.clone().unwrap_or_else(|| "페이지 없음".to_string());
@@ -4310,6 +4497,13 @@ impl App {
         if toggle_log {
             self.toggle_log_panel();
         }
+        if let Some(on) = new_vpn {
+            if on {
+                self.start_vpn();
+            } else {
+                self.stop_vpn();
+            }
+        }
         if let Some(on) = new_sni {
             self.settings.split_sni.store(on, Ordering::Relaxed);
             self.on_setting_changed("SNI 쪼개기", on);
@@ -4443,6 +4637,8 @@ impl App {
         let downloads_open = self.more_downloads_open;
         let blocklist_open = self.more_blocklist_open;
         let block_domains = self.user_block_domains.clone();
+        let vpn_menu_open = self.vpn_menu_open;
+        let mut toggle_vpn_menu = false;
         let mut toggle_blocklist = false;
         let mut add_block = false;
         let mut remove_block: Option<String> = None;
@@ -4618,6 +4814,16 @@ impl App {
                 }
             }
         }
+        let vpn_right = if self.vpn_mode { "켬" } else { "끔" };
+        if menu_row(ui, "VPN 출구", Some(vpn_right))
+            .on_hover_text("무료 공개 VPN 출구의 상태와 설정")
+            .clicked()
+        {
+            toggle_vpn_menu = true;
+        }
+        if vpn_menu_open {
+            self.vpn_menu_ui(ui);
+        }
         if menu_row(ui, "페이지에서 찾기", Some("Ctrl+F")).clicked() {
             open_find = true;
         }
@@ -4660,6 +4866,8 @@ impl App {
             if self.more_blocklist_open {
                 self.user_block_domains = proxy::list_user_block_domains();
             }
+        } else if toggle_vpn_menu {
+            self.vpn_menu_open = !self.vpn_menu_open;
         } else if add_block {
             self.block_clear_armed = false;
             let items = block_input_items(&self.block_input);
@@ -4771,6 +4979,58 @@ impl App {
             if let Err(e) = std::process::Command::new(&program).args(&args).spawn() {
                 self.push_log(format!("다운로드 폴더를 열지 못했습니다: {e}"));
             }
+        }
+    }
+
+    /// ⋯ 메뉴의 "VPN 출구" 펼침 목록. 상태 줄, 출구별 한 줄, 사이트 고정(최대 10줄, 나머지는 "외 N개"),
+    /// 출구 수(1~6, −/+), 국가 입력(예 "KR,JP"). 입력이 끝나면 정규화해 저장한다.
+    fn vpn_menu_ui(&mut self, ui: &mut egui::Ui) {
+        let status = self.vpn_status.clone();
+        vpn_info_row(ui, &vpn_status_line(self.vpn_mode, &status));
+        if status.exits.is_empty() {
+            menu_empty_row(ui, "출구가 아직 없습니다");
+        }
+        for exit in &status.exits {
+            vpn_info_row(ui, &vpn_exit_line(exit));
+        }
+        if status.pins.is_empty() {
+            menu_empty_row(ui, "고정된 사이트가 없습니다");
+        }
+        for (site, id) in status.pins.iter().take(VPN_PIN_LIST_MAX) {
+            vpn_info_row(ui, &vpn_pin_line(site, *id, &status.exits));
+        }
+        if status.pins.len() > VPN_PIN_LIST_MAX {
+            let rest = status.pins.len() - VPN_PIN_LIST_MAX;
+            vpn_info_row(ui, &format!("외 {rest}개"));
+        }
+        ui.separator();
+        let mut exits_request: Option<usize> = None;
+        ui.horizontal(|ui| {
+            ui.add_space(18.0);
+            ui.label(egui::RichText::new("출구 수").size(12.0).color(color::TEXT));
+            if ui.small_button("−").clicked() {
+                exits_request = Some(self.vpn_exits.saturating_sub(1));
+            }
+            ui.label(egui::RichText::new(self.vpn_exits.to_string()).size(12.0).color(color::TEXT));
+            if ui.small_button("+").clicked() {
+                exits_request = Some(self.vpn_exits + 1);
+            }
+        });
+        let mut commit_countries = false;
+        ui.horizontal(|ui| {
+            ui.add_space(18.0);
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut self.vpn_countries_input)
+                    .hint_text("국가 약자 (예 KR,JP, 비우면 전체)")
+                    .desired_width(ui.available_width() - 4.0),
+            );
+            commit_countries = edit.lost_focus();
+        });
+        if let Some(count) = exits_request {
+            self.set_vpn_exits(count);
+        }
+        if commit_countries {
+            self.commit_vpn_countries();
         }
     }
 
@@ -5028,6 +5288,90 @@ impl App {
         self.save_current_settings();
     }
 
+    /// VPN 출구 풀을 만든다. VPN 모드의 실제 연결은 이 한 곳에서만 만든다.
+    fn make_vpn_dialer(&self) -> Option<Arc<dyn VpnDialer>> {
+        // R22 통합: vpn::pool::ExitPool::start 연결
+        None
+    }
+
+    /// VPN 모드를 켠다. 첫 켬이면 안내를 기록에 한 번 남기고 저장한다.
+    fn start_vpn(&mut self) {
+        self.vpn_mode = true;
+        if !self.vpn_notice_seen {
+            self.vpn_notice_seen = true;
+            self.push_log(VPN_NOTICE);
+        }
+        self.vpn_dialer = self.make_vpn_dialer();
+        self.vpn_status = VpnStatus::default();
+        self.vpn_status_at = None;
+        // R22 통합: settings.vpn_mode.store / settings.vpn 설정
+        let line = if self.vpn_dialer.is_some() {
+            format!("VPN 모드 켬: 출구 {}개. 새 연결부터 적용됩니다.", self.vpn_exits)
+        } else {
+            "VPN 모드 켬: 출구 풀이 아직 연결되지 않아 직접 연결을 씁니다.".to_owned()
+        };
+        self.push_log(line);
+        self.save_current_settings();
+    }
+
+    /// VPN 모드를 끈다. 출구 풀이 있으면 모든 출구 세션을 닫는다.
+    fn stop_vpn(&mut self) {
+        self.vpn_mode = false;
+        if let Some(dialer) = self.vpn_dialer.take() {
+            dialer.shutdown();
+        }
+        self.vpn_status = VpnStatus::default();
+        self.vpn_status_at = None;
+        // R22 통합: settings.vpn_mode.store / settings.vpn 설정
+        self.push_log("VPN 모드 끔: 새 연결부터 직접 연결을 씁니다.");
+        self.save_current_settings();
+    }
+
+    /// 패널이나 출구 목록이 열려 있을 때 출구 상태를 1초마다 다시 읽는다. 닫혀 있으면 읽지 않는다.
+    fn poll_vpn_status(&mut self, ctx: &egui::Context) {
+        let shown = self.bypass_panel_open || (self.more_open && self.vpn_menu_open);
+        if !shown {
+            return;
+        }
+        ctx.request_repaint_after(VPN_STATUS_INTERVAL);
+        let due = self
+            .vpn_status_at
+            .map_or(true, |at| at.elapsed() >= VPN_STATUS_INTERVAL);
+        if !due {
+            return;
+        }
+        self.vpn_status_at = Some(Instant::now());
+        self.vpn_status = match &self.vpn_dialer {
+            Some(dialer) => dialer.status(),
+            None if self.vpn_fake => fake_vpn_status(),
+            None => VpnStatus::default(),
+        };
+    }
+
+    /// 출구 수를 1~6으로 자르고 저장한다. 출구 풀은 다음 켬부터 새 수로 만든다.
+    fn set_vpn_exits(&mut self, count: usize) {
+        let next = clamp_vpn_exits(count as i64);
+        if next == self.vpn_exits {
+            return;
+        }
+        self.vpn_exits = next;
+        self.push_log(format!("VPN 출구 수: {next}개. 다음 VPN 켬부터 적용됩니다."));
+        self.save_current_settings();
+    }
+
+    /// 국가 입력을 정규화해 저장한다. 값이 그대로면 기록을 남기지 않는다.
+    fn commit_vpn_countries(&mut self) {
+        let next = normalize_vpn_countries(&self.vpn_countries_input);
+        self.vpn_countries_input = next.clone();
+        if next == self.vpn_countries {
+            return;
+        }
+        let shown = if next.is_empty() { "전체".to_owned() } else { next.clone() };
+        self.vpn_countries = next;
+        self.push_log(format!("VPN 국가: {shown}. 다음 VPN 켬부터 적용됩니다."));
+        self.save_current_settings();
+    }
+
     /// 활성 탭의 웹뷰가 없으면 지금 만든다(지연 생성). 첫 웹뷰는 새 WebView2 환경으로 만들고,
     /// 이후 탭 웹뷰는 이미 있는 웹뷰의 환경을 공유해 만든다. 같은 프록시 포트도 함께 넘긴다.
     fn ensure_active_view(
@@ -5117,6 +5461,10 @@ impl App {
             log_panel_open: self.log_open,
             check_updates: self.check_updates,
             last_update_check: self.last_update_check,
+            vpn_mode: self.vpn_mode,
+            vpn_exits: self.vpn_exits,
+            vpn_countries: self.vpn_countries.clone(),
+            vpn_notice_seen: self.vpn_notice_seen,
         }
     }
 }
@@ -5626,8 +5974,13 @@ mod tests {
             log_panel_open: true,
             check_updates: false,
             last_update_check: 1_700_000_000,
+            vpn_mode: true,
+            vpn_exits: 2,
+            vpn_countries: "KR,JP".to_owned(),
+            vpn_notice_seen: true,
         };
         let text = format_settings(&s);
+        assert!(text.contains("\"vpn_mode\": true"));
         assert!(text.contains("\"popup_policy\": \"block\""));
         assert!(text.contains("\"block_ads\": true"));
         assert!(text.contains("\"remove_overlays\": false"));
@@ -6811,5 +7164,79 @@ mod tests {
         );
         assert!(!release.tag.is_empty());
         assert!(!update::is_newer(env!("CARGO_PKG_VERSION"), release.version));
+    }
+
+    #[test]
+    fn vpn_settings_default_to_off_and_round_trip() {
+        // VPN 모드는 기본이 끔, 출구 3개, 국가 전체, 안내 아직 안 봄이다.
+        let d = Settings::default();
+        assert!(!d.vpn_mode);
+        assert_eq!(d.vpn_exits, 3);
+        assert_eq!(d.vpn_countries, "");
+        assert!(!d.vpn_notice_seen);
+        assert_eq!(parse_settings(""), d);
+        // 저장한 값은 그대로 돌아온다. 쉼표가 든 국가 목록도 한 값으로 읽는다.
+        let text = format_settings(&Settings {
+            vpn_mode: true,
+            vpn_exits: 5,
+            vpn_countries: "KR,JP".to_owned(),
+            vpn_notice_seen: true,
+            ..Settings::default()
+        });
+        assert!(text.contains("\"vpn_countries\": \"KR,JP\""));
+        let back = parse_settings(&text);
+        assert!(back.vpn_mode);
+        assert_eq!(back.vpn_exits, 5);
+        assert_eq!(back.vpn_countries, "KR,JP");
+        assert!(back.vpn_notice_seen);
+    }
+
+    #[test]
+    fn vpn_exits_are_clamped_to_one_to_six() {
+        assert_eq!(clamp_vpn_exits(0), 1);
+        assert_eq!(clamp_vpn_exits(-4), 1);
+        assert_eq!(clamp_vpn_exits(3), 3);
+        assert_eq!(clamp_vpn_exits(6), 6);
+        assert_eq!(clamp_vpn_exits(99), 6);
+        // 설정 파일의 범위 밖 값은 잘라서 읽고, 숫자가 아니면 기본값(3)이다.
+        assert_eq!(parse_settings("{\"vpn_exits\": 9}").vpn_exits, 6);
+        assert_eq!(parse_settings("{\"vpn_exits\": \"many\"}").vpn_exits, 3);
+    }
+
+    #[test]
+    fn vpn_countries_normalize_case_blanks_and_duplicates() {
+        assert_eq!(normalize_vpn_countries("kr, JP ,kr"), "KR,JP");
+        assert_eq!(normalize_vpn_countries("  jp  kr;jp\n"), "JP,KR");
+        assert_eq!(normalize_vpn_countries(" , ; "), "");
+        assert_eq!(normalize_vpn_countries(""), "");
+        // 따옴표 같은 글자는 구분자로 빠져서 설정 파일의 JSON을 깨지 않는다.
+        assert_eq!(normalize_vpn_countries("kr\"x"), "KR,X");
+        // 설정 파일의 문자열 값도 정규화해서 읽는다.
+        assert_eq!(parse_settings("{\"vpn_countries\": \"kr, jp\"}").vpn_countries, "KR,JP");
+    }
+
+    #[test]
+    fn vpn_status_line_shows_off_then_pool_summary() {
+        let empty = VpnStatus::default();
+        assert_eq!(vpn_status_line(false, &empty), "꺼짐");
+        let summary = VpnStatus {
+            summary: " 출구 3/3 연결됨 ".to_owned(),
+            ..VpnStatus::default()
+        };
+        assert_eq!(vpn_status_line(false, &summary), "꺼짐");
+        assert_eq!(vpn_status_line(true, &empty), "출구 풀 미연결");
+        assert_eq!(vpn_status_line(true, &summary), "출구 3/3 연결됨");
+    }
+
+    #[test]
+    fn vpn_exit_and_pin_lines_read_status_fields() {
+        let exits = fake_vpn_status().exits;
+        assert_eq!(vpn_exit_line(&exits[1]), "KR · 203.0.113.12 · 정상 · 9 ms · 연결 2");
+        assert_eq!(
+            vpn_exit_line(&exits[2]),
+            "JP · 203.0.113.13 · 실패: 시간 초과 · 지연 측정 전 · 연결 0"
+        );
+        assert_eq!(vpn_pin_line("example.com", 1, &exits), "example.com → 출구 1 (JP)");
+        assert_eq!(vpn_pin_line("example.org", 9, &exits), "example.org → 출구 9 (?)");
     }
 }

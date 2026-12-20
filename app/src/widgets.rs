@@ -40,11 +40,18 @@ pub fn bypass_chip(
     doh: bool,
     record: bool,
     recent_failure: bool,
+    vpn_on: bool,
 ) -> Response {
     let on_count = bypass_on_count(sni, doh, record);
-    let text_color = if on_count == BYPASS_TOTAL { color::SIGNAL } else { color::ALERT };
+    // VPN 모드가 켜져 있으면 글자를 VPN으로 바꾸고 신호색으로 보인다.
+    let (label, text_color) = if vpn_on {
+        ("VPN".to_owned(), color::SIGNAL)
+    } else {
+        let color = if on_count == BYPASS_TOTAL { color::SIGNAL } else { color::ALERT };
+        (chip_label(on_count), color)
+    };
     let galley = ui.painter().layout_no_wrap(
-        chip_label(on_count),
+        label,
         FontId::proportional(12.0),
         text_color,
     );
