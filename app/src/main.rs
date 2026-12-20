@@ -18,6 +18,8 @@ mod hello;
 mod history;
 mod html;
 mod logfile;
+#[allow(dead_code)] // R22에서 연결
+mod netstack;
 mod omnibox;
 #[allow(dead_code)] // R22에서 연결
 mod ovpn;
