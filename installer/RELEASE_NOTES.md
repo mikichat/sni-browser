@@ -1,6 +1,8 @@
-# SNI Browser 0.12.4
+# SNI Browser 0.13.0
 
 Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 그리고, 네트워크 연결은 앱 안에서 도는 로컬 프록시(127.0.0.1)가 맡는다. 프록시는 TLS ClientHello의 SNI를 나눠 보내고, 이름은 DNS over HTTPS(DoH)로 해석한다.
+
+0.13.0은 VPN 모드를 더한 릴리스다. 우회 칩 패널 맨 위 "VPN 모드" 스위치를 켜면 무료 공개 VPN(VPN Gate) 서버 여러 개(기본 3개)에 앱이 직접 OpenVPN으로 붙고, 같은 사이트는 한 출구로 고정하고 새 사이트는 빠른 출구를 고르며 CDN 연결은 출구마다 나눠 보낸다. 관리자 권한·드라이버·별도 VPN 프로그램이 필요 없다. 동시 연결 12개 측정에서 출구 3개는 9.6 MB/s로 출구 1개(6.2 MB/s)보다 빨랐다. 출구 연결이 실패해도 직접 연결로 새지 않는다. 주의: 무료 VPN 운영자는 평문(HTTP) 트래픽을 볼 수 있다. HTTPS 인증서 검증은 그대로 유지되지만 로그인·결제는 조심해서 쓴다. VPN 모드는 기본으로 꺼져 있다.
 
 0.12.4는 차단 도메인을 여러 개 다루기 쉽게 한 릴리스다. ⋯ 메뉴 "차단 도메인" 입력칸에 도메인이나 주소를 쉼표·공백·줄바꿈으로 구분해 여러 개를 한 번에 붙여 넣고 "추가"를 누르면 모두 추가한다(같은 도메인은 한 번만, 실패한 항목은 입력칸에 남는다). 목록이 10개를 넘으면 맨 위에 "모두 삭제"가 생기며, 한 번 더 눌러 확인해야 모두 지운다.
 
@@ -40,7 +42,7 @@ Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 
 
 ## 설치 방법
 
-1. `sni-browser-0.12.4-setup.exe`를 실행한다.
+1. `sni-browser-0.13.0-setup.exe`를 실행한다.
 2. 설치 언어를 고른다. 기본은 한국어이고 English도 고를 수 있다.
 3. 설치 위치는 `%LOCALAPPDATA%\Programs\SNI Browser`다. 기본 설치는 현재 사용자만 쓰므로 관리자 권한이 필요 없다.
 4. 바탕 화면 바로가기를 만들지 고른다. 기본값은 체크되어 있다. 시작 메뉴에도 바로가기가 생긴다.
@@ -67,20 +69,20 @@ Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 
 
 ## SHA256 확인
 
-받은 설치 파일의 SHA256 값이 아래 값과 릴리스 자산 목록에 적힌 값과 같은지 확인한다. 값이 다르면 설치하지 않는다. 릴리스 자산에는 `sni-browser-0.12.4-setup.exe`와 같은 해시를 적은 `sni-browser-0.12.4-setup.exe.sha256`을 함께 올린다.
+받은 설치 파일의 SHA256 값이 아래 값과 릴리스 자산 목록에 적힌 값과 같은지 확인한다. 값이 다르면 설치하지 않는다. 릴리스 자산에는 `sni-browser-0.13.0-setup.exe`와 같은 해시를 적은 `sni-browser-0.13.0-setup.exe.sha256`을 함께 올린다.
 
-- `sni-browser-0.12.4-setup.exe` SHA256: `be7f61ada4a176d92612eff75868eb85cca709b5d5c4fabd33fb014da7418493`
+- `sni-browser-0.13.0-setup.exe` SHA256: `4d6260b06d956ffdb886e60c803ab4cab58830f08058f88bb68b1776f1ade1d1`
 
 PowerShell에서 다음을 실행한다.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\sni-browser-0.12.4-setup.exe
+Get-FileHash -Algorithm SHA256 .\sni-browser-0.13.0-setup.exe
 ```
 
 명령 프롬프트에서는 다음을 실행한다.
 
 ```bat
-certutil -hashfile sni-browser-0.12.4-setup.exe SHA256
+certutil -hashfile sni-browser-0.13.0-setup.exe SHA256
 ```
 
 ## 라이선스
