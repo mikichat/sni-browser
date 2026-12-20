@@ -87,9 +87,21 @@ pub fn random_session_id() -> Result<[u8; 8], String> {
 /// 클라이언트 제어 채널 옵션 문자열(OCC)을 만든다.
 /// link-mtu 1559는 tun-mtu 1500 + CBC packet-id 4 + TCP 프레임 2 + opcode 1 + HMAC 20 + IV 16 + 블록 16을 더한 값이다.
 pub fn options_string(cipher: &str, auth: &str) -> String {
-    format!(
-        "V4,dev-type tun,link-mtu 1559,tun-mtu 1500,proto TCPv4_CLIENT,cipher {cipher},auth {auth},keysize 128,key-method 2,tls-client"
-    )
+    options_string_for(false, cipher, auth)
+}
+
+/// 전송 계층에 맞는 제어 채널 옵션 문자열(OCC)을 만든다.
+/// UDP(`udp=true`)는 TCP 프레임 2바이트가 없어 link-mtu가 2 작고(1557), proto 이름도 UDPv4_CLIENT다.
+pub fn options_string_for(udp: bool, cipher: &str, auth: &str) -> String {
+    if udp {
+        format!(
+            "V4,dev-type tun,link-mtu 1557,tun-mtu 1500,proto UDPv4_CLIENT,cipher {cipher},auth {auth},keysize 128,key-method 2,tls-client"
+        )
+    } else {
+        format!(
+            "V4,dev-type tun,link-mtu 1559,tun-mtu 1500,proto TCPv4_CLIENT,cipher {cipher},auth {auth},keysize 128,key-method 2,tls-client"
+        )
+    }
 }
 
 /// 클라이언트가 보내는 peer-info 문자열(각 줄 끝에 \n, 마지막 줄 포함).
@@ -595,6 +607,17 @@ mod tests {
         huge.extend_from_slice(&2000u16.to_be_bytes());
         huge.extend_from_slice(&vec![b'a'; 2000]);
         assert!(parse_server_key_method2(&huge).is_err());
+    }
+
+    #[test]
+    fn options_string_uses_udp_proto_and_link_mtu() {
+        let udp = options_string_for(true, "AES-128-CBC", "SHA1");
+        assert_eq!(
+            udp,
+            "V4,dev-type tun,link-mtu 1557,tun-mtu 1500,proto UDPv4_CLIENT,cipher AES-128-CBC,auth SHA1,keysize 128,key-method 2,tls-client"
+        );
+        assert!(options_string("AES-128-CBC", "SHA1").contains("proto TCPv4_CLIENT,"));
+        assert!(!options_string("AES-128-CBC", "SHA1").contains("UDP"));
     }
 
     #[test]

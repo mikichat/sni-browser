@@ -1,7 +1,9 @@
-// VPN Gate OpenVPN TCP 서버에 차례로 접속해 터널 IP와 PUSH_REPLY를 보고, 터널 안으로 DNS 질의를 보내 응답을 확인한다.
+// VPN Gate OpenVPN TCP·UDP 서버에 차례로 접속해 터널 IP와 PUSH_REPLY를 보고, 터널 안으로 DNS 질의를 보내 응답을 확인한다.
 //
-// 사용법: ovpn_probe <list.csv 경로> [개수]
-//   list.csv와 같은 폴더의 ranking.csv에서 protocol=tcp, success=3인 행을 순위대로 고르고, list.csv의 마지막 컬럼(base64) OpenVPN 설정으로 접속한다.
+// 사용법: ovpn_probe <list.csv 경로> [개수] [--udp]
+//   기본은 list.csv와 같은 폴더의 ranking.csv에서 protocol=tcp, success=3인 행을 순위대로 고른다.
+//   --udp를 주면 protocol=udp 행을 고르고, ranking.csv가 없거나 해당 행이 없으면 list.csv 설정의 proto udp 행을 목록 순서대로 자동 선택한다.
+//   목록의 마지막 컬럼(base64) OpenVPN 설정으로 접속한다.
 //   터널 안 DNS 질의는 1.1.1.1:53에 example.com A를 보낸다. 응답이 오면 DNS 결과가 OK다.
 
 #[allow(dead_code)]
@@ -40,10 +42,31 @@ struct Rank {
     success: u32,
 }
 
+/// list.csv 한 행(서버 하나). OpenVPN 설정 텍스트(디코드한 base64)를 포함한다.
+struct ListRow {
+    host: String,
+    ip: String,
+    country: String,
+    config: String,
+}
+
+/// 프로브 대상 한 곳.
+struct Target {
+    rank: u32,
+    host: String,
+    ip: String,
+    port: u16,
+    country: String,
+    protocol: String,
+    udp: bool,
+}
+
 /// 서버 한 곳의 프로브 결과.
 struct Outcome {
     rank: u32,
     remote: String,
+    country: String,
+    protocol: String,
     tcp_ms: Option<u128>,
     hs_ms: Option<u128>,
     tunnel: Option<String>,
@@ -53,38 +76,44 @@ struct Outcome {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let Some(list_arg) = args.get(1) else {
-        eprintln!("사용법: ovpn_probe <list.csv 경로> [개수]");
-        std::process::exit(2);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (list_path, count, udp) = match parse_args(&args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
     };
-    let count: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5);
-    let list_path = PathBuf::from(list_arg);
-    let configs = match load_configs(&list_path) {
-        Ok(c) => c,
+    let rows = match load_rows(&list_path) {
+        Ok(r) => r,
         Err(e) => {
             eprintln!("list.csv 읽기 실패: {e}");
             std::process::exit(1);
         }
     };
+    let configs: HashMap<String, String> = rows.iter().map(|r| (r.ip.clone(), r.config.clone())).collect();
     let ranking = match load_ranking(&list_path.with_file_name("ranking.csv")) {
         Ok(r) => r,
+        Err(e) if udp => {
+            println!("ranking.csv 없음({e}) → list.csv에서 proto udp 행을 자동 선택합니다");
+            Vec::new()
+        }
         Err(e) => {
             eprintln!("ranking.csv 읽기 실패: {e}");
             std::process::exit(1);
         }
     };
-    let picked: Vec<&Rank> = ranking
-        .iter()
-        .filter(|r| r.protocol == "tcp" && r.success == 3)
-        .take(count)
-        .collect();
-    println!("대상 {}곳(ranking.csv의 tcp·success=3 상위, 설정 {}개 로드)", picked.len(), configs.len());
+    let mode = if udp { "udp" } else { "tcp" };
+    let picked = pick_targets(&rows, &ranking, count, udp);
+    println!("대상 {}곳(프로토콜 {}, 설정 {}개 로드)", picked.len(), mode, configs.len());
 
     let mut outcomes = Vec::new();
-    for row in picked {
-        println!("--- 순위 {} {} ({}:{})", row.rank, row.host, row.ip, row.port);
-        let o = probe_one(row, configs.get(&row.ip));
+    for target in &picked {
+        println!(
+            "--- 순위 {} {} ({}:{}) {} {}",
+            target.rank, target.host, target.ip, target.port, target.protocol, target.country
+        );
+        let o = probe_one(target, configs.get(&target.ip));
         match &o.dns {
             Ok(answers) => println!("  DNS 응답 A: {}", answers.join(", ")),
             Err(e) => println!("  DNS 실패: {e}"),
@@ -93,8 +122,8 @@ fn main() {
     }
 
     println!();
-    println!("| 순위 | 서버 | 연결 ms | 핸드셰이크 ms | 터널 IP | 마스크 | DNS | 비고 |");
-    println!("|---|---|---|---|---|---|---|---|");
+    println!("| 순위 | 국가 | 전송 | 서버 | 연결 ms | 핸드셰이크 ms | 터널 IP | 마스크 | DNS | 비고 |");
+    println!("|---|---|---|---|---|---|---|---|---|---|");
     for o in &outcomes {
         let dns = match &o.dns {
             Ok(a) if !a.is_empty() => format!("OK {}", a.join(",")),
@@ -102,8 +131,10 @@ fn main() {
             Err(_) => "실패".to_string(),
         };
         println!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             o.rank,
+            o.country,
+            o.protocol,
             o.remote,
             fmt_ms(o.tcp_ms),
             fmt_ms(o.hs_ms),
@@ -118,22 +149,114 @@ fn main() {
     println!("핸드셰이크 성공 {}/{}, 터널 안 DNS 응답 {}/{}", handshakes, outcomes.len(), dns_ok, outcomes.len());
 }
 
+/// 인자에서 --udp 플래그와 위치 인자(목록 경로, 개수)를 나눈다.
+fn parse_args(args: &[String]) -> Result<(PathBuf, usize, bool), String> {
+    let mut udp = false;
+    let mut positional = Vec::new();
+    for a in args {
+        if a == "--udp" {
+            udp = true;
+        } else if a.starts_with("--") {
+            return Err(format!("모르는 옵션입니다: {a}"));
+        } else {
+            positional.push(a.clone());
+        }
+    }
+    let Some(list) = positional.first() else {
+        return Err("사용법: ovpn_probe <list.csv 경로> [개수] [--udp]".to_string());
+    };
+    let count: usize = positional.get(1).and_then(|s| s.parse().ok()).unwrap_or(5);
+    Ok((PathBuf::from(list), count, udp))
+}
+
+/// ranking.csv가 있으면 순위대로, 없거나 해당 전송 행이 없으면 list.csv에서 설정의 proto로 직접 대상을 고른다.
+fn pick_targets(rows: &[ListRow], ranking: &[Rank], count: usize, udp: bool) -> Vec<Target> {
+    let mut picked = Vec::new();
+    for r in ranking {
+        if picked.len() >= count {
+            break;
+        }
+        let protocol_ok = if udp {
+            r.protocol == "udp"
+        } else {
+            r.protocol == "tcp" && r.success == 3
+        };
+        if !protocol_ok {
+            continue;
+        }
+        let Some(row) = rows.iter().find(|x| x.ip == r.ip) else {
+            continue;
+        };
+        if config_is_udp(&row.config) != Some(udp) {
+            continue;
+        }
+        picked.push(Target {
+            rank: r.rank,
+            host: r.host.clone(),
+            ip: r.ip.clone(),
+            port: r.port,
+            country: row.country.clone(),
+            protocol: r.protocol.clone(),
+            udp,
+        });
+    }
+    if picked.is_empty() {
+        for (i, row) in rows.iter().enumerate() {
+            if picked.len() >= count {
+                break;
+            }
+            if config_is_udp(&row.config) != Some(udp) {
+                continue;
+            }
+            picked.push(Target {
+                rank: (i + 1) as u32,
+                host: row.host.clone(),
+                ip: row.ip.clone(),
+                port: 0,
+                country: row.country.clone(),
+                protocol: if udp { "udp".to_string() } else { "tcp".to_string() },
+                udp,
+            });
+        }
+    }
+    picked
+}
+
+/// 설정 텍스트의 proto가 udp면 Some(true), tcp면 Some(false), 없거나 모르는 값이면 None.
+fn config_is_udp(text: &str) -> Option<bool> {
+    for line in text.lines().map(str::trim) {
+        let mut it = line.split_whitespace();
+        if it.next() == Some("proto") {
+            return match it.next() {
+                Some("udp") => Some(true),
+                Some("tcp") | Some("tcp-client") => Some(false),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
 fn fmt_ms(ms: Option<u128>) -> String {
     ms.map_or("-".to_string(), |v| v.to_string())
 }
 
-/// list.csv에서 IP → 디코드한 OpenVPN 설정 텍스트를 모은다. 헤더(`#`)와 `*` 줄은 건너뛴다.
-fn load_configs(path: &Path) -> Result<HashMap<String, String>, String> {
+/// list.csv를 읽어 서버 행(호스트·IP·국가·디코드한 OpenVPN 설정)을 목록 순서대로 돌려준다. 헤더(`#`)와 `*` 줄은 건너뛴다.
+fn load_rows(path: &Path) -> Result<Vec<ListRow>, String> {
     let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let mut map = HashMap::new();
+    let mut rows = Vec::new();
     for line in text.lines() {
         let line = line.trim_end();
         if line.is_empty() || line.starts_with('#') || line.starts_with('*') {
             continue;
         }
-        let Some(ip) = line.split(',').nth(1) else {
+        let cols: Vec<&str> = line.split(',').collect();
+        if cols.len() < 2 {
             continue;
-        };
+        }
+        let host = cols[0].to_string();
+        let ip = cols[1].to_string();
+        let country = cols.get(6).copied().unwrap_or("").to_string();
         let Some((_, b64)) = line.rsplit_once(',') else {
             continue;
         };
@@ -143,9 +266,14 @@ fn load_configs(path: &Path) -> Result<HashMap<String, String>, String> {
         let raw = base64::engine::general_purpose::STANDARD
             .decode(b64.trim().as_bytes())
             .map_err(|e| format!("{ip} 설정 base64 해독 실패: {e}"))?;
-        map.insert(ip.to_string(), String::from_utf8_lossy(&raw).into_owned());
+        rows.push(ListRow {
+            host,
+            ip,
+            country,
+            config: String::from_utf8_lossy(&raw).into_owned(),
+        });
     }
-    Ok(map)
+    Ok(rows)
 }
 
 /// ranking.csv를 읽는다. 헤더 줄은 숫자 순위가 없으므로 건너뛴다.
@@ -181,10 +309,16 @@ fn inline_block(text: &str, tag: &str) -> Result<String, String> {
     Ok(text[start..end].trim().to_string())
 }
 
-/// VPN Gate OpenVPN 설정에서 접속 정보를 뽑는다. TCP가 아니거나 이번 범위 밖의 옵션이면 오류다.
-fn parse_config(text: &str) -> Result<OvpnLink, String> {
+/// parse_config 결과.
+struct ParsedLink {
+    link: OvpnLink,
+    udp: bool,
+}
+
+/// VPN Gate OpenVPN 설정에서 접속 정보를 뽑는다. proto(tcp/udp)가 없거나 이번 범위 밖의 옵션이면 오류다.
+fn parse_config(text: &str) -> Result<ParsedLink, String> {
     let mut remote: Option<SocketAddr> = None;
-    let mut proto_ok = false;
+    let mut proto: Option<bool> = None;
     let mut cipher = "AES-128-CBC".to_string();
     let mut auth = "SHA1".to_string();
     for line in text.lines().map(str::trim) {
@@ -197,8 +331,9 @@ fn parse_config(text: &str) -> Result<OvpnLink, String> {
                 remote = Some(format!("{ip}:{port}").parse().map_err(|e| format!("remote 주소 해석 실패: {e}"))?);
             }
             Some("proto") => match it.next() {
-                Some("tcp") | Some("tcp-client") => proto_ok = true,
-                other => return Err(format!("TCP가 아닌 proto입니다: {}", other.unwrap_or("(없음)"))),
+                Some("tcp") | Some("tcp-client") => proto = Some(false),
+                Some("udp") => proto = Some(true),
+                other => return Err(format!("지원하지 않는 proto입니다: {}", other.unwrap_or("(없음)"))),
             },
             Some("cipher") => cipher = it.next().unwrap_or(&cipher).to_string(),
             Some("auth") => auth = it.next().unwrap_or(&auth).to_string(),
@@ -209,22 +344,22 @@ fn parse_config(text: &str) -> Result<OvpnLink, String> {
         }
     }
     let remote = remote.ok_or_else(|| "remote 줄이 없습니다".to_string())?;
-    if !proto_ok {
-        return Err("proto 줄이 없습니다".to_string());
-    }
+    let udp = proto.ok_or_else(|| "proto 줄이 없습니다".to_string())?;
     let mut link = OvpnLink::new(remote);
     link.ca_pem = inline_block(text, "ca")?;
     link.cert_pem = inline_block(text, "cert")?;
     link.key_pem = inline_block(text, "key")?;
     link.cipher = cipher;
     link.auth = auth;
-    Ok(link)
+    Ok(ParsedLink { link, udp })
 }
 
-fn probe_one(row: &Rank, cfg: Option<&String>) -> Outcome {
+fn probe_one(target: &Target, cfg: Option<&String>) -> Outcome {
     let mut o = Outcome {
-        rank: row.rank,
-        remote: format!("{}:{}", row.ip, row.port),
+        rank: target.rank,
+        remote: format!("{}:{}", target.ip, target.port),
+        country: target.country.clone(),
+        protocol: target.protocol.clone(),
         tcp_ms: None,
         hs_ms: None,
         tunnel: None,
@@ -236,34 +371,56 @@ fn probe_one(row: &Rank, cfg: Option<&String>) -> Outcome {
         o.note = "list.csv에 설정이 없습니다".to_string();
         return o;
     };
-    let link = match parse_config(text) {
+    let parsed = match parse_config(text) {
         Ok(l) => l,
         Err(e) => {
             o.note = e;
             return o;
         }
     };
+    if parsed.udp != target.udp {
+        o.note = format!(
+            "설정 proto가 선택한 전송({})과 다릅니다: {}",
+            if target.udp { "udp" } else { "tcp" },
+            if parsed.udp { "udp" } else { "tcp" }
+        );
+        return o;
+    }
+    let link = parsed.link;
     o.remote = link.remote.to_string();
 
-    let t0 = Instant::now();
-    let tcp = match TcpStream::connect_timeout(&link.remote, CONNECT_TIMEOUT) {
-        Ok(s) => s,
-        Err(e) => {
-            o.note = format!("TCP 연결 실패: {e}");
-            return o;
-        }
+    let mut session = if target.udp {
+        let t1 = Instant::now();
+        let s = match Session::connect_udp(&link, HANDSHAKE_TIMEOUT) {
+            Ok(s) => s,
+            Err(e) => {
+                o.note = e;
+                return o;
+            }
+        };
+        o.hs_ms = Some(t1.elapsed().as_millis());
+        s
+    } else {
+        let t0 = Instant::now();
+        let tcp = match TcpStream::connect_timeout(&link.remote, CONNECT_TIMEOUT) {
+            Ok(s) => s,
+            Err(e) => {
+                o.note = format!("TCP 연결 실패: {e}");
+                return o;
+            }
+        };
+        o.tcp_ms = Some(t0.elapsed().as_millis());
+        let t1 = Instant::now();
+        let s = match Session::connect(&link, tcp, HANDSHAKE_TIMEOUT) {
+            Ok(s) => s,
+            Err(e) => {
+                o.note = e;
+                return o;
+            }
+        };
+        o.hs_ms = Some(t1.elapsed().as_millis());
+        s
     };
-    o.tcp_ms = Some(t0.elapsed().as_millis());
-
-    let t1 = Instant::now();
-    let mut session = match Session::connect(&link, tcp, HANDSHAKE_TIMEOUT) {
-        Ok(s) => s,
-        Err(e) => {
-            o.note = e;
-            return o;
-        }
-    };
-    o.hs_ms = Some(t1.elapsed().as_millis());
 
     let Some(push) = session.push_reply().cloned() else {
         o.note = "PUSH_REPLY 없음".to_string();
@@ -278,8 +435,10 @@ fn probe_one(row: &Rank, cfg: Option<&String>) -> Outcome {
     };
     o.dns = dns_probe(&mut session, tunnel_ip.octets());
     o.note = format!(
-        "복호화 실패 {}건{}",
+        "복호화 실패 {}건, 제어 송신 {}·수신 {}회{}",
         session.data_decrypt_errors(),
+        session.control_packets_sent(),
+        session.control_packets_recv(),
         session.last_data_error().map_or(String::new(), |e| format!(", 마지막 데이터 오류: {e}"))
     );
     o
