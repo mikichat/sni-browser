@@ -236,3 +236,6 @@
 - 실측(2026-12-20, `ovpn_probe list.csv 5`): 상위 TCP 5곳 전부 핸드셰이크 성공(43~100 ms), PUSH_REPLY의 `ifconfig`는 net30 형식(`10.211.1.33 10.211.1.34`, 두 번째 값이 원격 피어), `route-gateway`·`dhcp-option DNS`·`ping 3`·`ping-restart 10`을 받았다. 터널 안 DNS 질의(1.1.1.1:53, example.com A)에 5곳 모두 A 응답. ARP·DHCP 없이 L3로 동작하므로 R22 netstack에서 ARP·DHCP는 필요 없다. 복호화 실패 0건.
 - 주의: 서버 두 곳(211.51.70.253, 222.117.16.150)이 같은 터널 IP `10.211.1.89`를 받았다. 출구가 서로 다른 세션이라 문제 없지만 같은 풀에 섞을 때 IP로 세션을 구분하지 않는다.
 - git: 이 브랜치(`mikichat/r21-ovpn`)에는 upstream이 없어 `git pull`을 할 수 없었다. 지휘자 지시에 따라 push하지 않았다.
+- R21 결과: VPN Gate 클라이언트 인증서가 X.509 v1이라 rustls `with_client_auth_cert`가 거부해 `CertifiedKey`를 직접 만들어 제출한다(서버 쪽 검증이라 우리 보안과 무관). 서버 인증서는 `<ca>` 체인·유효기간·TLS 서명을 검증한다. PUSH_REPLY는 `ifconfig 10.211.x.y 10.211.x.(y+1)`, `dhcp-option DNS 10.211.254.254`, `ping 3`, `ping-restart 10`이고 ARP·DHCP가 필요 없다.
+- R21 결과: rustls로 www.vpngate.net 직접 GET은 os error 10054(RST), curl(Schannel)은 200. R22에서 프록시(SNI 분할) 경유로 받는다.
+- R22 계약: `app/src/vpn_api.rs`(VpnStream, Router, VpnDialer, VpnStatus). VPN 모드에서 출구 연결이 실패하면 직접 연결로 새지 않고 502를 낸다.

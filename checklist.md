@@ -351,8 +351,16 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 
 배경: `C:\Users\cmy\freevpn\collector`(VPN Gate 목록·측정)를 참고해 브라우저 + 병렬 VPN 방향으로 간다. 계획은 `docs/vpn-mode-plan.md`. 사용자 결정(2026-12-20): Rust 내장 OpenVPN 클라이언트 + smoltcp, sni-browser 안의 VPN 모드(기본 꺼짐), 사이트별 고정 + 빠른 출구 경쟁 + CDN 연결 분산.
 
-- [ ] r21-vpngate (Haiku): `vpngate.rs` 목록 받기·파싱·OpenVPN 설정 해석·캐시·병렬 측정·순위
+- [x] r21-vpngate (Haiku, f1ac939): `vpngate.rs` 목록 받기·파싱·OpenVPN 설정 해석·캐시·병렬 측정·순위
 - [x] r21-ovpn (MCode, 이어받기는 Haiku): `ovpn/` 내장 OpenVPN TCP 클라이언트, `ovpn_probe` 예제로 실제 서버 터널 안 DNS 응답 확인 — 상위 5곳 핸드셰이크·터널·DNS 5/5 성공 (단위 테스트 40개 통과, 전체 769 통과·실패 0)
-- [ ] r21-netstack (MCode): `netstack.rs` smoltcp 위 블로킹 TCP 스트림, 메모리 파이프 테스트
-- [ ] 병합, 경고 0, 테스트 통과
-- [ ] R22 통합 계획 확정 (Connector 일반화, 출구 풀, 라우터)
+- [x] r21-netstack (MCode 중단 → Haiku 이어받기, 4db3b6a, 메모리 파이프 36 MiB/s release): `netstack.rs` smoltcp 위 블로킹 TCP 스트림, 메모리 파이프 테스트
+- [x] 병합, 경고 0, 테스트 791 통과, 병합본 ovpn_probe 3/3
+- [x] R22 계약 `vpn_api.rs` (475ea00)
+
+## 라운드 22 — VPN 모드 통합 (Haiku 4, MCode 한도 초과로 Haiku 사용)
+
+- [ ] r22-router: `vpn/router.rs` SiteRouter (사이트 고정·경쟁·CDN 분산)
+- [ ] r22-pool: `vpn/pool.rs`·`tunnel.rs`·`stream.rs` ExitPool(VpnDialer), `NetTcpStream::try_clone`, `vpn_bench` 예제
+- [ ] r22-proxy: `proxy.rs` VPN 경로, relay 일반화, 실패 시 직접 연결 금지(502), `vpn_list_fetcher`
+- [ ] r22-ui: VPN 모드 스위치·⋯ 메뉴 VPN 출구·설정·첫 켬 안내
+- [ ] 병합·연결(`make_vpn_dialer`)·실측(출구 1개 대 3개)
