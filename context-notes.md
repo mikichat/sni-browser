@@ -226,3 +226,13 @@
 - 속도 개선은 동시 연결을 출구 여러 개로 나누고 가장 빨리 연결된 출구를 고르는 데서 나온다. 단일 TCP 스트림은 나눌 수 없고, Range 분할 다운로드는 2단계로 미룬다.
 - 분산 기본값은 사이트(등록 도메인)별 출구 고정이다. 로그인·쿠키 세션이 출구 IP 변경으로 끊기는 것을 막고, 분산을 계정 차단 우회 용도로 쓰지 않기 위해서다.
 - OpenVPN 서버 인증서는 설정 `<ca>`로 체인만 검증한다(OpenVPN 기본 동작). 검증을 끄지 않는다.
+
+## 2026-12-20 라운드 21 — ovpn 워커 이어받기 결정
+
+- 클라이언트 인증서 제출: VPN Gate 공용 `<cert>`는 X.509 v1이라 rustls `with_client_auth_cert`가 `UnsupportedCertVersion`으로 거부한다. `tls.rs`는 키를 제공자로 읽고 `CertifiedKey::new`로 직접 만든 뒤 `with_client_cert_resolver`로 제출한다. 우리 쪽 인증서 검증은 하지 않는다(서버가 검증한다). 서버 인증서는 여전히 `<ca>` 체인 검증이며 꺼지지 않았다.
+- 데이터 채널 헤더: P_DATA_V2는 4바이트(opcode<<3 | key_id, peer-id 24비트)로 고쳤다. 앞선 코드는 3바이트로 잘못 썼다. 실제 연결은 P_DATA_V1만 쓴다.
+- 제어 opcode 판정: `is_control_opcode`가 P_DATA_V1(6)을 제어로 봤다. 데이터 프레임이 제어 디코드 실패로 세션을 끊을 수 있어 1..=5, 7, 8로 좁혔다.
+- X.509 이름: `name_to_string`은 Name의 내용(SEQUENCE 헤더 벗김)을 받는다. 앞선 코드는 헤더 포함 DER을 기대해 빈 문자열이 나왔다.
+- 실측(2026-12-20, `ovpn_probe list.csv 5`): 상위 TCP 5곳 전부 핸드셰이크 성공(43~100 ms), PUSH_REPLY의 `ifconfig`는 net30 형식(`10.211.1.33 10.211.1.34`, 두 번째 값이 원격 피어), `route-gateway`·`dhcp-option DNS`·`ping 3`·`ping-restart 10`을 받았다. 터널 안 DNS 질의(1.1.1.1:53, example.com A)에 5곳 모두 A 응답. ARP·DHCP 없이 L3로 동작하므로 R22 netstack에서 ARP·DHCP는 필요 없다. 복호화 실패 0건.
+- 주의: 서버 두 곳(211.51.70.253, 222.117.16.150)이 같은 터널 IP `10.211.1.89`를 받았다. 출구가 서로 다른 세션이라 문제 없지만 같은 풀에 섞을 때 IP로 세션을 구분하지 않는다.
+- git: 이 브랜치(`mikichat/r21-ovpn`)에는 upstream이 없어 `git pull`을 할 수 없었다. 지휘자 지시에 따라 push하지 않았다.

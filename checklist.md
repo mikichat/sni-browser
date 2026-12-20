@@ -352,7 +352,7 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 배경: `C:\Users\cmy\freevpn\collector`(VPN Gate 목록·측정)를 참고해 브라우저 + 병렬 VPN 방향으로 간다. 계획은 `docs/vpn-mode-plan.md`. 사용자 결정(2026-12-20): Rust 내장 OpenVPN 클라이언트 + smoltcp, sni-browser 안의 VPN 모드(기본 꺼짐), 사이트별 고정 + 빠른 출구 경쟁 + CDN 연결 분산.
 
 - [ ] r21-vpngate (Haiku): `vpngate.rs` 목록 받기·파싱·OpenVPN 설정 해석·캐시·병렬 측정·순위
-- [ ] r21-ovpn (MCode): `ovpn/` 내장 OpenVPN TCP 클라이언트, `ovpn_probe` 예제로 실제 서버 터널 안 DNS 응답 확인
+- [x] r21-ovpn (MCode, 이어받기는 Haiku): `ovpn/` 내장 OpenVPN TCP 클라이언트, `ovpn_probe` 예제로 실제 서버 터널 안 DNS 응답 확인 — 상위 5곳 핸드셰이크·터널·DNS 5/5 성공 (단위 테스트 40개 통과, 전체 769 통과·실패 0)
 - [ ] r21-netstack (MCode): `netstack.rs` smoltcp 위 블로킹 TCP 스트림, 메모리 파이프 테스트
 - [ ] 병합, 경고 0, 테스트 통과
 - [ ] R22 통합 계획 확정 (Connector 일반화, 출구 풀, 라우터)
