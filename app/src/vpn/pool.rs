@@ -27,6 +27,9 @@ pub const DEFAULT_EXITS: usize = 3;
 pub const MAX_EXITS: usize = 6;
 /// 국가 출구 수 상한(국가당).
 const COUNTRY_EXITS_MAX: usize = 2;
+/// 나라 출구를 채울 때 동시에 시도하는 후보 수. 자원봉사 서버는 죽은 곳이 많아 출구 상한보다 넓게 시도하고,
+/// 상한을 넘겨 붙은 연결은 `commit_country`가 버린다.
+const COUNTRY_PARALLEL: usize = 4;
 /// 전체 출구 수 상한(기본 출구 + 국가 출구).
 const TOTAL_EXITS_MAX: usize = 10;
 /// 국가 출구를 쓰는 연결이 이 시간 동안 없으면 닫는다.
@@ -821,7 +824,11 @@ impl Core {
                 pool.last_used = now;
             }
             let now_real = Instant::now();
-            let room = COUNTRY_EXITS_MAX.saturating_sub(pool.exits.len() + pool.reserved);
+            let room = if pool.exits.len() < COUNTRY_EXITS_MAX {
+                COUNTRY_PARALLEL.saturating_sub(pool.reserved)
+            } else {
+                0
+            };
             let cap_room = TOTAL_EXITS_MAX.saturating_sub(total + total_reserved);
             let candidates = pool.queue.iter().filter(|s| !failed.blocked(&server_key(s), now_real)).count();
             let attempts = room.min(cap_room).min(candidates);
@@ -940,7 +947,10 @@ impl Core {
             };
             pool.reserved = pool.reserved.saturating_sub(1);
             if stopped || pool.exits.len() >= COUNTRY_EXITS_MAX || total >= TOTAL_EXITS_MAX {
-                // 자리만 풀고 연결은 버린다.
+                // 자리만 풀고 연결은 버린다. 동시 시도로 넘치게 붙은 좋은 서버는 교체 후보로 다시 앞에 둔다.
+                if !stopped {
+                    pool.queue.push_front(server.clone());
+                }
             } else {
                 pool.exits.push(Arc::clone(&exit));
                 pool.last_used = now;
@@ -1440,7 +1450,12 @@ fn pool_candidates(servers: &[VpnServer], countries: &[String]) -> Vec<VpnServer
 /// 지연은 측정값이 있으면 그것을, 없으면 VPN Gate `ping_ms`를 쓴다.
 /// TCP를 먼저 시도해 검증된 경로를 쓰고, TCP 후보가 모자라거나 모두 실패했을 때만 UDP가 뽑힌다.
 fn country_candidates(servers: &[VpnServer], latency: &HashMap<String, f64>, code: &str) -> Vec<VpnServer> {
-    let base = |s: &VpnServer| latency.get(&server_key(s)).copied().unwrap_or(f64::from(s.ping_ms));
+    // 측정에 응답한 서버(지연을 아는 서버)를 먼저 둔다. 모르는 서버를 VPN Gate ping_ms로 섞으면
+    // 그 값(VPN Gate에서 잰 값, 대개 수 ms)이 실제 지연보다 작아 응답 없는 서버가 앞에 선다.
+    let base = |s: &VpnServer| match latency.get(&server_key(s)) {
+        Some(&ms) => (0u8, ms),
+        None => (1u8, f64::from(s.ping_ms)),
+    };
     let mut tcp: Vec<VpnServer> = servers
         .iter()
         .filter(|s| s.country_short.eq_ignore_ascii_case(code) && s.config.proto == Proto::Tcp)
@@ -1452,8 +1467,10 @@ fn country_candidates(servers: &[VpnServer], latency: &HashMap<String, f64>, cod
         .cloned()
         .collect();
     let order = |a: &VpnServer, b: &VpnServer| {
-        base(a)
-            .total_cmp(&base(b))
+        let (ka, ma) = base(a);
+        let (kb, mb) = base(b);
+        ka.cmp(&kb)
+            .then_with(|| ma.total_cmp(&mb))
             .then_with(|| a.ping_ms.cmp(&b.ping_ms))
             .then_with(|| b.score.cmp(&a.score))
             .then_with(|| a.host.cmp(&b.host))
@@ -1971,6 +1988,19 @@ mod tests {
     }
 
     #[test]
+    fn country_candidates_put_measured_servers_before_unmeasured_ones() {
+        let mut dead = server("jp-dead", "JP", [10, 0, 0, 1]);
+        dead.ping_ms = 1;
+        let mut alive = server("jp-alive", "JP", [10, 0, 0, 2]);
+        alive.ping_ms = 40;
+        let mut latency = HashMap::new();
+        latency.insert(server_key(&alive), 35.0);
+        let order: Vec<String> =
+            country_candidates(&[dead, alive], &latency, "JP").into_iter().map(|s| s.host).collect();
+        assert_eq!(order, vec!["jp-alive", "jp-dead"]);
+    }
+
+    #[test]
     fn dial_in_country_waits_for_exit_and_reuses_it() {
         let router = TestRouter::new(first_healthy());
         let (core, attempts) = core_with_attempts(1, Arc::clone(&router), vec![("jp-1", Plan::Up(Up::new(300)))]);
@@ -2089,7 +2119,8 @@ mod tests {
             .iter()
             .map(|a| a.split(':').next().unwrap().to_string())
             .collect();
-        assert!(hosts.iter().all(|h| h.starts_with("jp-tcp")), "TCP 후보가 2개면 UDP는 시도하지 않는다: {hosts:?}");
+        // 동시 시도(COUNTRY_PARALLEL)로 UDP도 시도될 수 있지만, 순서는 TCP가 먼저다.
+        assert!(hosts.len() >= 2 && hosts[..2].iter().all(|h| h.starts_with("jp-tcp")), "TCP 후보를 먼저 시도한다: {hosts:?}");
         assert_eq!(pool.status().exits.iter().filter(|e| e.country == "JP").count(), 2);
     }
 
@@ -2165,16 +2196,16 @@ mod tests {
         );
         assert!(attempts.lock().unwrap().iter().any(|a| a.starts_with("jp-bad")), "느린 순서라도 jp-bad를 먼저 시도한다");
         let jp1_id = exit_id(&core, "jp-1");
-        let jp2_id = exit_id(&core, "jp-2");
+        let survivor = core.lock().countries["JP"].exits.iter().find(|e| e.host != "jp-1").map(|e| e.id).unwrap();
         *jp1_up.dead.lock().unwrap() = Some("세션 끊김".to_string());
         core.health_check();
         assert!(
             wait_until(
                 || {
                     let st = core.lock();
-                    st.countries.get("JP").is_some_and(|p| {
-                        p.exits.len() == 2 && p.exits.iter().any(|e| e.host == "jp-3") && p.exits.iter().all(|e| e.host != "jp-1")
-                    })
+                    st.countries
+                        .get("JP")
+                        .is_some_and(|p| p.exits.len() == 2 && p.exits.iter().all(|e| e.host != "jp-1"))
                 },
                 Duration::from_secs(3)
             ),
@@ -2182,7 +2213,7 @@ mod tests {
             pool.status().summary
         );
         assert!(router.forgotten.lock().unwrap().contains(&jp1_id));
-        assert!(core.lock().countries["JP"].exits.iter().any(|e| e.id == jp2_id), "살아 있는 JP 출구는 남는다");
+        assert!(core.lock().countries["JP"].exits.iter().any(|e| e.id == survivor), "살아 있는 JP 출구는 남는다");
     }
 
     #[test]
