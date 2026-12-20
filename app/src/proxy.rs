@@ -373,6 +373,129 @@ enum Fallback {
     Vpn(Option<Arc<dyn VpnDialer>>),
 }
 
+/// 열린 CONNECT 터널이 지금 쓰는 경로.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TunnelPath {
+    Direct,
+    Vpn,
+}
+
+/// 열린 CONNECT 터널 하나. 경로가 바뀌었을 때 클라이언트 쪽 소켓을 닫아 웹뷰가 새 연결을 열게 한다.
+struct OpenTunnel {
+    /// 등록 도메인. close_site_connections가 찾는 키다.
+    domain: String,
+    /// 클라이언트 쪽 소켓 핸들. 다른 핸들과 같은 연결을 가리키므로 shutdown이 원래 연결을 닫는다.
+    client: TcpStream,
+    /// 지금 경로. 직접에서 VPN으로 넘어가면 갱신한다.
+    #[allow(dead_code)] // UI 표시 통합에서 읽는다
+    path: TunnelPath,
+    /// 목록에서 뺄 때 쓰는 식별자.
+    id: u64,
+}
+
+/// 열린 CONNECT 터널 목록. 연결 처리 스레드 여러 개가 함께 쓰므로 Mutex로 감싼다.
+static OPEN_TUNNELS: Mutex<Vec<OpenTunnel>> = Mutex::new(Vec::new());
+/// 다음 터널 식별자.
+static NEXT_TUNNEL_ID: AtomicU64 = AtomicU64::new(1);
+
+/// client의 복제 핸들을 터널 목록에 올리고 id를 돌려준다. 키는 host의 등록 도메인이다.
+fn register_tunnel(client: &TcpStream, host: &str, path: TunnelPath) -> Option<u64> {
+    let handle = client.try_clone().ok()?;
+    let domain = dns::registrable_domain(host);
+    if domain.is_empty() {
+        return None;
+    }
+    let id = NEXT_TUNNEL_ID.fetch_add(1, Ordering::Relaxed);
+    OPEN_TUNNELS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(OpenTunnel {
+            domain,
+            client: handle,
+            path,
+            id,
+        });
+    Some(id)
+}
+
+/// 터널의 지금 경로를 바꾼다.
+fn mark_tunnel_path(id: Option<u64>, path: TunnelPath) {
+    let Some(id) = id else {
+        return;
+    };
+    let mut list = OPEN_TUNNELS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = list.iter_mut().find(|e| e.id == id) {
+        entry.path = path;
+    }
+}
+
+/// 터널을 목록에서 뺀다. 이미 경로 변경으로 닫혀 목록에 없으면 아무 일도 하지 않는다.
+fn unregister_tunnel(id: Option<u64>) {
+    let Some(id) = id else {
+        return;
+    };
+    OPEN_TUNNELS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|e| e.id != id);
+}
+
+/// 터널 처리 동안 목록 항목을 쥐는 가드. 터널 함수가 끝나면(패닉 포함) 목록에서 뺀다.
+struct TunnelGuard {
+    id: Option<u64>,
+}
+
+impl TunnelGuard {
+    fn new(client: &TcpStream, host: &str, path: TunnelPath) -> Self {
+        TunnelGuard {
+            id: register_tunnel(client, host, path),
+        }
+    }
+
+    /// 직접 경로에서 VPN으로 넘어갔음을 표시한다.
+    fn mark_vpn(&self) {
+        mark_tunnel_path(self.id, TunnelPath::Vpn);
+    }
+}
+
+impl Drop for TunnelGuard {
+    fn drop(&mut self) {
+        unregister_tunnel(self.id);
+    }
+}
+
+/// domain(등록 도메인)의 열린 CONNECT 터널을 모두 닫고 닫은 개수를 돌려준다.
+/// 클라이언트 쪽 소켓을 Shutdown::Both로 닫아 웹뷰가 새 경로로 다시 연결하게 한다.
+pub fn close_site_connections(domain: &str) -> usize {
+    let domain = dns::registrable_domain(domain);
+    if domain.is_empty() {
+        return 0;
+    }
+    let mut list = OPEN_TUNNELS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut closed = 0;
+    list.retain(|e| {
+        if e.domain == domain {
+            let _ = e.client.shutdown(Shutdown::Both);
+            closed += 1;
+            false
+        } else {
+            true
+        }
+    });
+    closed
+}
+
+/// 열린 CONNECT 터널을 모두 닫고 닫은 개수를 돌려준다. VPN 범위나 VPN 모드가 바뀔 때 쓴다.
+pub fn close_all_connections() -> usize {
+    let mut list = OPEN_TUNNELS.lock().unwrap_or_else(|e| e.into_inner());
+    for e in list.iter() {
+        let _ = e.client.shutdown(Shutdown::Both);
+    }
+    let n = list.len();
+    list.clear();
+    n
+}
+
 /// 연결 하나를 처리한다. CONNECT면 터널, 그 밖이면 평문 HTTP로 넘긴다.
 fn handle_client(mut client: TcpStream, ctx: &Ctx) {
     let _ = client.set_read_timeout(Some(CLIENT_WAIT));
@@ -449,6 +572,8 @@ fn tunnel(mut client: TcpStream, target: &str, rest: Vec<u8>, ctx: &Ctx, forced_
 /// 리셋되면 next_after_failure의 다음 전략으로 다시 시도하며 성공·실패를 기억에 보고한다.
 /// fallback이 VPN이면 직접 연결 자체가 실패하거나 모든 우회 전략이 실패했을 때 같은 연결 안에서 VPN으로 넘긴다.
 fn tunnel_direct(mut client: TcpStream, host: &str, port: u16, rest: Vec<u8>, ctx: &Ctx, fallback: Fallback) {
+    // 경로가 바뀌면 이 터널을 닫을 수 있도록 열린 목록에 올린다. 함수가 끝나면 가드가 목록에서 뺀다.
+    let guard = TunnelGuard::new(&client, host, TunnelPath::Direct);
     let (mut upstream, mut addr, mut src) = match open_upstream(host, port, ctx) {
         Ok(v) => v,
         Err((kind, e)) => {
@@ -464,6 +589,7 @@ fn tunnel_direct(mut client: TcpStream, host: &str, port: u16, rest: Vec<u8>, ct
                     rest,
                     dialer,
                     ctx,
+                    guard,
                     kind.label(),
                 ),
             };
@@ -524,6 +650,7 @@ fn tunnel_direct(mut client: TcpStream, host: &str, port: u16, rest: Vec<u8>, ct
                         Vec::new(),
                         dialer,
                         ctx,
+                        guard,
                         &e,
                     );
                 }
@@ -548,6 +675,7 @@ fn tunnel_direct(mut client: TcpStream, host: &str, port: u16, rest: Vec<u8>, ct
                             Vec::new(),
                             dialer,
                             ctx,
+                            guard,
                             &format!("업스트림 쓰기 실패: {e}"),
                         );
                     }
@@ -591,6 +719,7 @@ fn tunnel_direct(mut client: TcpStream, host: &str, port: u16, rest: Vec<u8>, ct
                                 Vec::new(),
                                 dialer,
                                 ctx,
+                                guard,
                                 &why,
                             );
                         }
@@ -615,6 +744,7 @@ fn tunnel_direct(mut client: TcpStream, host: &str, port: u16, rest: Vec<u8>, ct
                                 Vec::new(),
                                 dialer,
                                 ctx,
+                                guard,
                                 kind.label(),
                             );
                         }
@@ -649,6 +779,7 @@ fn tunnel_direct(mut client: TcpStream, host: &str, port: u16, rest: Vec<u8>, ct
                                 Vec::new(),
                                 dialer,
                                 ctx,
+                                guard,
                                 &why,
                             );
                         }
@@ -664,7 +795,7 @@ fn tunnel_direct(mut client: TcpStream, host: &str, port: u16, rest: Vec<u8>, ct
 /// sent_200이 참이면 200을 이미 보냈으므로 다시 보내지 않는다. 200 전이면 VPN 연결에 성공한 뒤 200을 보내고,
 /// VPN 연결마저 실패하면 기존 502 경로로 끝낸다. first는 이미 받아 둔 첫 TLS 레코드(ClientHello)와 그 뒤 바이트이고,
 /// None이면 200을 보낸 뒤 클라이언트에서 첫 레코드를 읽는다(pending은 CONNECT와 함께 먼저 받은 바이트).
-/// 성공하면 자동 VPN 전환 기록을 남기고 경로 표에 학습한다.
+/// 성공하면 자동 VPN 전환 기록을 남기고 경로 표에 학습하며, 열린 터널 목록의 경로를 VPN으로 바꾼다.
 fn switch_to_vpn(
     mut client: TcpStream,
     host: &str,
@@ -674,6 +805,7 @@ fn switch_to_vpn(
     pending: Vec<u8>,
     dialer: Option<Arc<dyn VpnDialer>>,
     ctx: &Ctx,
+    guard: TunnelGuard,
     reason: &str,
 ) {
     let (mut upstream, id) = match vpn_dial(dialer.as_deref(), host, port) {
@@ -729,6 +861,7 @@ fn switch_to_vpn(
         }
         BYTES_UP.fetch_add(extra.len() as u64, Ordering::Relaxed);
     }
+    guard.mark_vpn();
     ctx.say(format!("자동 VPN 전환: {host} ({reason})"));
     ctx.say(format!("VPN 출구 {id}: {host}:{port}"));
     ctx.settings.routes.learn(host, reason);
@@ -745,6 +878,8 @@ fn tunnel_vpn(
     dialer: Option<Arc<dyn VpnDialer>>,
     ctx: &Ctx,
 ) {
+    // 경로가 바뀌면 이 터널을 닫을 수 있도록 열린 목록에 올린다. 함수가 끝나면 가드가 목록에서 뺀다.
+    let _guard = TunnelGuard::new(&client, host, TunnelPath::Vpn);
     let (mut upstream, id) = match vpn_dial(dialer.as_deref(), host, port) {
         Ok(v) => v,
         Err(why) => return vpn_fail(&mut client, ctx, host, &why),
@@ -3906,5 +4041,241 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nLocation: http://warning.or.kr/\r\n\r\n"
         ));
         assert!(!plain_is_warning(b"HTTP/1.1 302 Found\r\nLocation: http://warning"));
+    }
+
+    /// 열린 터널 목록의 (도메인, 경로)를 복사한다.
+    fn open_tunnels() -> Vec<(String, TunnelPath)> {
+        OPEN_TUNNELS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|e| (e.domain.clone(), e.path))
+            .collect()
+    }
+
+    /// 열린 터널 목록이 원하는 개수가 될 때까지 최대 5초 기다린다.
+    fn wait_open_count(want: usize) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let n = OPEN_TUNNELS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len();
+            if n == want || Instant::now() >= deadline {
+                return n == want;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// 받은 바이트를 그대로 돌려보내는 테스트 업스트림. count개 연결을 각각 EOF까지 echo한다.
+    fn echo_server(listener: TcpListener, count: usize) -> JoinHandle<()> {
+        thread::spawn(move || {
+            let mut workers = Vec::new();
+            for _ in 0..count {
+                let (mut s, _) = listener.accept().unwrap();
+                workers.push(thread::spawn(move || {
+                    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match s.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if s.write_all(&buf[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }));
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        })
+    }
+
+    /// 클라이언트 쪽에서 읽었을 때 연결이 닫혔는지 본다. 제한 시간 초과는 열려 있는 것으로 본다.
+    fn client_closed(c: &mut TcpStream) -> bool {
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut b = [0u8; 16];
+        match c.read(&mut b) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(e) if is_idle(&e) => false,
+            Err(_) => true,
+        }
+    }
+
+    #[test]
+    fn close_site_connections_closes_only_matching_site_tunnels() {
+        let _g = serial();
+        let listener = low_listener();
+        let upstream_port = listener.local_addr().unwrap().port();
+        let upstream = echo_server(listener, 3);
+        let dialer = FakeDialer::new(
+            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, upstream_port))),
+            "",
+        );
+        let routes = route_table(site_route::VpnScope::Auto);
+        routes.set_override("conn-a.example", site_route::SiteRoute::Direct);
+        routes.set_override("conn-b.example", site_route::SiteRoute::Vpn);
+        let (tx, _rx) = channel();
+        let (proxy_port, _h) = start_with_resolver(
+            low_port(),
+            loopback_resolver(),
+            auto_settings(Some(exit_of(&dialer)), routes.clone()),
+            no_user_list(),
+            tx,
+        )
+        .unwrap();
+
+        // 같은 사이트(conn-a.example) 터널 두 개와 다른 사이트(conn-b.example) 터널 하나를 연다.
+        let mut a1 = connect_via(proxy_port, &format!("www.conn-a.example:{upstream_port}"));
+        a1.write_all(b"one").unwrap();
+        let mut got = [0u8; 3];
+        a1.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"one");
+        let mut a2 = connect_via(proxy_port, &format!("api.conn-a.example:{upstream_port}"));
+        a2.write_all(b"two").unwrap();
+        a2.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"two");
+        let mut b1 = connect_via(proxy_port, "www.conn-b.example:443");
+        b1.write_all(b"vpn").unwrap();
+        b1.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"vpn");
+
+        let mut list = open_tunnels();
+        list.sort();
+        assert_eq!(
+            list,
+            vec![
+                ("conn-a.example".to_string(), TunnelPath::Direct),
+                ("conn-a.example".to_string(), TunnelPath::Direct),
+                ("conn-b.example".to_string(), TunnelPath::Vpn),
+            ]
+        );
+
+        // 등록 도메인으로 정규화해 같은 사이트의 터널 두 개만 닫는다.
+        assert_eq!(close_site_connections("www.conn-a.example"), 2);
+        assert!(client_closed(&mut a1), "첫 번째 conn-a 터널이 닫혀야 한다");
+        assert!(client_closed(&mut a2), "두 번째 conn-a 터널이 닫혀야 한다");
+        assert_eq!(
+            open_tunnels(),
+            vec![("conn-b.example".to_string(), TunnelPath::Vpn)],
+            "다른 사이트 터널은 남아 있어야 한다"
+        );
+        // 남은 터널은 계속 데이터가 오간다.
+        b1.write_all(b"more").unwrap();
+        let mut got4 = [0u8; 4];
+        b1.read_exact(&mut got4).unwrap();
+        assert_eq!(&got4, b"more");
+
+        assert_eq!(close_site_connections("conn-b.example"), 1);
+        assert!(client_closed(&mut b1));
+        assert!(
+            wait_open_count(0),
+            "닫힌 터널은 목록에서 빠져야 한다: {:?}",
+            open_tunnels()
+        );
+        drop((a1, a2, b1));
+        assert!(wait_idle(), "연결 처리 스레드가 남아 있다");
+        upstream.join().unwrap();
+    }
+
+    #[test]
+    fn finished_tunnel_is_removed_from_list_and_close_all_closes_every_site() {
+        let _g = serial();
+        let listener = low_listener();
+        let upstream_port = listener.local_addr().unwrap().port();
+        let upstream = echo_server(listener, 3);
+        let calls = Arc::new(AtomicU64::new(0));
+        let dialer = FakeDialer::new(None, "unused");
+        let routes = route_table(site_route::VpnScope::Auto);
+        let (tx, _rx) = channel();
+        let (proxy_port, _h) = start_with_resolver(
+            low_port(),
+            counting_resolver(calls.clone(), true),
+            auto_settings(Some(exit_of(&dialer)), routes.clone()),
+            no_user_list(),
+            tx,
+        )
+        .unwrap();
+        assert_eq!(close_site_connections("none.example"), 0);
+        assert_eq!(close_all_connections(), 0);
+
+        // 첫 터널: 클라이언트가 닫아 정상 종료하면 목록에서 빠진다.
+        let mut c1 = connect_via(proxy_port, &format!("done-one.example:{upstream_port}"));
+        c1.write_all(b"a").unwrap();
+        let mut one = [0u8; 1];
+        c1.read_exact(&mut one).unwrap();
+        assert_eq!(
+            open_tunnels(),
+            vec![("done-one.example".to_string(), TunnelPath::Direct)]
+        );
+        drop(c1);
+        assert!(
+            wait_open_count(0),
+            "끝난 터널이 목록에 남았다: {:?}",
+            open_tunnels()
+        );
+        assert_eq!(
+            close_site_connections("done-one.example"),
+            0,
+            "끝난 터널은 다시 닫지 않는다"
+        );
+
+        // 두 사이트 터널을 연 뒤 close_all_connections가 모두 닫는다.
+        let mut c2 = connect_via(proxy_port, &format!("all-one.example:{upstream_port}"));
+        c2.write_all(b"b").unwrap();
+        c2.read_exact(&mut one).unwrap();
+        let mut c3 = connect_via(proxy_port, &format!("all-two.example:{upstream_port}"));
+        c3.write_all(b"c").unwrap();
+        c3.read_exact(&mut one).unwrap();
+        assert_eq!(open_tunnels().len(), 2);
+        assert_eq!(close_all_connections(), 2);
+        assert!(client_closed(&mut c2));
+        assert!(client_closed(&mut c3));
+        assert!(wait_open_count(0), "{:?}", open_tunnels());
+        drop((c2, c3));
+        assert!(wait_idle(), "연결 처리 스레드가 남아 있다");
+        upstream.join().unwrap();
+    }
+
+    #[test]
+    fn auto_switched_tunnel_updates_path_to_vpn_in_open_list() {
+        let _g = serial();
+        let hello = client_hello("switchpath.example");
+        let closed_port = low_port();
+        let listener = low_listener();
+        let vpn_addr = listener.local_addr().unwrap();
+        let vpn = vpn_server(listener, 1, hello.len(), b"PONG");
+        let calls = Arc::new(AtomicU64::new(0));
+        let dialer = FakeDialer::new(Some(vpn_addr), "");
+        let routes = route_table(site_route::VpnScope::Auto);
+        let (tx, _rx) = channel();
+        let (proxy_port, _h) = start_with_resolver(
+            low_port(),
+            counting_resolver(calls.clone(), true),
+            auto_settings(Some(exit_of(&dialer)), routes.clone()),
+            no_user_list(),
+            tx,
+        )
+        .unwrap();
+
+        let mut c = connect_via(proxy_port, &format!("switchpath.example:{closed_port}"));
+        c.write_all(&hello).unwrap();
+        let mut pong = [0u8; 4];
+        c.read_exact(&mut pong).unwrap();
+        assert_eq!(&pong, b"PONG");
+        assert_eq!(
+            open_tunnels(),
+            vec![("switchpath.example".to_string(), TunnelPath::Vpn)],
+            "자동 전환한 터널의 경로는 VPN으로 바뀌어야 한다"
+        );
+        vpn.join().unwrap();
+        drop(c);
+        assert!(wait_open_count(0), "{:?}", open_tunnels());
+        assert!(wait_idle(), "연결 처리 스레드가 남아 있다");
     }
 }

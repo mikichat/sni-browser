@@ -5152,6 +5152,10 @@ impl App {
         if let Some(domain) = forget_site {
             if self.routes.forget(&domain) {
                 self.push_log(format!("자동 VPN 사이트 해제: {domain}"));
+                let closed = proxy::close_site_connections(&domain);
+                if closed > 0 {
+                    self.push_log(format!("열린 연결 {closed}개를 닫아 새 경로로 다시 연결합니다"));
+                }
             }
         }
         if let Some(domain) = release_site {
@@ -5489,6 +5493,10 @@ impl App {
         self.vpn_status = VpnStatus::default();
         self.vpn_status_at = None;
         self.apply_vpn_to_proxy();
+        let closed = proxy::close_all_connections();
+        if closed > 0 {
+            self.push_log(format!("열린 연결 {closed}개를 닫아 새 경로로 다시 연결합니다"));
+        }
         let line = if self.vpn_dialer.is_some() {
             format!("VPN 모드 켬: 출구 {}개를 연결합니다. 새 연결부터 적용됩니다.", self.vpn_exits)
         } else {
@@ -5507,6 +5515,10 @@ impl App {
         self.vpn_status = VpnStatus::default();
         self.vpn_status_at = None;
         self.apply_vpn_to_proxy();
+        let closed = proxy::close_all_connections();
+        if closed > 0 {
+            self.push_log(format!("열린 연결 {closed}개를 닫아 새 경로로 다시 연결합니다"));
+        }
         self.push_log("VPN 모드 끔: 새 연결부터 직접 연결을 씁니다.");
         self.save_current_settings();
     }
@@ -5549,6 +5561,10 @@ impl App {
             return;
         }
         self.routes.set_scope(scope);
+        let closed = proxy::close_all_connections();
+        if closed > 0 {
+            self.push_log(format!("열린 연결 {closed}개를 닫아 새 경로로 다시 연결합니다"));
+        }
         let shown = match scope {
             VpnScope::Auto => "자동(막힌 사이트만)",
             VpnScope::All => "전체(모든 연결)",
@@ -5562,6 +5578,10 @@ impl App {
         site_settings::set_site_route(&mut self.sites, &self.routes, domain, route);
         let note = format!("사이트 경로: {domain} → {}", site_route_label(route));
         self.commit_site_settings(note);
+        let closed = proxy::close_site_connections(domain);
+        if closed > 0 {
+            self.push_log(format!("열린 연결 {closed}개를 닫아 새 경로로 다시 연결합니다"));
+        }
     }
 
     /// 국가 입력을 정규화해 저장한다. 값이 그대로면 기록을 남기지 않는다.
