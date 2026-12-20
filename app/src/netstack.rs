@@ -66,7 +66,51 @@ pub struct NetStats {
     pub bytes_out: u64,
 }
 
-/// NetStack 설정. 로컬 IP와 프리픽스는 필수이고 MTU·버퍼 크기는 바꿀 수 있다.
+/// TCP 혼잡 제어 알고리즘 선택. smoltcp의 `socket-tcp-reno`·`socket-tcp-cubic` 기능으로 켠다.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CongestionControl {
+    /// 혼잡 제어 없음. 창은 수신 창과 소켓 버퍼로만 제한된다(R24 이전 동작).
+    #[default]
+    None,
+    /// Reno. ACK마다 MSS 하나씩 늘리고 재전송·중복 ACK에 창을 줄인다.
+    Reno,
+    /// Cubic. RFC 8312 세제곱 곡선으로 창을 키운다.
+    Cubic,
+}
+
+/// NetStack 기본 혼잡 제어. R24 실측 결과에 따라 정한다.
+const DEFAULT_CONGESTION_CONTROL: CongestionControl = CongestionControl::None;
+
+/// 혼잡 제어 이름(`none`|`reno`|`cubic`)을 해석한다. 모르는 값이면 None이다.
+pub fn parse_congestion_control(value: &str) -> Option<CongestionControl> {
+    match value {
+        "none" => Some(CongestionControl::None),
+        "reno" => Some(CongestionControl::Reno),
+        "cubic" => Some(CongestionControl::Cubic),
+        _ => None,
+    }
+}
+
+/// 환경 변수 `SNI_NS_CC`(none|reno|cubic)를 읽는다. 없거나 빈 값이면 기본값, 모르는 값이면 기본값이다.
+/// R24 실험 테스트(`netstack_experiment`)와 `vpn_bench --cc`가 이 변수로 알고리즘을 고른다.
+pub fn congestion_control_from_env() -> CongestionControl {
+    match std::env::var("SNI_NS_CC").ok().as_deref() {
+        None | Some("") => DEFAULT_CONGESTION_CONTROL,
+        Some(value) => parse_congestion_control(value).unwrap_or(DEFAULT_CONGESTION_CONTROL),
+    }
+}
+
+/// smoltcp TCP 소켓에 혼잡 제어를 적용한다. 기능이 켜져 있으면 smoltcp 기본값이 Cubic이므로
+/// None도 반드시 명시적으로 설정해야 R24 이전 동작이 유지된다.
+fn apply_congestion_control(socket: &mut tcp::Socket<'_>, congestion_control: CongestionControl) {
+    socket.set_congestion_control(match congestion_control {
+        CongestionControl::None => tcp::CongestionControl::None,
+        CongestionControl::Reno => tcp::CongestionControl::Reno,
+        CongestionControl::Cubic => tcp::CongestionControl::Cubic,
+    });
+}
+
+/// NetStack 설정. 로컬 IP와 프리픽스는 필수이고 MTU·버퍼 크기·혼잡 제어는 바꿀 수 있다.
 #[derive(Debug, Clone, Copy)]
 pub struct NetStackConfig {
     /// 터널 인터페이스에 붙일 로컬 IPv4 주소.
@@ -77,16 +121,20 @@ pub struct NetStackConfig {
     pub mtu: usize,
     /// TCP 소켓 버퍼와 스트림 대기 큐 크기(기본 1 MiB).
     pub buffer_size: usize,
+    /// TCP 혼잡 제어 알고리즘(기본 `None`).
+    pub congestion_control: CongestionControl,
 }
 
 impl NetStackConfig {
-    /// 기본 MTU(1400)와 기본 버퍼(1 MiB)로 설정을 만든다.
+    /// 기본 MTU(1400), 기본 버퍼(1 MiB), 기본 혼잡 제어로 설정을 만든다.
+    /// 혼잡 제어는 환경 변수 `SNI_NS_CC`가 있으면 그 값으로 바꾼다(없으면 기본값).
     pub fn new(local_ip: Ipv4Addr, prefix_len: u8) -> Self {
         Self {
             local_ip,
             prefix_len,
             mtu: DEFAULT_MTU,
             buffer_size: DEFAULT_BUFFER_SIZE,
+            congestion_control: congestion_control_from_env(),
         }
     }
 
@@ -99,6 +147,12 @@ impl NetStackConfig {
     /// 소켓 버퍼 크기를 바꾼다.
     pub fn with_buffer_size(mut self, buffer_size: usize) -> Self {
         self.buffer_size = buffer_size;
+        self
+    }
+
+    /// TCP 혼잡 제어 알고리즘을 바꾼다.
+    pub fn with_congestion_control(mut self, congestion_control: CongestionControl) -> Self {
+        self.congestion_control = congestion_control;
         self
     }
 
@@ -727,6 +781,7 @@ fn build_conn(
     sockets: &mut SocketSet<'static>,
     ports: &mut PortAllocator,
     buffer_size: usize,
+    congestion_control: CongestionControl,
     dst: SocketAddrV4,
     timeout: Duration,
     shared: Arc<StreamShared>,
@@ -739,6 +794,7 @@ fn build_conn(
     let tx = tcp::SocketBuffer::new(vec![0u8; buffer_size]);
     let mut socket = tcp::Socket::new(rx, tx);
     socket.set_nagle_enabled(false);
+    apply_congestion_control(&mut socket, congestion_control);
     let remote = IpEndpoint::new(IpAddress::Ipv4(smoltcp_v4(*dst.ip())), dst.port());
     if socket.connect(iface.context(), remote, port).is_err() {
         ports.release(port);
@@ -853,6 +909,7 @@ fn run_stack(
                         &mut sockets,
                         &mut ports,
                         config.buffer_size,
+                        config.congestion_control,
                         dst,
                         timeout,
                         shared,
@@ -1453,6 +1510,7 @@ mod tests {
                 tcp::SocketBuffer::new(vec![0u8; buffer_size]),
             );
             socket.set_nagle_enabled(false);
+            apply_congestion_control(&mut socket, congestion_control_from_env());
             socket.listen(listen_port).expect("테스트 서버 listen");
             let handle = sockets.add(socket);
             slots.push(ServerSlot {
@@ -2019,17 +2077,39 @@ mod tests {
             .unwrap_or(default)
     }
 
-    /// 조건을 환경 변수로 받는 수동 업로드 실험. 한 줄 결과(`NETSTACK_EXP`)를 낸다.
-    /// `SNI_NS_TOTAL`(바이트), `SNI_NS_DROP`(%, 양방향), `SNI_NS_DELAY_MS`(한 방향 ms), `SNI_NS_BUF`(소켓 버퍼 바이트).
-    /// 예: `SNI_NS_DELAY_MS=50 SNI_NS_BUF=262144 cargo test netstack_experiment -- --ignored --nocapture`
+    /// `SNI_NS_CC`를 읽는다. 값이 잘못되면 실험을 위해 바로 실패한다.
+    fn experiment_congestion_control() -> CongestionControl {
+        match std::env::var("SNI_NS_CC").ok() {
+            None => DEFAULT_CONGESTION_CONTROL,
+            Some(value) if value.is_empty() => DEFAULT_CONGESTION_CONTROL,
+            Some(value) => parse_congestion_control(&value)
+                .unwrap_or_else(|| panic!("SNI_NS_CC 값을 알 수 없습니다: {value} (none|reno|cubic)")),
+        }
+    }
+
+    fn congestion_control_name(cc: CongestionControl) -> &'static str {
+        match cc {
+            CongestionControl::None => "none",
+            CongestionControl::Reno => "reno",
+            CongestionControl::Cubic => "cubic",
+        }
+    }
+
+    /// 조건을 환경 변수로 받는 수동 전송 실험. 한 줄 결과(`NETSTACK_EXP`)를 낸다.
+    /// `SNI_NS_TOTAL`(바이트), `SNI_NS_DROP`(%, 양방향), `SNI_NS_DELAY_MS`(한 방향 ms), `SNI_NS_BUF`(소켓 버퍼 바이트),
+    /// `SNI_NS_DIR`(up|down), `SNI_NS_CC`(none|reno|cubic). 300초를 넘으면 timeout=1로 끝난다.
+    /// 예: `SNI_NS_CC=reno SNI_NS_DROP=5 SNI_NS_DELAY_MS=50 cargo test netstack_experiment -- --ignored --nocapture`
     #[test]
-    #[ignore = "수동 실험: 환경 변수로 손실·지연·버퍼를 바꿔 업로드 시간을 잰다"]
+    #[ignore = "수동 실험: 환경 변수로 손실·지연·버퍼·혼잡 제어를 바꿔 전송 시간을 잰다"]
     fn netstack_experiment() {
+        const LIMIT: Duration = Duration::from_secs(300);
         let total = env_usize("SNI_NS_TOTAL", 4 * 1024 * 1024);
         let drop_percent = env_usize("SNI_NS_DROP", 0) as u32;
         let delay = Duration::from_millis(env_usize("SNI_NS_DELAY_MS", 0) as u64);
         let buffer = env_usize("SNI_NS_BUF", DEFAULT_BUFFER_SIZE);
         let download = std::env::var("SNI_NS_DIR").map_or(false, |v| v == "down");
+        let cc = experiment_congestion_control();
+        let cc_name = congestion_control_name(cc);
 
         let (client_raw, server_raw) = MemoryTunnel::pair();
         let min_wait = Duration::from_millis(env_usize("SNI_NS_MINWAIT_MS", 0) as u64);
@@ -2039,15 +2119,57 @@ mod tests {
         let server_tunnel = FaultyTunnel::wrap(LatencyTunnel::wrap(server_raw, delay), drop_percent, Duration::ZERO);
         DROPPED.store(0, Ordering::Relaxed);
         let mode = if download { ServerMode::Source } else { ServerMode::Sink };
-        let _server = spawn_server(mode, server_tunnel, DEFAULT_MTU, buffer);
-        let stack = NetStack::with_config(client_tunnel, NetStackConfig::new(CLIENT_IP, PREFIX).with_buffer_size(buffer))
-            .expect("클라이언트 NetStack");
-        if download {
-            return netstack_experiment_download(&stack, buffer, drop_percent, delay);
+        let server = spawn_server(mode, server_tunnel, DEFAULT_MTU, buffer);
+        let stack = NetStack::with_config(
+            client_tunnel,
+            NetStackConfig::new(CLIENT_IP, PREFIX)
+                .with_buffer_size(buffer)
+                .with_congestion_control(cc),
+        )
+        .expect("클라이언트 NetStack");
+
+        let (done_tx, done_rx) = mpsc::channel::<Result<String, String>>();
+        let worker = thread::Builder::new()
+            .name("netstack-exp".to_string())
+            .spawn(move || {
+                let _server = server;
+                let result = if download {
+                    experiment_download_line(&stack, cc_name, buffer, drop_percent, delay)
+                } else {
+                    experiment_upload_line(&stack, cc_name, total, buffer, drop_percent, delay)
+                };
+                let _ = done_tx.send(result);
+            })
+            .expect("실험 스레드");
+        match done_rx.recv_timeout(LIMIT) {
+            Ok(Ok(line)) => eprintln!("{line}"),
+            Ok(Err(e)) => panic!("{e}"),
+            Err(RecvTimeoutError::Timeout) => eprintln!(
+                "NETSTACK_EXP cc={cc_name} dir={} total={total}B drop={drop_percent}% rtt={}ms buf={}KiB secs={:.2} mib_s=0.00 dropped_pkts={} timeout=1",
+                if download { "down" } else { "up" },
+                delay.as_millis() * 2,
+                buffer / 1024,
+                LIMIT.as_secs_f64(),
+                DROPPED.load(Ordering::Relaxed),
+            ),
+            Err(RecvTimeoutError::Disconnected) => panic!("실험 스레드가 결과 없이 끝났습니다"),
         }
+        // 타임아웃이면 실험 스레드는 프로세스 종료와 함께 사라진다.
+        drop(worker);
+    }
+
+    /// `netstack_experiment`의 업로드 방향. 클라이언트(수신 창 1 MiB)가 `total`을 보내고 해시를 확인한다.
+    fn experiment_upload_line(
+        stack: &NetStack,
+        cc_name: &str,
+        total: usize,
+        buffer: usize,
+        drop_percent: u32,
+        delay: Duration,
+    ) -> Result<String, String> {
         let mut stream = stack
             .connect(addr(SERVER_IP, SINK_PORT), CONNECT_TIMEOUT)
-            .expect("연결");
+            .map_err(|e| format!("연결 실패: {e}"))?;
         stream.set_read_timeout(Some(Duration::from_secs(900))).unwrap();
 
         let mut chunk = vec![0u8; 64 * 1024];
@@ -2062,7 +2184,7 @@ mod tests {
             fill_pattern(sent, &mut chunk[..n]);
             expected_hash = fnv1a_update(expected_hash, &chunk[..n]);
             let write_started = Instant::now();
-            stream.write_all(&chunk[..n]).expect("업로드");
+            stream.write_all(&chunk[..n]).map_err(|e| format!("업로드 실패: {e}"))?;
             let blocked = write_started.elapsed();
             if blocked >= Duration::from_millis(20) {
                 stalls += 1;
@@ -2073,16 +2195,16 @@ mod tests {
         }
         stream.shutdown(Shutdown::Write).unwrap();
         let mut reply = [0u8; 16];
-        stream.read_exact(&mut reply).unwrap();
+        stream.read_exact(&mut reply).map_err(|e| format!("응답 읽기 실패: {e}"))?;
         let elapsed = started.elapsed();
+        let got_len = u64::from_le_bytes(reply[0..8].try_into().unwrap());
         let got_hash = u64::from_le_bytes(reply[8..16].try_into().unwrap());
-        assert_eq!(u64::from_le_bytes(reply[0..8].try_into().unwrap()), total as u64);
-        assert_eq!(got_hash, expected_hash);
+        if got_len != total as u64 || got_hash != expected_hash {
+            return Err(format!("해시 불일치: len={got_len} hash={got_hash:016x}"));
+        }
         let secs = elapsed.as_secs_f64();
-        eprintln!(
-            "NETSTACK_EXP total={}B drop={}% rtt={}ms buf={}KiB secs={:.2} mib_s={:.2} dropped_pkts={} client_out={}B write_stalls={} stall_total={:.2}s stall_max={:.0}ms",
-            total,
-            drop_percent,
+        Ok(format!(
+            "NETSTACK_EXP cc={cc_name} dir=up total={total}B drop={drop_percent}% rtt={}ms buf={}KiB secs={:.2} mib_s={:.2} dropped_pkts={} client_out={}B write_stalls={} stall_total={:.2}s stall_max={:.0}ms",
             delay.as_millis() * 2,
             buffer / 1024,
             secs,
@@ -2092,14 +2214,20 @@ mod tests {
             stalls,
             stall_total.as_secs_f64(),
             stall_max.as_millis(),
-        );
+        ))
     }
 
     /// `netstack_experiment`의 다운로드 방향. 서버(Source 모드)가 `LARGE_LEN`을 보내고 읽기 정지 시간을 잰다.
-    fn netstack_experiment_download(stack: &NetStack, buffer: usize, drop_percent: u32, delay: Duration) {
+    fn experiment_download_line(
+        stack: &NetStack,
+        cc_name: &str,
+        buffer: usize,
+        drop_percent: u32,
+        delay: Duration,
+    ) -> Result<String, String> {
         let mut stream = stack
             .connect(addr(SERVER_IP, SOURCE_PORT), CONNECT_TIMEOUT)
-            .expect("연결");
+            .map_err(|e| format!("연결 실패: {e}"))?;
         stream.set_read_timeout(Some(Duration::from_secs(900))).unwrap();
         let mut buf = vec![0u8; 64 * 1024];
         let mut got = 0usize;
@@ -2110,7 +2238,7 @@ mod tests {
         let started = Instant::now();
         loop {
             let read_started = Instant::now();
-            let n = stream.read(&mut buf).expect("다운로드");
+            let n = stream.read(&mut buf).map_err(|e| format!("다운로드 실패: {e}"))?;
             let blocked = read_started.elapsed();
             if blocked >= Duration::from_millis(20) {
                 stalls += 1;
@@ -2124,12 +2252,11 @@ mod tests {
             got += n;
         }
         let secs = started.elapsed().as_secs_f64();
-        assert_eq!(got, LARGE_LEN);
-        assert_eq!(hash, pattern_hash(LARGE_LEN));
-        eprintln!(
-            "NETSTACK_EXP dir=down total={}B drop={}% rtt={}ms buf={}KiB secs={:.2} mib_s={:.2} dropped_pkts={} client_out={}B read_stalls={} stall_total={:.2}s stall_max={:.0}ms",
-            got,
-            drop_percent,
+        if got != LARGE_LEN || hash != pattern_hash(LARGE_LEN) {
+            return Err(format!("다운로드 불일치: got={got} hash={hash:016x}"));
+        }
+        Ok(format!(
+            "NETSTACK_EXP cc={cc_name} dir=down total={got}B drop={drop_percent}% rtt={}ms buf={}KiB secs={:.2} mib_s={:.2} dropped_pkts={} client_out={}B read_stalls={} stall_total={:.2}s stall_max={:.0}ms",
             delay.as_millis() * 2,
             buffer / 1024,
             secs,
@@ -2139,6 +2266,6 @@ mod tests {
             stalls,
             stall_total.as_secs_f64(),
             stall_max.as_millis(),
-        );
+        ))
     }
 }

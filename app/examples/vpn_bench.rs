@@ -1,7 +1,8 @@
 // VPN 출구 풀을 차례로 띄워(1개 새 목록, 3개 새 목록, 3개 캐시), 첫 출구·목표 도달 시간과 동시 6개 평문 다운로드, www.google.com:443 연결 시간을 비교한다.
 //
-// 사용법: vpn_bench <list.csv 경로> [--grid]
+// 사용법: vpn_bench <list.csv 경로> [--grid [--cc none|reno|cubic] [--exits 1,2,3] [--conns 1,6,12]]
 //   --grid를 주면 출구 1·2·3·4개 × 동시 연결 1·6·12개 격자와 직접 연결 기준값을 재고 마크다운 표를 낸다(run_grid).
+//   --cc는 SNI_NS_CC 환경 변수를 거쳐 NetStackConfig의 혼잡 제어를 바꾼다. --exits·--conns는 격자 크기를 줄인다.
 //   목록은 www.vpngate.net을 직접 받지 않고 파일에서 읽는다(R21에서 직접 GET이 RST를 받았다).
 //   연결은 라운드로빈으로 출구에 나눠 보낸다. 출구가 여럿일 때 동시 연결이 고르게 나가게 하려는 측정용 라우터다.
 
@@ -93,17 +94,89 @@ struct Row {
     google_ms: Option<f64>,
 }
 
-fn main() {
-    let Some(list_path) = std::env::args().nth(1) else {
-        eprintln!("사용법: vpn_bench <list.csv 경로> [--grid]");
+/// vpn_bench 명령줄 옵션. --grid가 없으면 기존 첫 출구·동시 6개 측정을 돌린다.
+struct BenchArgs {
+    list_path: String,
+    grid: bool,
+    cc: Option<String>,
+    exits: Vec<usize>,
+    conns: Vec<usize>,
+}
+
+fn parse_bench_args() -> BenchArgs {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        eprintln!("사용법: vpn_bench <list.csv 경로> [--grid [--cc none|reno|cubic] [--exits 1,2,3] [--conns 1,6,12]]");
         std::process::exit(2);
+    }
+    let mut parsed = BenchArgs {
+        list_path: args[0].clone(),
+        grid: false,
+        cc: None,
+        exits: GRID_EXITS.to_vec(),
+        conns: GRID_CONNS.to_vec(),
     };
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--grid" => parsed.grid = true,
+            "--cc" => {
+                i += 1;
+                let Some(value) = args.get(i) else {
+                    eprintln!("--cc 뒤에 none|reno|cubic 값이 필요합니다");
+                    std::process::exit(2);
+                };
+                if netstack::parse_congestion_control(value).is_none() {
+                    eprintln!("알 수 없는 혼잡 제어입니다: {value} (none|reno|cubic)");
+                    std::process::exit(2);
+                }
+                parsed.cc = Some(value.clone());
+            }
+            "--exits" | "--conns" => {
+                let flag = args[i].clone();
+                i += 1;
+                let Some(value) = args.get(i) else {
+                    eprintln!("{flag} 뒤에 쉼표로 구분한 숫자 목록이 필요합니다");
+                    std::process::exit(2);
+                };
+                let mut numbers = Vec::new();
+                for part in value.split(',') {
+                    match part.trim().parse::<usize>() {
+                        Ok(n) if n > 0 => numbers.push(n),
+                        _ => {
+                            eprintln!("{flag} 값이 잘못되었습니다: {value}");
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                if flag == "--exits" {
+                    parsed.exits = numbers;
+                } else {
+                    parsed.conns = numbers;
+                }
+            }
+            other => {
+                eprintln!("알 수 없는 옵션입니다: {other}");
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+    parsed
+}
+
+fn main() {
+    let parsed = parse_bench_args();
+    let list_path = parsed.list_path;
     let text = std::fs::read_to_string(&list_path).unwrap_or_else(|e| {
         eprintln!("목록 파일을 읽지 못했습니다: {e}");
         std::process::exit(1);
     });
-    if std::env::args().nth(2).as_deref() == Some("--grid") {
-        run_grid(&text);
+    if let Some(cc) = &parsed.cc {
+        std::env::set_var("SNI_NS_CC", cc);
+    }
+    if parsed.grid {
+        run_grid(&text, &parsed.exits, &parsed.conns, parsed.cc.as_deref());
         return;
     }
     // 첫 실행은 캐시를 지우고 새 목록·새 측정으로 돈다. 두 번째 실행은 그 캐시를 그대로 쓴다.
@@ -321,18 +394,25 @@ fn direct_download() -> Result<usize, String> {
 }
 
 /// 격자 측정 전체를 돌리고 마크다운 표를 표준 출력에 낸다. 출구 수마다 풀을 한 번 띄워 그 풀에서 모든 동시 수를 잰다.
-fn run_grid(text: &str) {
+fn run_grid(text: &str, grid_exits: &[usize], grid_conns: &[usize], cc: Option<&str>) {
     let mut table = String::new();
-    table.push_str("| 구성 | 동시 1 | 동시 6 | 동시 12 |\n");
-    table.push_str("|---|---|---|---|\n");
+    table.push_str("| 구성 |");
+    for conns in grid_conns {
+        table.push_str(&format!(" 동시 {conns} |"));
+    }
+    table.push_str("\n|---|");
+    for _ in grid_conns {
+        table.push_str("---|");
+    }
+    table.push('\n');
 
-    let direct: Vec<String> = GRID_CONNS
+    let direct: Vec<String> = grid_conns
         .iter()
         .map(|&conns| measure_cell("직접", conns, &|| direct_download()).label())
         .collect();
     table.push_str(&format!("| 직접 연결 (VPN 없음) | {} |\n", direct.join(" | ")));
 
-    for exits in GRID_EXITS {
+    for &exits in grid_exits {
         let (log_tx, _log_rx) = mpsc::channel::<String>();
         let owned = text.to_string();
         let opts = PoolOptions {
@@ -353,7 +433,7 @@ fn run_grid(text: &str) {
             pool.shutdown();
             continue;
         }
-        let cells: Vec<String> = GRID_CONNS
+        let cells: Vec<String> = grid_conns
             .iter()
             .map(|&conns| {
                 measure_cell(&format!("출구 {exits}"), conns, &|| download(&pool).map(|d| d.bytes)).label()
@@ -363,7 +443,8 @@ fn run_grid(text: &str) {
         pool.shutdown();
     }
 
-    println!("# 측정 격자 (처리량 MB/s, 셀마다 {GRID_REPS}회 중앙값, 다운로드 2MB)");
+    let cc_label = cc.unwrap_or("기본값");
+    println!("# 측정 격자 (처리량 MB/s, 셀마다 {GRID_REPS}회 중앙값, 다운로드 2MB, 혼잡 제어 {cc_label})");
     println!();
     print!("{table}");
 }
