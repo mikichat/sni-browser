@@ -1545,6 +1545,8 @@ mod tests {
             use_doh: AtomicBool::new(true),
             tls_record_split: AtomicBool::new(true),
             block_ads: AtomicBool::new(false),
+            vpn_mode: std::sync::atomic::AtomicBool::new(false),
+            vpn: std::sync::Mutex::new(None),
         });
         let (tx, _rx) = mpsc::channel();
         let (port, _h) = crate::proxy::start(0, tls::build_config(), settings, tx).unwrap();

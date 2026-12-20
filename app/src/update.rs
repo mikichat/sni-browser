@@ -1944,6 +1944,8 @@ mod tests {
             use_doh: std::sync::atomic::AtomicBool::new(true),
             tls_record_split: std::sync::atomic::AtomicBool::new(true),
             block_ads: std::sync::atomic::AtomicBool::new(false),
+            vpn_mode: std::sync::atomic::AtomicBool::new(false),
+            vpn: std::sync::Mutex::new(None),
         });
         let (tx, _rx) = channel::<String>();
         let (port, _handle) =
