@@ -239,3 +239,5 @@
 - R21 결과: VPN Gate 클라이언트 인증서가 X.509 v1이라 rustls `with_client_auth_cert`가 거부해 `CertifiedKey`를 직접 만들어 제출한다(서버 쪽 검증이라 우리 보안과 무관). 서버 인증서는 `<ca>` 체인·유효기간·TLS 서명을 검증한다. PUSH_REPLY는 `ifconfig 10.211.x.y 10.211.x.(y+1)`, `dhcp-option DNS 10.211.254.254`, `ping 3`, `ping-restart 10`이고 ARP·DHCP가 필요 없다.
 - R21 결과: rustls로 www.vpngate.net 직접 GET은 os error 10054(RST), curl(Schannel)은 200. R22에서 프록시(SNI 분할) 경유로 받는다.
 - R22 계약: `app/src/vpn_api.rs`(VpnStream, Router, VpnDialer, VpnStatus). VPN 모드에서 출구 연결이 실패하면 직접 연결로 새지 않고 502를 낸다.
+- R22 통합 원인 확인: www.vpngate.net은 TLS 1.2 CBC 암호(ECDHE-RSA-AES256-SHA384)만 받는다(openssl `-tls1_3`은 10054, `-tls1_2`는 성공). rustls는 AEAD만 지원해 연결할 수 없으므로 목록은 System32 `curl.exe`(Schannel, `--proto =https`, 8 MiB, 30초, 창 없음)로 받는다. 국내 http 주소는 응답이 없다.
+- R22 실측: 출구 3개 연결 뒤 api.ipify.org가 출구 IP를 보이고 YouTube 홈이 출구 1·2·3에 나뉘어 로드됨. 출구 준비 전 들어온 연결은 직접 연결로 새지 않고 502로 끝난다(시작 직후 9건).

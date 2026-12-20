@@ -359,8 +359,17 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 
 ## 라운드 22 — VPN 모드 통합 (Haiku 4, MCode 한도 초과로 Haiku 사용)
 
-- [ ] r22-router: `vpn/router.rs` SiteRouter (사이트 고정·경쟁·CDN 분산)
-- [ ] r22-pool: `vpn/pool.rs`·`tunnel.rs`·`stream.rs` ExitPool(VpnDialer), `NetTcpStream::try_clone`, `vpn_bench` 예제
-- [ ] r22-proxy: `proxy.rs` VPN 경로, relay 일반화, 실패 시 직접 연결 금지(502), `vpn_list_fetcher`
-- [ ] r22-ui: VPN 모드 스위치·⋯ 메뉴 VPN 출구·설정·첫 켬 안내
-- [ ] 병합·연결(`make_vpn_dialer`)·실측(출구 1개 대 3개)
+- [x] r22-router (097532e): `vpn/router.rs` SiteRouter (사이트 고정·경쟁·CDN 분산)
+- [x] r22-pool (0834d75·1b5e74c·38b0b2f·c8df026, vpn_bench 출구 1개 0.74 MB/s → 3개 3.75 MB/s, 1회): `vpn/pool.rs`·`tunnel.rs`·`stream.rs` ExitPool(VpnDialer), `NetTcpStream::try_clone`, `vpn_bench` 예제
+- [x] r22-proxy (134c902): `proxy.rs` VPN 경로, relay 일반화, 실패 시 직접 연결 금지(502), `vpn_list_fetcher`
+- [x] r22-ui (c31709d): VPN 모드 스위치·⋯ 메뉴 VPN 출구·설정·첫 켬 안내
+- [x] 병합·연결(cf20d66): `make_vpn_dialer`가 ExitPool+SiteRouter를 만들고 `apply_vpn_to_proxy`로 프록시에 건다. 목록은 프록시 실패 시 시스템 curl. 경고 0, 테스트 845 통과
+- [x] 실측(격리 인스턴스): 출구 3개 연결(새 목록 31초, 캐시 7초), api.ipify.org가 출구 IP 175.193.104.112 표시(직접 116.121.94.9), YouTube 홈이 출구 1·2·3에 나뉘어 로드
+
+## 라운드 23 후보
+
+- [ ] 출구 준비 전 연결은 즉시 502 대신 첫 출구까지 기다리기(시작 직후 실패 9건)
+- [ ] 새 목록 측정 24초 단축(상위 후보만 측정, 측정 결과 캐시)
+- [ ] AUTH_FAILED 서버 기억해 건너뛰기, 실서버 출구 교체 확인
+- [ ] 영상 재생 처리량 비교(출구 1개 대 3개), 손실 시 netstack 처리량
+- [ ] README·CHANGELOG·app/CLAUDE.md VPN 모드 문서, 0.13.0
