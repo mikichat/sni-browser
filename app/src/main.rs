@@ -1962,7 +1962,7 @@ struct App {
     vpn_countries: String,
     vpn_countries_input: String,
     vpn_notice_seen: bool,
-    // 출구 풀(R22 통합 전에는 None)과 마지막으로 읽은 상태. 패널이나 출구 목록이 열려 있을 때만 1초마다 다시 읽는다.
+    // 출구 풀(VPN 모드가 꺼져 있으면 None)과 마지막으로 읽은 상태. 패널이나 출구 목록이 열려 있을 때만 1초마다 다시 읽는다.
     vpn_dialer: Option<Arc<dyn VpnDialer>>,
     vpn_status: VpnStatus,
     vpn_status_at: Option<Instant>,
