@@ -1,6 +1,8 @@
-# SNI Browser 0.13.0
+# SNI Browser 0.14.0
 
 Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 그리고, 네트워크 연결은 앱 안에서 도는 로컬 프록시(127.0.0.1)가 맡는다. 프록시는 TLS ClientHello의 SNI를 나눠 보내고, 이름은 DNS over HTTPS(DoH)로 해석한다.
+
+0.14.0은 VPN 모드를 사이트별로 자동 선택하게 한 릴리스다. VPN 모드의 범위가 "자동"(새 기본값)이면 평소에는 더 빠른 직접 연결을 쓰고, 직접 연결이 막힌 사이트만 같은 연결 안에서 VPN 출구로 넘긴 뒤 7일 동안 기억한다. 우회 칩 패널에서 사이트마다 자동·직접·VPN을 고를 수 있고, 바꾸면 열린 연결을 닫아 바로 적용한다. "전체"를 고르면 0.13.0처럼 모든 연결을 VPN으로 보낸다(0.13.0에서 VPN 모드를 켜 둔 설정은 전체로 유지). VPN이 가까운 서버부터 연결하도록 고쳐 출구 하나의 처리량이 약 2.8배(2.96 → 8.24 MB/s, 동시 연결 1개)로 올랐다.
 
 0.13.0은 VPN 모드를 더한 릴리스다. 우회 칩 패널 맨 위 "VPN 모드" 스위치를 켜면 무료 공개 VPN(VPN Gate) 서버 여러 개(기본 3개)에 앱이 직접 OpenVPN으로 붙고, 같은 사이트는 한 출구로 고정하고 새 사이트는 빠른 출구를 고르며 CDN 연결은 출구마다 나눠 보낸다. 관리자 권한·드라이버·별도 VPN 프로그램이 필요 없다. 동시 연결 12개 측정에서 출구 3개는 9.6 MB/s로 출구 1개(6.2 MB/s)보다 빨랐다. 출구 연결이 실패해도 직접 연결로 새지 않는다. 주의: 무료 VPN 운영자는 평문(HTTP) 트래픽을 볼 수 있다. HTTPS 인증서 검증은 그대로 유지되지만 로그인·결제는 조심해서 쓴다. VPN 모드는 기본으로 꺼져 있다.
 
@@ -42,7 +44,7 @@ Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 
 
 ## 설치 방법
 
-1. `sni-browser-0.13.0-setup.exe`를 실행한다.
+1. `sni-browser-0.14.0-setup.exe`를 실행한다.
 2. 설치 언어를 고른다. 기본은 한국어이고 English도 고를 수 있다.
 3. 설치 위치는 `%LOCALAPPDATA%\Programs\SNI Browser`다. 기본 설치는 현재 사용자만 쓰므로 관리자 권한이 필요 없다.
 4. 바탕 화면 바로가기를 만들지 고른다. 기본값은 체크되어 있다. 시작 메뉴에도 바로가기가 생긴다.
@@ -69,20 +71,20 @@ Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 
 
 ## SHA256 확인
 
-받은 설치 파일의 SHA256 값이 아래 값과 릴리스 자산 목록에 적힌 값과 같은지 확인한다. 값이 다르면 설치하지 않는다. 릴리스 자산에는 `sni-browser-0.13.0-setup.exe`와 같은 해시를 적은 `sni-browser-0.13.0-setup.exe.sha256`을 함께 올린다.
+받은 설치 파일의 SHA256 값이 아래 값과 릴리스 자산 목록에 적힌 값과 같은지 확인한다. 값이 다르면 설치하지 않는다. 릴리스 자산에는 `sni-browser-0.14.0-setup.exe`와 같은 해시를 적은 `sni-browser-0.14.0-setup.exe.sha256`을 함께 올린다.
 
-- `sni-browser-0.13.0-setup.exe` SHA256: `4d6260b06d956ffdb886e60c803ab4cab58830f08058f88bb68b1776f1ade1d1`
+- `sni-browser-0.14.0-setup.exe` SHA256: `b513b3100261955e99a537d04f693e86d045f690c5cb6522bb6e60297da8c645`
 
 PowerShell에서 다음을 실행한다.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\sni-browser-0.13.0-setup.exe
+Get-FileHash -Algorithm SHA256 .\sni-browser-0.14.0-setup.exe
 ```
 
 명령 프롬프트에서는 다음을 실행한다.
 
 ```bat
-certutil -hashfile sni-browser-0.13.0-setup.exe SHA256
+certutil -hashfile sni-browser-0.14.0-setup.exe SHA256
 ```
 
 ## 라이선스
