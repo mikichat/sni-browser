@@ -420,12 +420,12 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 
 배경: 직접 연결이 회선 한계(약 11.5 MB/s)에 닿아 속도보다 지역 우회를 넓힌다. 계약(a3946fe): `VpnDialer::dial_in(.., country)`, `RouteTable::set_country`·`country_for`(프록시가 이미 넘김), `Session::connect_udp` 자리.
 
-- [ ] r25-udp (MCode): `connect_udp`, UDP 제어 채널 재전송, 실서버 UDP 5곳 이상
+- [x] r25-udp (MCode, e640836): `connect_udp`, UDP 제어 채널 재전송, 실서버 UDP 5곳 이상
 - [x] r25-pool (MCode, c68e7dd): 국가별 출구(필요할 때 연결, 10분 유휴 정리, 다른 나라로 넘어가지 않음), TCP+UDP 후보
 - [x] r25-ui (Haiku, c8c7836): `sites.json` country, 패널 출구 나라 선택, 칩 "VPN JP"
 - [x] ui·pool 병합 후 실측에서 찾은 두 문제 수정: 나라 후보 정렬이 지연을 모르는 서버(VPN Gate ping_ms 수 ms)를 응답한 서버보다 앞에 두어 죽은 서버부터 시도하던 것, 나라 출구를 2곳씩만 동시에 시도해 프록시 대기 10초를 다 쓰던 것(`COUNTRY_PARALLEL` 4, 넘치게 붙은 서버는 큐 앞으로 되돌림). 테스트 909 통과
 - [x] 실측(격리): ipify.org를 VPN·JP로 지정하자 첫 연결부터 실패 없이 일본 출구 IP 219.100.37.234, 칩 "VPN JP"
-- [ ] r25-udp 병합·UDP 실서버 확인
+- [x] r25-udp 병합: 테스트 916 통과. 워커 실측 UDP 14곳 중 7곳·5개국(JP·KR·TH·US) 핸드셰이크와 터널 DNS 성공. 앱 실측(격리): US 지정은 TCP 출구 2곳으로 24.35.93.219, TH 지정은 UDP 출구 2곳(27.130.72.64·27.130.117.219)으로 27.130.72.64
 - [ ] 0.15.0(승인 필요)
 
 ## 라운드 25 — 출구 풀 국가별 출구와 UDP 후보 (r25-pool 워커)
