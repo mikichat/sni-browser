@@ -5,6 +5,10 @@
 //   연결은 라운드로빈으로 출구에 나눠 보낸다. 출구가 여럿일 때 동시 연결이 고르게 나가게 하려는 측정용 라우터다.
 
 #[allow(dead_code)]
+#[path = "../src/dns.rs"]
+#[allow(dead_code)]
+mod dns;
+
 #[path = "../src/doh.rs"]
 mod doh;
 #[allow(dead_code)]

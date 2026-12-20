@@ -71,6 +71,7 @@ impl SiteRouter {
     }
 
     /// 출구의 연결 수립 시간 이동 평균(ms). 기록이 없으면 None.
+    #[allow(dead_code)] // 테스트와 이후 UI에서 쓴다
     pub fn latency_of(&self, exit: ExitId) -> Option<f64> {
         self.lock().latency.get(&exit).copied()
     }

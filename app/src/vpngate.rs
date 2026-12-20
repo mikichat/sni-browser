@@ -252,6 +252,30 @@ pub fn fetch_list(get: impl Fn(&str) -> Result<String, String>) -> Result<String
     Err(errors.join("\n"))
 }
 
+/// Windows 기본 TLS(Schannel)를 쓰는 시스템 `curl.exe`로 https 주소를 받는다. 8 MiB 상한, 인증서 검증은 curl 기본값 그대로다.
+/// www.vpngate.net은 TLS 1.2 CBC 암호(ECDHE-RSA-AES256-SHA384)만 받아 rustls(AEAD 전용)로는 연결할 수 없다.
+/// PATH 가로채기를 막으려고 System32의 절대 경로만 쓴다.
+pub fn http_get_system_curl(url: &str) -> Result<String, String> {
+    if !url.starts_with("https://") {
+        return Err(format!("https 주소만 받습니다: {url}"));
+    }
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let exe = std::path::Path::new(&root).join("System32").join("curl.exe");
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(["-s", "-f", "--proto", "=https", "--max-time", "30", "--max-filesize", "8388608", url]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().map_err(|e| format!("시스템 curl 실행 실패({}): {e}", exe.display()))?;
+    if !out.status.success() {
+        return Err(format!("시스템 curl 실패: 종료 코드 {:?}", out.status.code()));
+    }
+    String::from_utf8(out.stdout).map_err(|e| format!("목록이 UTF-8이 아닙니다: {e}"))
+}
+
 /// 프록시 없이 rustls와 webpki-roots로 주소 하나를 GET해 200 응답 본문을 돌려준다. https와 http를 모두 받는다.
 /// 인증서는 webpki-roots로 검증한다. 프록시 경유 함수가 생기기 전까지 기본 경로로만 쓴다.
 pub fn http_get_direct(url: &str) -> Result<String, String> {
@@ -700,4 +724,14 @@ mod tests {
         eprintln!("실제 목록 파싱 {}개", servers.len());
         assert!(servers.len() >= 50, "파싱 {}개", servers.len());
     }
+
+    #[test]
+    #[ignore]
+    fn live_system_curl_fetches_vpngate_list() {
+        let text = http_get_system_curl(LIST_URL).expect("시스템 curl로 목록 받기");
+        let n = parse_list(&text).len();
+        eprintln!("시스템 curl 목록 파싱 {n}개");
+        assert!(n >= 50, "파싱 {n}개");
+    }
+
 }

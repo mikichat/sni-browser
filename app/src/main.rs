@@ -33,21 +33,18 @@ mod tabstrip;
 mod theme;
 mod tls;
 mod update;
-#[allow(dead_code)] // R22 통합에서 연결
 mod vpn;
 #[allow(dead_code)] // R22에서 연결
 mod vpngate;
 #[allow(dead_code)] // R22에서 연결
 mod vpn_api;
-#[allow(dead_code)] // R22 통합에서 연결
-mod vpn;
 mod webview;
 mod widgets;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -1972,6 +1969,8 @@ struct App {
     vpn_menu_open: bool,
     // 스크린샷 시험용 가짜 출구 상태를 쓸지. SNI_TEST_VPN_FAKE=1이고 스크린샷 모드일 때만 참이다.
     vpn_fake: bool,
+    // 출구 풀 기록을 프록시 기록과 같은 채널로 보낸다.
+    vpn_log_tx: Sender<String>,
 }
 
 impl App {
@@ -2010,7 +2009,7 @@ impl App {
         });
         // 포트 0은 빈 포트를 고른다. 실제 포트는 프록시 시작 로그에 남는다.
         let (proxy_port, view_error) =
-            match proxy::start(0, tls::build_config(), settings.clone(), log_tx) {
+            match proxy::start(0, tls::build_config(), settings.clone(), log_tx.clone()) {
                 Ok((port, _handle)) => (Some(port), None),
                 Err(e) => (None, Some(format!("프록시를 시작하지 못했습니다: {e}"))),
             };
@@ -2151,6 +2150,7 @@ impl App {
             vpn_countries_input: saved.vpn_countries.clone(),
             vpn_notice_seen: saved.vpn_notice_seen,
             vpn_dialer: None,
+            vpn_log_tx: log_tx,
             vpn_status: VpnStatus::default(),
             vpn_status_at: None,
             // 스크린샷에서 가짜 출구 상태를 쓰면 ⋯ 메뉴의 VPN 출구 목록도 펼쳐 둔다.
@@ -5290,8 +5290,37 @@ impl App {
 
     /// VPN 출구 풀을 만든다. VPN 모드의 실제 연결은 이 한 곳에서만 만든다.
     fn make_vpn_dialer(&self) -> Option<Arc<dyn VpnDialer>> {
-        // R22 통합: vpn::pool::ExitPool::start 연결
-        None
+        // 목록은 프록시의 직접 경로로 받는다. 프록시가 없거나 스크린샷 모드면 풀을 만들지 않는다.
+        let port = self.proxy_port?;
+        if self.screenshot_path.is_some() {
+            return None;
+        }
+        let opts = vpn::pool::PoolOptions {
+            exits: self.vpn_exits,
+            countries: self
+                .vpn_countries
+                .split(',')
+                .map(|c| c.trim().to_owned())
+                .filter(|c| !c.is_empty())
+                .collect(),
+            appdata_dir: appdata_dir()?,
+            // 프록시(rustls)로 먼저 받고, 서버가 CBC 암호만 받아 실패하면 시스템 curl(Schannel)로 받는다.
+            list_fetch: {
+                let via_proxy = proxy::vpn_list_fetcher(port);
+                Box::new(move |url: &str| {
+                    via_proxy(url).or_else(|e| vpngate::http_get_system_curl(url).map_err(|e2| format!("{e}; {e2}")))
+                })
+            },
+        };
+        let router: Arc<dyn vpn_api::Router> = Arc::new(vpn::router::SiteRouter::new());
+        let pool: Arc<dyn VpnDialer> = vpn::pool::ExitPool::start(opts, router, self.vpn_log_tx.clone());
+        Some(pool)
+    }
+
+    /// 프록시가 VPN 모드와 출구 풀을 보게 한다. 꺼짐이면 풀을 떼어 직접 연결로 돌아간다.
+    fn apply_vpn_to_proxy(&self) {
+        *self.settings.vpn.lock().unwrap_or_else(|e| e.into_inner()) = self.vpn_dialer.clone();
+        self.settings.vpn_mode.store(self.vpn_mode, Ordering::Relaxed);
     }
 
     /// VPN 모드를 켠다. 첫 켬이면 안내를 기록에 한 번 남기고 저장한다.
@@ -5304,11 +5333,11 @@ impl App {
         self.vpn_dialer = self.make_vpn_dialer();
         self.vpn_status = VpnStatus::default();
         self.vpn_status_at = None;
-        // R22 통합: settings.vpn_mode.store / settings.vpn 설정
+        self.apply_vpn_to_proxy();
         let line = if self.vpn_dialer.is_some() {
-            format!("VPN 모드 켬: 출구 {}개. 새 연결부터 적용됩니다.", self.vpn_exits)
+            format!("VPN 모드 켬: 출구 {}개를 연결합니다. 새 연결부터 적용됩니다.", self.vpn_exits)
         } else {
-            "VPN 모드 켬: 출구 풀이 아직 연결되지 않아 직접 연결을 씁니다.".to_owned()
+            "VPN 모드 켬: 출구 풀을 만들지 못해 VPN 연결이 실패합니다(직접 연결로 새지 않음).".to_owned()
         };
         self.push_log(line);
         self.save_current_settings();
@@ -5322,7 +5351,7 @@ impl App {
         }
         self.vpn_status = VpnStatus::default();
         self.vpn_status_at = None;
-        // R22 통합: settings.vpn_mode.store / settings.vpn 설정
+        self.apply_vpn_to_proxy();
         self.push_log("VPN 모드 끔: 새 연결부터 직접 연결을 씁니다.");
         self.save_current_settings();
     }

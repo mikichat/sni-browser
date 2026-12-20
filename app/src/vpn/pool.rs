@@ -21,6 +21,7 @@ use crate::vpngate::{self, Proto, VpnServer};
 use super::tunnel::{FailureSlot, SessionTunnel};
 
 /// 출구 수 기본값.
+#[allow(dead_code)] // 테스트와 이후 UI에서 쓴다
 pub const DEFAULT_EXITS: usize = 3;
 /// 출구 수 상한.
 pub const MAX_EXITS: usize = 6;
@@ -332,6 +333,7 @@ impl Core {
         st.phase = Phase::Ready;
     }
 
+    #[allow(dead_code)] // 테스트와 이후 UI에서 쓴다
     fn stopped(&self) -> bool {
         self.lock().stopped
     }
