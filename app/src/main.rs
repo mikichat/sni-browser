@@ -949,13 +949,59 @@ fn site_route_label(route: SiteRoute) -> &'static str {
     }
 }
 
-/// 주소창 칩 글(VPN 모드 켬). VPN만 쓰면 "VPN", 직접 먼저 뒤 VPN이면 "자동", 직접만 쓰면 "직접"이다.
-fn vpn_chip_label(decision: Decision) -> &'static str {
-    match decision {
-        Decision::Vpn => "VPN",
-        Decision::DirectThenVpn => "자동",
-        Decision::Direct => "직접",
+/// 사이트 경로와 출구 나라의 화면 글. VPN이고 나라가 정해져 있으면 "VPN (JP)"이다. 직접·자동이면 나라를 보이지 않는다.
+fn site_route_text(route: SiteRoute, country: Option<&str>) -> String {
+    match (route, country) {
+        (SiteRoute::Vpn, Some(code)) => format!("VPN ({code})"),
+        _ => site_route_label(route).to_owned(),
     }
+}
+
+/// 주소창 칩 글(VPN 모드 켬). VPN만 쓰면 "VPN", 나라가 정해져 있으면 "VPN JP"처럼 약자를 붙인다.
+/// 직접 먼저 뒤 VPN이면 "자동", 직접만 쓰면 "직접"이다. 자동·직접 경로에는 나라를 보이지 않는다.
+fn vpn_chip_label(decision: Decision, country: Option<&str>) -> String {
+    match (decision, country) {
+        (Decision::Vpn, Some(code)) => format!("VPN {code}"),
+        (Decision::Vpn, None) => "VPN".to_owned(),
+        (Decision::DirectThenVpn, _) => "자동".to_owned(),
+        (Decision::Direct, _) => "직접".to_owned(),
+    }
+}
+
+/// 사이트 출구 나라 드롭다운의 고정 목록(약자, 이름). 지금 출구에 없어도 고를 수 있다.
+const SITE_COUNTRY_CHOICES: [(&str, &str); 10] = [
+    ("KR", "한국"),
+    ("JP", "일본"),
+    ("US", "미국"),
+    ("TH", "태국"),
+    ("VN", "베트남"),
+    ("TW", "대만"),
+    ("IN", "인도"),
+    ("RU", "러시아"),
+    ("RO", "루마니아"),
+    ("MX", "멕시코"),
+];
+
+/// 나라 약자의 화면 글: "JP 일본". 고정 목록에 없는 약자는 약자만 보인다.
+fn country_label(code: &str) -> String {
+    match SITE_COUNTRY_CHOICES.iter().find(|(c, _)| *c == code) {
+        Some((c, name)) => format!("{c} {name}"),
+        None => code.to_owned(),
+    }
+}
+
+/// 나라 드롭다운 목록: 고정 목록에 지금 출구들의 나라를 더해 약자 순으로 만든다.
+fn country_choices(exits: &[ExitStatus]) -> Vec<String> {
+    let mut codes: Vec<String> = SITE_COUNTRY_CHOICES.iter().map(|(c, _)| (*c).to_owned()).collect();
+    for exit in exits {
+        if let Some(code) = site_settings::normalize_country(&exit.country) {
+            if !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
+    }
+    codes.sort();
+    codes
 }
 
 /// 출구 한 줄의 글: 국가 · 서버 · 상태 · 지연 · 열린 연결.
@@ -3840,9 +3886,9 @@ impl App {
         // VPN 모드가 켜져 있으면 이 페이지 호스트의 경로(VPN·자동·직접)를 칩 글자로 보인다.
         let vpn_label = self.vpn_mode.then(|| {
             let host = self.current_host().unwrap_or_default();
-            vpn_chip_label(self.routes.decide(&host))
+            vpn_chip_label(self.routes.decide(&host), self.routes.country_for(&host).as_deref())
         });
-        let chip = widgets::bypass_chip(ui, sni, doh, record, recent_failure, vpn_label)
+        let chip = widgets::bypass_chip(ui, sni, doh, record, recent_failure, vpn_label.as_deref())
             .on_hover_text("우회 설정 열기");
         self.chip_rect = chip.rect;
         if chip.clicked() {
@@ -4277,6 +4323,8 @@ impl App {
             .as_deref()
             .is_some_and(|h| self.sites.rule_for_host(h).is_some_and(|rule| rule.has_site_settings()));
         let site_route = domain.as_deref().map(|d| self.routes.override_for(d));
+        let site_country = domain.as_deref().and_then(|d| self.routes.country_for(d));
+        let country_options = country_choices(&self.vpn_status.exits);
         let scope_now = self.routes.scope();
         let stats = proxy::stats();
         let sni = self.settings.split_sni.load(Ordering::Relaxed);
@@ -4317,6 +4365,7 @@ impl App {
         let mut new_vpn: Option<bool> = None;
         let mut new_scope: Option<VpnScope> = None;
         let mut new_site_route: Option<SiteRoute> = None;
+        let mut new_site_country: Option<Option<String>> = None;
 
         // 맨 위: VPN 모드 스위치, 상태 한 줄, 첫 켬 뒤의 안내. 켜고 끄는 일은 아래에서 start_vpn·stop_vpn이 한다.
         let vpn_on = self.vpn_mode;
@@ -4366,6 +4415,36 @@ impl App {
                 "VPN 모드가 꺼져 있어 지금은 직접 연결".to_owned()
             };
             ui.label(egui::RichText::new(site_hint).size(11.0).color(color::DIM));
+            // VPN으로 고른 사이트만 출구 나라를 고른다. 직접·자동이면 나라 지정은 남기고 보이지 않는다.
+            if current == SiteRoute::Vpn {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("출구 나라").size(13.0).color(color::TEXT));
+                    if let Some(pick) = widgets::choice_cells(
+                        ui,
+                        &[(None, "아무 나라"), (Some("KR"), "KR"), (Some("JP"), "JP"), (Some("US"), "US")],
+                        site_country.as_deref(),
+                    ) {
+                        new_site_country = Some(pick.map(str::to_owned));
+                    }
+                    let mut chosen = site_country.clone();
+                    egui::ComboBox::from_id_salt("site_country_list")
+                        .width(150.0)
+                        .selected_text(match &site_country {
+                            Some(code) => country_label(code),
+                            None => "다른 나라".to_owned(),
+                        })
+                        .show_ui(ui, |ui| {
+                            for code in &country_options {
+                                ui.selectable_value(&mut chosen, Some(code.clone()), country_label(code));
+                            }
+                        })
+                        .response
+                        .on_hover_text("이 사이트의 VPN 연결을 그 나라 출구로만 보냅니다. 그 나라 출구가 없으면 다른 나라로 넘어가지 않고 연결이 실패합니다.");
+                    if chosen != site_country {
+                        new_site_country = Some(chosen);
+                    }
+                });
+            }
         }
         ui.separator();
 
@@ -4603,6 +4682,11 @@ impl App {
         if let Some(route) = new_site_route {
             if let Some(domain) = &domain {
                 self.set_site_route(domain, route);
+            }
+        }
+        if let Some(country) = new_site_country {
+            if let Some(domain) = &domain {
+                self.set_site_country(domain, country.as_deref());
             }
         }
         if let Some(on) = new_sni {
@@ -5108,13 +5192,13 @@ impl App {
         ui.separator();
         // VPN을 쓰는 사이트: sites.json에서 사용자가 지정한 사이트(route)와 자동으로 배운 사이트.
         // "해제"는 지정을 자동으로 되돌린다.
-        let pinned_sites: Vec<(String, SiteRoute)> = self
+        let pinned_sites: Vec<(String, SiteRoute, Option<String>)> = self
             .sites
             .list()
             .into_iter()
             .filter_map(|rule| {
                 let route = rule.route.as_deref().and_then(SiteRoute::parse)?;
-                Some((rule.domain.clone(), route))
+                Some((rule.domain.clone(), route, rule.country.clone()))
             })
             .collect();
         let learned: Vec<(String, String)> = self.routes.learned();
@@ -5123,11 +5207,11 @@ impl App {
         if pinned_sites.is_empty() && learned.is_empty() {
             menu_empty_row(ui, "VPN을 쓰는 사이트가 없습니다");
         }
-        for (domain, route) in &pinned_sites {
+        for (domain, route, country) in &pinned_sites {
             ui.horizontal(|ui| {
                 ui.add_space(18.0);
                 ui.label(
-                    egui::RichText::new(format!("{domain} → {}", site_route_label(*route)))
+                    egui::RichText::new(format!("{domain} → {}", site_route_text(*route, country.as_deref())))
                         .size(12.0)
                         .color(color::TEXT),
                 );
@@ -5137,13 +5221,14 @@ impl App {
             });
         }
         for (domain, reason) in &learned {
+            // 자동으로 배운 사이트도 VPN으로 가므로 정해 둔 나라가 있으면 함께 보인다.
+            let shown = match self.routes.country_for(domain) {
+                Some(code) => format!("{domain} → VPN (자동, {code})"),
+                None => format!("{domain} → VPN (자동)"),
+            };
             ui.horizontal(|ui| {
                 ui.add_space(18.0);
-                ui.label(
-                    egui::RichText::new(format!("{domain} → VPN (자동)"))
-                        .size(12.0)
-                        .color(color::TEXT),
-                );
+                ui.label(egui::RichText::new(shown).size(12.0).color(color::TEXT));
                 if ui.small_button("해제").on_hover_text(reason.as_str()).clicked() {
                     forget_site = Some(domain.clone());
                 }
@@ -5577,6 +5662,17 @@ impl App {
     fn set_site_route(&mut self, domain: &str, route: SiteRoute) {
         site_settings::set_site_route(&mut self.sites, &self.routes, domain, route);
         let note = format!("사이트 경로: {domain} → {}", site_route_label(route));
+        self.commit_site_settings(note);
+        let closed = proxy::close_site_connections(domain);
+        if closed > 0 {
+            self.push_log(format!("열린 연결 {closed}개를 닫아 새 경로로 다시 연결합니다"));
+        }
+    }
+
+    /// 이 사이트(등록 도메인)의 VPN 출구 나라를 바꾼다. `None`이면 아무 나라다. 규칙과 표를 함께 갱신하고 저장한 뒤 열린 연결을 닫는다.
+    fn set_site_country(&mut self, domain: &str, country: Option<&str>) {
+        site_settings::set_site_country(&mut self.sites, &self.routes, domain, country);
+        let note = format!("사이트 출구 나라: {domain} → {}", country.unwrap_or("아무 나라"));
         self.commit_site_settings(note);
         let closed = proxy::close_site_connections(domain);
         if closed > 0 {
@@ -7423,9 +7519,47 @@ mod tests {
         assert_eq!(site_route_label(SiteRoute::Auto), "자동");
         assert_eq!(site_route_label(SiteRoute::Direct), "직접");
         assert_eq!(site_route_label(SiteRoute::Vpn), "VPN");
-        assert_eq!(vpn_chip_label(Decision::Vpn), "VPN");
-        assert_eq!(vpn_chip_label(Decision::DirectThenVpn), "자동");
-        assert_eq!(vpn_chip_label(Decision::Direct), "직접");
+        assert_eq!(vpn_chip_label(Decision::Vpn, None), "VPN");
+        assert_eq!(vpn_chip_label(Decision::DirectThenVpn, None), "자동");
+        assert_eq!(vpn_chip_label(Decision::Direct, None), "직접");
+    }
+
+    #[test]
+    fn vpn_chip_shows_country_only_when_routed_to_vpn() {
+        assert_eq!(vpn_chip_label(Decision::Vpn, Some("JP")), "VPN JP");
+        // 나라 지정이 남아 있어도 자동·직접 경로에서는 표시하지 않는다.
+        assert_eq!(vpn_chip_label(Decision::DirectThenVpn, Some("JP")), "자동");
+        assert_eq!(vpn_chip_label(Decision::Direct, Some("JP")), "직접");
+    }
+
+    #[test]
+    fn site_route_text_shows_country_only_for_vpn() {
+        assert_eq!(site_route_text(SiteRoute::Vpn, Some("JP")), "VPN (JP)");
+        assert_eq!(site_route_text(SiteRoute::Vpn, None), "VPN");
+        assert_eq!(site_route_text(SiteRoute::Direct, Some("JP")), "직접");
+        assert_eq!(site_route_text(SiteRoute::Auto, Some("JP")), "자동");
+    }
+
+    #[test]
+    fn country_choices_merge_fixed_list_and_exit_countries_sorted() {
+        let exit = |id: ExitId, country: &str| ExitStatus {
+            id,
+            server_host: String::new(),
+            country: country.to_owned(),
+            state: String::new(),
+            tunnel_ip: None,
+            latency_ms: None,
+            open_streams: 0,
+            bytes_in: 0,
+            bytes_out: 0,
+        };
+        let codes = country_choices(&[exit(1, "JP"), exit(2, "ID"), exit(3, "??")]);
+        assert_eq!(codes.len(), SITE_COUNTRY_CHOICES.len() + 1, "고정 목록에 없는 ID만 더한다");
+        assert!(codes.contains(&"ID".to_owned()));
+        assert!(!codes.iter().any(|c| c == "??"));
+        assert!(codes.windows(2).all(|w| w[0] < w[1]), "약자 순");
+        assert_eq!(country_label("JP"), "JP 일본");
+        assert_eq!(country_label("ID"), "ID");
     }
 
     #[test]
