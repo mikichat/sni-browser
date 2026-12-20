@@ -415,3 +415,12 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 - [x] 검증: `cargo build` 경고 0, `cargo test` 865 통과·0 실패·16 무시 (기준 855 + 신규 10)
 - [x] 스크린샷(`SNI_TEST_PANEL=bypass`·`more`, `SNI_TEST_VPN_FAKE=1`, 임시 APPDATA): VPN 꺼짐·켬 패널, 칩 VPN, ⋯ 메뉴 사이트 목록 확인. 이미지는 임시 폴더에만 있고 커밋하지 않음
 - [ ] 남은 문제: 학습 목록(`routes.learned()`)과 해제(`routes.forget`)는 route 워커 작업 뒤 연결. `ProxyConfig.routes`와 App의 `routes`를 같은 Arc로 묶는 일은 지휘자 통합 때 한다
+
+## 라운드 25 — 사이트별 VPN 국가 지정과 UDP 서버 (MCode 2 + Haiku 1)
+
+배경: 직접 연결이 회선 한계(약 11.5 MB/s)에 닿아 속도보다 지역 우회를 넓힌다. 계약(a3946fe): `VpnDialer::dial_in(.., country)`, `RouteTable::set_country`·`country_for`(프록시가 이미 넘김), `Session::connect_udp` 자리.
+
+- [ ] r25-udp (MCode): `connect_udp`, UDP 제어 채널 재전송, 실서버 UDP 5곳 이상
+- [ ] r25-pool (MCode): 국가별 출구(필요할 때 연결, 10분 유휴 정리, 다른 나라로 넘어가지 않음), TCP+UDP 후보
+- [ ] r25-ui (Haiku): `sites.json` country, 패널 출구 나라 선택, 칩 "VPN JP"
+- [ ] 병합·실측·0.15.0(승인 필요)
