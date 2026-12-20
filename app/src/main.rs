@@ -18,10 +18,10 @@ mod hello;
 mod history;
 mod html;
 mod logfile;
-#[allow(dead_code)] // R22에서 연결
+#[allow(dead_code)] // 예제·진단·테스트에서만 쓰는 API가 있다
 mod netstack;
 mod omnibox;
-#[allow(dead_code)] // R22에서 연결
+#[allow(dead_code)] // 예제·진단·테스트에서만 쓰는 API가 있다
 mod ovpn;
 mod page_tools;
 mod proxy;
@@ -34,9 +34,9 @@ mod theme;
 mod tls;
 mod update;
 mod vpn;
-#[allow(dead_code)] // R22에서 연결
+#[allow(dead_code)] // 예제·진단·테스트에서만 쓰는 API가 있다
 mod vpngate;
-#[allow(dead_code)] // R22에서 연결
+#[allow(dead_code)] // 예제·진단·테스트에서만 쓰는 API가 있다
 mod vpn_api;
 mod webview;
 mod widgets;
