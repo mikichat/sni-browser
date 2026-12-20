@@ -789,6 +789,12 @@ fn prefix_len_from_mask(mask: &str) -> Option<u8> {
     (rest == 0).then_some(ones as u8)
 }
 
+/// ifconfig 둘째 값으로 프리픽스를 정한다. 넷마스크(topology subnet)면 그 길이를 쓰고,
+/// net30처럼 넷마스크가 아니라 원격 주소가 오면 점대점으로 보고 /32를 쓴다. 스택은 로컬 주소를 기본 경로로 둔다.
+fn tunnel_prefix(second: Option<&str>) -> u8 {
+    second.and_then(prefix_len_from_mask).unwrap_or(32)
+}
+
 /// OpenVPN 세션을 열고 PUSH_REPLY의 주소·넷마스크·DNS로 NetStack을 올리는 실제 접속 함수.
 struct OvpnConnector;
 
@@ -814,10 +820,7 @@ impl ExitConnector for OvpnConnector {
                 .tunnel_ip()
                 .and_then(|s| s.parse::<Ipv4Addr>().ok())
                 .ok_or("PUSH_REPLY에 IPv4 ifconfig가 없습니다")?;
-            let prefix = push
-                .tunnel_mask()
-                .and_then(prefix_len_from_mask)
-                .ok_or("PUSH_REPLY의 넷마스크를 해석하지 못했습니다")?;
+            let prefix = tunnel_prefix(push.tunnel_mask());
             let dns = push
                 .dns_servers()
                 .first()
@@ -1170,6 +1173,13 @@ mod tests {
         assert_eq!(prefix_len_from_mask("255.255.255.255"), Some(32));
         assert_eq!(prefix_len_from_mask("255.0.255.0"), None);
         assert_eq!(prefix_len_from_mask("넷마스크"), None);
+    }
+
+    #[test]
+    fn tunnel_prefix_falls_back_to_point_to_point_for_net30() {
+        assert_eq!(tunnel_prefix(Some("255.255.255.0")), 24);
+        assert_eq!(tunnel_prefix(Some("10.8.0.5")), 32, "net30 원격 주소는 넷마스크가 아니다");
+        assert_eq!(tunnel_prefix(None), 32);
     }
 
     #[test]
