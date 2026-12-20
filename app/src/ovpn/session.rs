@@ -191,7 +191,7 @@ impl Session {
         s.tick(now)?;
         loop {
             let now = Instant::now();
-            s.pump(now)?;
+            s.pump(now, POLL_INTERVAL)?;
             if s.server_sid.is_some() {
                 break;
             }
@@ -204,7 +204,7 @@ impl Session {
         s.stage = "tls";
         loop {
             let now = Instant::now();
-            s.pump(now)?;
+            s.pump(now, POLL_INTERVAL)?;
             if !s.tls.is_handshaking() && s.key_method_sent {
                 break;
             }
@@ -216,7 +216,7 @@ impl Session {
         // 3. key-method 2 교환과 PUSH_REQUEST → PUSH_REPLY를 기다린다.
         loop {
             let now = Instant::now();
-            s.pump(now)?;
+            s.pump(now, POLL_INTERVAL)?;
             if s.push_reply.is_some() {
                 break;
             }
@@ -295,7 +295,9 @@ impl Session {
         let deadline = Instant::now() + timeout;
         loop {
             let now = Instant::now();
-            if self.pump(now).is_err() {
+            // 남은 시간만큼만 TCP를 기다린다. 고정 20ms 대기는 짧은 timeout과 0을 어긴다.
+            let wait = deadline.saturating_duration_since(now).min(POLL_INTERVAL);
+            if self.pump(now, wait).is_err() {
                 return None;
             }
             if let Some(pkt) = self.ip_queue.pop_front() {
@@ -323,12 +325,13 @@ impl Session {
     }
 
     /// 들어온 TCP 바이트를 모두 처리하고, TLS 출력·제어 재전송·keepalive를 진행한다.
-    fn pump(&mut self, now: Instant) -> Result<(), String> {
+    /// TCP 읽기는 `wait`만큼만 기다린다(0이면 기다리지 않는다).
+    fn pump(&mut self, now: Instant, wait: Duration) -> Result<(), String> {
         if self.has_complete_frame() {
             self.process_frames(now)?;
         } else {
             let mut tmp = [0u8; 8192];
-            let r = self.stream.read(&mut tmp);
+            let r = self.read_tcp(&mut tmp, wait);
             match r {
                 Ok(0) => return Err(self.error("서버가 TCP 연결을 닫았습니다")),
                 Ok(n) => {
@@ -347,6 +350,20 @@ impl Session {
             self.flush_tls(now)?;
         }
         self.tick(now)
+    }
+
+    /// TCP에서 한 번 읽는다. `wait`이 0이면 논블로킹으로 읽고, 아니면 `wait`(최소 1ms)까지만 기다린다.
+    fn read_tcp(&mut self, buf: &mut [u8], wait: Duration) -> std::io::Result<usize> {
+        if wait.is_zero() {
+            self.stream.set_nonblocking(true)?;
+            let result = self.stream.read(buf);
+            self.stream.set_nonblocking(false)?;
+            result
+        } else {
+            // Windows 소켓의 읽기 제한 시간은 밀리초 단위이고 0이면 무한 대기이므로 최소 1ms로 맞춘다.
+            self.stream.set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+            self.stream.read(buf)
+        }
     }
 
     /// rx_buf 맨 앞에 완전한 TCP 프레임이 있는지.
