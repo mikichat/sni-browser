@@ -1,7 +1,8 @@
 // VPN 출구 풀을 차례로 띄워(1개 새 목록, 3개 새 목록, 3개 캐시), 첫 출구·목표 도달 시간과 동시 6개 평문 다운로드, www.google.com:443 연결 시간을 비교한다.
 //
-// 사용법: vpn_bench <list.csv 경로> [--grid [--cc none|reno|cubic] [--exits 1,2,3] [--conns 1,6,12]]
+// 사용법: vpn_bench <list.csv 경로> [--grid [--cc none|reno|cubic] [--exits 1,2,3] [--conns 1,6,12]] [--country JP]
 //   --grid를 주면 출구 1·2·3·4개 × 동시 연결 1·6·12개 격자와 직접 연결 기준값을 재고 마크다운 표를 낸다(run_grid).
+//   --country <약자>를 주면 그 나라 출구로만 example.com:80 GET과 2MB 다운로드 처리량을 잰다(run_country).
 //   --cc는 SNI_NS_CC 환경 변수를 거쳐 NetStackConfig의 혼잡 제어를 바꾼다. --exits·--conns는 격자 크기를 줄인다.
 //   목록은 www.vpngate.net을 직접 받지 않고 파일에서 읽는다(R21에서 직접 GET이 RST를 받았다).
 //   연결은 라운드로빈으로 출구에 나눠 보낸다. 출구가 여럿일 때 동시 연결이 고르게 나가게 하려는 측정용 라우터다.
@@ -101,12 +102,16 @@ struct BenchArgs {
     cc: Option<String>,
     exits: Vec<usize>,
     conns: Vec<usize>,
+    /// 있으면 그 나라 출구 실측만 한다(예: JP).
+    country: Option<String>,
 }
 
 fn parse_bench_args() -> BenchArgs {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("사용법: vpn_bench <list.csv 경로> [--grid [--cc none|reno|cubic] [--exits 1,2,3] [--conns 1,6,12]]");
+        eprintln!(
+            "사용법: vpn_bench <list.csv 경로> [--grid [--cc none|reno|cubic] [--exits 1,2,3] [--conns 1,6,12]] [--country JP]"
+        );
         std::process::exit(2);
     }
     let mut parsed = BenchArgs {
@@ -115,6 +120,7 @@ fn parse_bench_args() -> BenchArgs {
         cc: None,
         exits: GRID_EXITS.to_vec(),
         conns: GRID_CONNS.to_vec(),
+        country: None,
     };
     let mut i = 1;
     while i < args.len() {
@@ -131,6 +137,19 @@ fn parse_bench_args() -> BenchArgs {
                     std::process::exit(2);
                 }
                 parsed.cc = Some(value.clone());
+            }
+            "--country" => {
+                i += 1;
+                let Some(value) = args.get(i) else {
+                    eprintln!("--country 뒤에 JP 같은 국가 약자가 필요합니다");
+                    std::process::exit(2);
+                };
+                let code = value.trim().to_ascii_uppercase();
+                if code.is_empty() {
+                    eprintln!("--country 값이 비어 있습니다");
+                    std::process::exit(2);
+                }
+                parsed.country = Some(code);
             }
             "--exits" | "--conns" => {
                 let flag = args[i].clone();
@@ -177,6 +196,10 @@ fn main() {
     }
     if parsed.grid {
         run_grid(&text, &parsed.exits, &parsed.conns, parsed.cc.as_deref());
+        return;
+    }
+    if let Some(country) = &parsed.country {
+        run_country(&text, country);
         return;
     }
     // 첫 실행은 캐시를 지우고 새 목록·새 측정으로 돈다. 두 번째 실행은 그 캐시를 그대로 쓴다.
@@ -293,6 +316,100 @@ fn run(text: &str, exits: usize, label: &'static str, cold: bool) -> Result<Row,
         google_ms,
     })
 }
+
+/// 국가 출구(`--country`) 실측: 그 나라 출구로만 example.com:80 GET과 2MB 다운로드 처리량을 잰다.
+/// 기본 출구 후보는 일부러 비운 국가 필터로 막아 두고, dial_in 국가 경로만 쓴다.
+fn run_country(text: &str, country: &str) {
+    let (log_tx, log_rx) = mpsc::channel::<String>();
+    let owned = text.to_string();
+    let opts = PoolOptions {
+        exits: 1,
+        countries: vec!["__none__".to_string()],
+        appdata_dir: std::env::temp_dir().join("sni-vpn-bench-country"),
+        list_fetch: Box::new(move |_| Ok(owned.clone())),
+    };
+    let router = Arc::new(RoundRobin { next: AtomicUsize::new(0) });
+    let pool = ExitPool::start(opts, router, log_tx);
+    let code = country.to_ascii_uppercase();
+
+    let started = Instant::now();
+    match pool.dial_in("example.com", 80, IO_TIMEOUT, Some(&code)) {
+        Ok((mut stream, id)) => {
+            let connect_secs = started.elapsed().as_secs_f64();
+            let mut failure = None;
+            if let Err(e) = stream.set_read_timeout(Some(IO_TIMEOUT)) {
+                failure = Some(format!("시간 제한 설정 실패: {e}"));
+            } else if let Err(e) = stream.write_all(GET_EXAMPLE_REQUEST.as_bytes()) {
+                failure = Some(format!("요청 전송 실패: {e}"));
+            }
+            if let Some(e) = failure {
+                println!("[{code}] example.com 실패: {e}");
+            } else {
+                let mut body = Vec::new();
+                match stream.read_to_end(&mut body) {
+                    Ok(_) => {
+                        let first = String::from_utf8_lossy(&body[..body.len().min(64)])
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
+                        println!(
+                            "[{code}] example.com:80 GET 출구 {id} 연결 {connect_secs:.2}초, {}바이트, 응답 {first:?}",
+                            body.len()
+                        );
+                    }
+                    Err(e) => println!("[{code}] example.com 응답 읽기 실패 ({}바이트 뒤): {e}", body.len()),
+                }
+            }
+        }
+        Err(e) => println!("[{code}] example.com 연결 실패: {e}"),
+    }
+
+    let t0 = Instant::now();
+    match pool.dial_in(DOWNLOAD_HOST, 80, IO_TIMEOUT, Some(&code)) {
+        Ok((mut stream, id)) => {
+            let connect_secs = t0.elapsed().as_secs_f64();
+            let mut failure = None;
+            if let Err(e) = stream.set_read_timeout(Some(IO_TIMEOUT)) {
+                failure = Some(format!("시간 제한 설정 실패: {e}"));
+            } else if let Err(e) = stream.write_all(DOWNLOAD_REQUEST.as_bytes()) {
+                failure = Some(format!("요청 전송 실패: {e}"));
+            }
+            if let Some(e) = failure {
+                println!("[{code}] 다운로드 실패: {e}");
+            } else {
+                let mut body = Vec::new();
+                match stream.read_to_end(&mut body) {
+                    Ok(_) => {
+                        let total = t0.elapsed().as_secs_f64();
+                        println!(
+                            "[{code}] 다운로드 출구 {id} 연결 {connect_secs:.2}초, {}바이트, 총 {total:.2}초, {:.2} MB/s",
+                            body.len(),
+                            body.len() as f64 / 1_000_000.0 / total.max(f64::EPSILON)
+                        );
+                    }
+                    Err(e) => println!("[{code}] 다운로드 응답 읽기 실패 ({}바이트 뒤): {e}", body.len()),
+                }
+            }
+        }
+        Err(e) => println!("[{code}] 다운로드 연결 실패: {e}"),
+    }
+
+    let status = pool.status();
+    for line in log_rx.try_iter() {
+        println!("  [로그] {line}");
+    }
+    println!("[{code}] 상태: {}", status.summary);
+    for exit in &status.exits {
+        let latency = exit.latency_ms.map_or("없음".to_string(), |ms| format!("{ms:.0}"));
+        println!("  출구 {} {} {} 지연 {latency} ms", exit.id, exit.country, exit.state);
+    }
+    pool.shutdown();
+}
+
+/// example.com:80 평문 GET 요청.
+const GET_EXAMPLE_REQUEST: &str =
+    "GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: sni-browser-bench\r\nConnection: close\r\n\r\n";
 
 /// 다운로드 한 번의 결과.
 struct Download {

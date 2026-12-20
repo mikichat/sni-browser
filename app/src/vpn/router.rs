@@ -105,10 +105,16 @@ impl Router for SiteRouter {
         let mut st = self.lock();
         st.clock += 1;
         let now = st.clock;
-        if let Some(pin) = st.pins.get_mut(&site) {
-            if healthy.iter().any(|e| e.id == pin.exit) {
-                pin.last_used = now;
-                return RouteDecision::Single(pin.exit);
+        if let Some(pin) = st.pins.get(&site) {
+            let pinned = pin.exit;
+            if !exits.iter().any(|e| e.id == pinned) {
+                // 이번 출구 묶음(기본 출구 또는 국가 출구)에 없는 고정은 다른 묶음의 것이다. 지우고 새로 경쟁시킨다.
+                st.pins.remove(&site);
+            } else if healthy.iter().any(|e| e.id == pinned) {
+                if let Some(pin) = st.pins.get_mut(&site) {
+                    pin.last_used = now;
+                }
+                return RouteDecision::Single(pinned);
             }
         }
         drop(st);
@@ -488,6 +494,23 @@ mod tests {
             vec![("192.168.1.10".to_string(), 4), ("[2001:db8::1]".to_string(), 5)]
         );
         assert_eq!(race_ids(router.route("192.168.1.11", &exits)), vec![4, 5]);
+    }
+
+    #[test]
+    fn pin_from_another_exit_set_is_raced_and_replaced_on_success() {
+        let router = SiteRouter::new();
+        let default_exits = [exit(1, Some(10.0), 0), exit(2, Some(20.0), 0)];
+        router.report_success("example.com", 1, 10.0);
+        let mut jp_a = exit(3, Some(30.0), 0);
+        jp_a.country = "JP".to_string();
+        let mut jp_b = exit(4, Some(40.0), 0);
+        jp_b.country = "JP".to_string();
+        assert_eq!(router.route("example.com", &default_exits), RouteDecision::Single(1));
+
+        // 국가 출구 묶음에는 1번이 없으므로 고정을 버리고 그 묶음에서 경쟁한다.
+        assert_eq!(race_ids(router.route("example.com", &[jp_a, jp_b])), vec![3, 4]);
+        router.report_success("example.com", 3, 30.0);
+        assert_eq!(router.pins(), vec![("example.com".to_string(), 3)]);
     }
 
     #[test]

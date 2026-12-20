@@ -25,6 +25,14 @@ use super::tunnel::{FailureSlot, SessionTunnel};
 pub const DEFAULT_EXITS: usize = 3;
 /// 출구 수 상한.
 pub const MAX_EXITS: usize = 6;
+/// 국가 출구 수 상한(국가당).
+const COUNTRY_EXITS_MAX: usize = 2;
+/// 전체 출구 수 상한(기본 출구 + 국가 출구).
+const TOTAL_EXITS_MAX: usize = 10;
+/// 국가 출구를 쓰는 연결이 이 시간 동안 없으면 닫는다.
+const COUNTRY_IDLE: Duration = Duration::from_secs(10 * 60);
+/// UDP 후보에 더하는 지연 여유(ms). 기본 출구에서 이만큼 빨라야 TCP보다 UDP를 먼저 쓴다.
+const UDP_LATENCY_MARGIN_MS: f64 = 25.0;
 /// 상태 점검 주기. 끊긴 출구를 이 간격 안에 찾아 다음 후보로 바꾼다.
 const HEALTH_INTERVAL: Duration = Duration::from_secs(5);
 /// 빠른 시작에서 목표 수 밖에 더 동시에 시도하는 자리 수.
@@ -113,6 +121,16 @@ impl VpnDialer for ExitPool {
         self.core.dial(host, port, timeout)
     }
 
+    fn dial_in(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+        country: Option<&str>,
+    ) -> io::Result<(Box<dyn VpnStream>, ExitId)> {
+        self.core.dial_in(host, port, timeout, country)
+    }
+
     fn status(&self) -> VpnStatus {
         self.core.status()
     }
@@ -140,6 +158,8 @@ struct Core {
     state: Mutex<State>,
     /// 출구가 붙거나 시작이 끝나거나 풀이 멈추면 깨운다. 첫 출구를 기다리는 dial이 쓴다.
     ready: Condvar,
+    /// 지금 시각을 읽는 함수. 국가 출구 유휴 정리 테스트에서 시간을 주입한다.
+    clock: Box<dyn Fn() -> Instant + Send + Sync>,
 }
 
 struct State {
@@ -154,12 +174,59 @@ struct State {
     reserved: usize,
     /// 연결에 실패한 서버의 기억. 기억이 살아 있는 동안 후보에서 건너뛴다.
     failed: FailMemory,
+    /// 목록 전체(모든 국가·TCP/UDP). 국가 출구 후보를 고를 때 쓴다. 국가 필터와 무관하다.
+    servers: Vec<VpnServer>,
+    /// 빠른 시작에서 잰 서버별 기준 지연(ms). TCP는 connect 시간, UDP는 VPN Gate ping이다.
+    latency: HashMap<String, f64>,
+    /// 국가별 출구 묶음. 키는 대문자 국가 약자다.
+    countries: HashMap<String, CountryPool>,
 }
 
 impl State {
     /// 지금 시도할 수 있는 후보의 위치다. 최근에 실패해 막힌 서버는 건너뛴다.
     fn candidate_at(&self, now: Instant) -> Option<usize> {
         self.queue.iter().position(|s| !self.failed.blocked(&server_key(s), now))
+    }
+
+    /// 기본 출구와 국가 출구를 모두 합친 지금 연결된 출구 수다.
+    fn total_exits(&self) -> usize {
+        self.exits.len() + self.countries.values().map(|p| p.exits.len()).sum::<usize>()
+    }
+
+    /// 기본 출구와 국가 출구의 접속 시도 중인 자리 수 합이다.
+    fn total_reserved(&self) -> usize {
+        self.reserved + self.countries.values().map(|p| p.reserved).sum::<usize>()
+    }
+
+    /// 기본 출구와 모든 국가 출구를 기본 출구 먼저, 국가는 코드 순으로 모은다.
+    fn all_exits(&self) -> Vec<Arc<Exit>> {
+        let mut out = self.exits.clone();
+        let mut codes: Vec<&String> = self.countries.keys().collect();
+        codes.sort();
+        for code in codes {
+            out.extend(self.countries[code].exits.iter().cloned());
+        }
+        out
+    }
+}
+
+/// 국가 하나의 출구 묶음. 국가당 최대 `COUNTRY_EXITS_MAX`개를 유지한다.
+struct CountryPool {
+    exits: Vec<Arc<Exit>>,
+    /// 이 나라 후보 큐. 가까운 TCP 후보가 먼저, UDP 후보가 뒤에 온다.
+    queue: VecDeque<VpnServer>,
+    /// 접속을 시도 중인 자리 수.
+    reserved: usize,
+    /// 마지막으로 이 나라를 쓴(연결을 열거나 연 연결이 살아 있던) 시각. 유휴 정리 기준이다.
+    last_used: Instant,
+    /// 마지막 연결 실패 사유. 출구를 붙이지 못했을 때 오류 문구에 넣는다.
+    last_error: Option<String>,
+}
+
+impl CountryPool {
+    /// 지금 시도할 수 있는 후보가 있는지 본다. 최근에 실패해 막힌 서버는 건너뛴다.
+    fn has_candidate(&self, failed: &FailMemory, now: Instant) -> bool {
+        self.queue.iter().any(|s| !failed.blocked(&server_key(s), now))
     }
 }
 
@@ -199,12 +266,28 @@ fn quick_order(mut servers: Vec<VpnServer>) -> Vec<VpnServer> {
     servers
 }
 
+/// 서버의 비교용 지연(ms)이다. TCP는 측정한 connect 시간(없으면 모름)이고,
+/// UDP는 TCP connect로 잴 수 없어 VPN Gate 목록의 `ping_ms`를 쓰며 TCP 우선 여유(`UDP_LATENCY_MARGIN_MS`)를 더한다.
+/// 그래서 같은 조건이면 TCP가 앞서고, UDP는 지연이 확실히 짧을 때만 앞에 온다.
+fn effective_latency(server: &VpnServer, latency: &HashMap<String, f64>) -> Option<f64> {
+    match server.config.proto {
+        Proto::Tcp => latency.get(&server_key(server)).copied(),
+        Proto::Udp => {
+            let base = latency.get(&server_key(server)).copied().unwrap_or(f64::from(server.ping_ms));
+            Some(base + UDP_LATENCY_MARGIN_MS)
+        }
+    }
+}
+
 /// 빠른 시작 순서다. 지연을 아는 서버(측정 캐시 또는 1라운드 짧은 측정)를 지연이 짧은 순으로 앞에 두고,
 /// 모르는 서버는 점수 순으로 뒤에 둔다. 점수 순만 쓰면 먼 서버가 먼저 붙어 연결당 처리량이 떨어진다(창 크기 ÷ RTT).
 fn latency_order(servers: Vec<VpnServer>, latency: &HashMap<String, f64>) -> Vec<VpnServer> {
     let mut servers = quick_order(servers);
-    servers.sort_by(|a, b| match (latency.get(&server_key(a)), latency.get(&server_key(b))) {
-        (Some(x), Some(y)) => x.total_cmp(y),
+    servers.sort_by(|a, b| match (effective_latency(a, latency), effective_latency(b, latency)) {
+        (Some(x), Some(y)) => x
+            .total_cmp(&y)
+            .then_with(|| (a.config.proto == Proto::Udp).cmp(&(b.config.proto == Proto::Udp)))
+            .then_with(|| a.ping_ms.cmp(&b.ping_ms)),
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => std::cmp::Ordering::Equal,
@@ -300,6 +383,16 @@ impl Core {
         log_tx: Sender<String>,
         connector: Arc<dyn ExitConnector>,
     ) -> Self {
+        Self::with_clock(target, router, log_tx, connector, Box::new(Instant::now))
+    }
+
+    fn with_clock(
+        target: usize,
+        router: Arc<dyn Router>,
+        log_tx: Sender<String>,
+        connector: Arc<dyn ExitConnector>,
+        clock: Box<dyn Fn() -> Instant + Send + Sync>,
+    ) -> Self {
         Self {
             target,
             router,
@@ -315,9 +408,17 @@ impl Core {
                 queue: VecDeque::new(),
                 reserved: 0,
                 failed: FailMemory::default(),
+                servers: Vec::new(),
+                latency: HashMap::new(),
+                countries: HashMap::new(),
             }),
             ready: Condvar::new(),
+            clock,
         }
+    }
+
+    fn now(&self) -> Instant {
+        (self.clock)()
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -347,7 +448,7 @@ impl Core {
                 return;
             }
         };
-        let candidates = tcp_candidates(servers, &countries);
+        let candidates = pool_candidates(&servers, &countries);
         let latency = self.quick_latency(&candidates, &appdata_dir);
         let candidates = latency_order(candidates, &latency);
         self.log(format!(
@@ -355,6 +456,11 @@ impl Core {
             candidates.len(),
             latency.len()
         ));
+        {
+            let mut st = self.lock();
+            st.servers = servers;
+            st.latency = latency;
+        }
         self.set_queue(VecDeque::from(candidates.clone()));
         let measurer = Arc::clone(&self);
         thread::spawn(move || measurer.measure_and_rank(candidates, appdata_dir));
@@ -371,7 +477,17 @@ impl Core {
             .iter()
             .filter_map(|s| cache.get(&server_key(s)).map(|&(ms, _)| (server_key(s), ms)))
             .collect();
-        if latency.len() * 2 >= candidates.len() {
+        // UDP 서버는 TCP connect로 잴 수 없고 probe_all도 건너뛴다. VPN Gate가 목록에 적은 ping_ms를 대신 쓴다.
+        // OpenVPN 하드 리셋 왕복 시간으로 재는 방법은 아직 쓰지 않는다.
+        for s in candidates.iter().filter(|s| s.config.proto == Proto::Udp) {
+            latency.insert(server_key(s), f64::from(s.ping_ms));
+        }
+        let tcp_count = candidates.iter().filter(|s| s.config.proto == Proto::Tcp).count();
+        let known_tcp = candidates
+            .iter()
+            .filter(|s| s.config.proto == Proto::Tcp && latency.contains_key(&server_key(s)))
+            .count();
+        if known_tcp * 2 >= tcp_count {
             return latency;
         }
         for probe in vpngate::probe_all(candidates, 1, QUICK_PROBE_TIMEOUT, 64) {
@@ -390,7 +506,7 @@ impl Core {
         let mut cache = vpngate::load_probe_cache(&path, now, vpngate::PROBE_CACHE_MAX_AGE);
         let unmeasured: Vec<VpnServer> = candidates
             .iter()
-            .filter(|s| !cache.contains_key(&server_key(s)))
+            .filter(|s| s.config.proto == Proto::Tcp && !cache.contains_key(&server_key(s)))
             .cloned()
             .collect();
         if !unmeasured.is_empty() {
@@ -408,6 +524,16 @@ impl Core {
             .iter()
             .enumerate()
             .filter_map(|(idx, server)| {
+                if server.config.proto == Proto::Udp {
+                    // UDP는 TCP connect 측정 대신 VPN Gate ping에 TCP 우선 여유를 더한 값을 측정값처럼 쓴다.
+                    return Some(Probe {
+                        idx,
+                        ok: 1,
+                        rounds: 1,
+                        avg_ms: Some(f64::from(server.ping_ms) + UDP_LATENCY_MARGIN_MS),
+                        skipped: false,
+                    });
+                }
                 cache.get(&server_key(server)).map(|&(ms, _)| Probe {
                     idx,
                     ok: 1,
@@ -441,7 +567,7 @@ impl Core {
     }
 
     /// 주기마다 실패한 출구를 빼고 다음 순위로 채운다. 풀이 꺼지면 끝난다.
-    fn health_loop(&self, stop_rx: Receiver<()>) {
+    fn health_loop(self: &Arc<Self>, stop_rx: Receiver<()>) {
         loop {
             match stop_rx.recv_timeout(HEALTH_INTERVAL) {
                 Err(RecvTimeoutError::Timeout) => self.health_check(),
@@ -450,14 +576,18 @@ impl Core {
         }
     }
 
-    fn health_check(&self) {
-        let dead: Vec<(Arc<Exit>, String)> = {
+    /// 주기마다 실패한 출구를 빼고 다음 순위로 채운다. 국가 출구도 실패하면 바꾸고, 오랫동안 쓰지 않으면 닫는다.
+    fn health_check(self: &Arc<Self>) {
+        let now = self.now();
+        let mut dead: Vec<(Arc<Exit>, String)> = Vec::new();
+        let mut idle: Vec<(String, Vec<Arc<Exit>>)> = Vec::new();
+        let mut refill: Vec<String> = Vec::new();
+        {
             let mut st = self.lock();
             if st.stopped {
                 return;
             }
             let mut alive = Vec::with_capacity(st.exits.len());
-            let mut dead = Vec::new();
             for exit in std::mem::take(&mut st.exits) {
                 match exit.failure_reason() {
                     Some(reason) => dead.push((exit, reason)),
@@ -465,15 +595,56 @@ impl Core {
                 }
             }
             st.exits = alive;
-            dead
-        };
+
+            let codes: Vec<String> = st.countries.keys().cloned().collect();
+            for code in codes {
+                let idle_due = {
+                    let pool = st.countries.get_mut(&code).expect("국가 묶음이 있어야 한다");
+                    let mut alive = Vec::with_capacity(pool.exits.len());
+                    for exit in std::mem::take(&mut pool.exits) {
+                        match exit.failure_reason() {
+                            Some(reason) => dead.push((exit, reason)),
+                            None => alive.push(exit),
+                        }
+                    }
+                    pool.exits = alive;
+                    // 연결을 시도 중이거나 열린 연결이 있으면 방금 쓴 것으로 본다.
+                    if pool.reserved > 0 || pool.exits.iter().any(|e| e.open.load(Ordering::Relaxed) > 0) {
+                        pool.last_used = now;
+                    }
+                    pool.reserved == 0 && now.saturating_duration_since(pool.last_used) >= COUNTRY_IDLE
+                };
+                if idle_due {
+                    let pool = st.countries.remove(&code).expect("국가 묶음이 있어야 한다");
+                    if !pool.exits.is_empty() {
+                        idle.push((code, pool.exits));
+                    }
+                } else {
+                    refill.push(code);
+                }
+            }
+        }
         for (exit, reason) in &dead {
             self.router.forget_exit(exit.id);
             self.log(format!("출구 제외: {} ({}) — {reason}", exit.host, exit.addr));
         }
+        for (code, exits) in &idle {
+            for exit in exits {
+                self.router.forget_exit(exit.id);
+            }
+            self.log(format!(
+                "국가 출구 닫음: {code} {}개 ({}분 유휴)",
+                exits.len(),
+                COUNTRY_IDLE.as_secs() / 60
+            ));
+        }
         // NetStack을 내리는 일은 상태 락 밖에서 한다.
         drop(dead);
+        drop(idle);
         self.fill(0);
+        for code in refill {
+            self.start_country_attempts(&code);
+        }
     }
 
     fn set_queue(&self, queue: VecDeque<VpnServer>) {
@@ -490,7 +661,7 @@ impl Core {
     /// 테스트용: 출구 `id`의 서버 TCP 연결을 끊는다. 그런 출구가 없으면 false다.
     #[cfg(test)]
     fn cut_exit(&self, id: ExitId) -> bool {
-        let exit = self.lock().exits.iter().find(|e| e.id == id).cloned();
+        let exit = self.lock().all_exits().into_iter().find(|e| e.id == id);
         match exit {
             Some(exit) => {
                 exit.link.cut_tcp();
@@ -591,7 +762,8 @@ impl Core {
         let count = {
             let mut st = self.lock();
             st.reserved = st.reserved.saturating_sub(1);
-            if st.stopped || st.exits.len() >= self.target {
+            let total = st.total_exits();
+            if st.stopped || st.exits.len() >= self.target || total >= TOTAL_EXITS_MAX {
                 return;
             }
             st.exits.push(Arc::clone(&exit));
@@ -605,6 +777,186 @@ impl Core {
             exit.link.tunnel_ip(),
             self.target
         ));
+    }
+
+    /// 국가 출구를 최대 `COUNTRY_EXITS_MAX`개까지 채우는 워커를 띄운다. 이미 있는 출구는 세지 않는다.
+    /// 시도 자리(reserved)를 먼저 잡고 스레드를 띄우므로 호출자는 기다리지 않는다.
+    fn start_country_attempts(self: &Arc<Self>, code: &str) -> bool {
+        let now = self.now();
+        let mut dead: Vec<Arc<Exit>> = Vec::new();
+        let n = {
+            let mut st = self.lock();
+            if st.stopped || st.phase != Phase::Ready {
+                return false;
+            }
+            let server_count = st.servers.iter().filter(|s| s.country_short.eq_ignore_ascii_case(code)).count();
+            if !st.countries.contains_key(code) {
+                let queue = VecDeque::from(country_candidates(&st.servers, &st.latency, code));
+                st.countries.insert(
+                    code.to_string(),
+                    CountryPool {
+                        exits: Vec::new(),
+                        queue,
+                        reserved: 0,
+                        last_used: now,
+                        last_error: (server_count == 0).then(|| format!("목록에 {code} 서버가 없습니다")),
+                    },
+                );
+            }
+            let total = st.total_exits();
+            let total_reserved = st.total_reserved();
+            let State { countries, failed, .. } = &mut *st;
+            let pool = countries.get_mut(code).expect("국가 묶음이 있어야 한다");
+            // 끊긴 국가 출구는 먼저 뺀다. health_check 밖에서도 불릴 수 있다.
+            let mut alive = Vec::with_capacity(pool.exits.len());
+            for exit in std::mem::take(&mut pool.exits) {
+                if exit.failure_reason().is_none() {
+                    alive.push(exit);
+                } else {
+                    dead.push(exit);
+                }
+            }
+            pool.exits = alive;
+            if pool.reserved > 0 || pool.exits.iter().any(|e| e.open.load(Ordering::Relaxed) > 0) {
+                pool.last_used = now;
+            }
+            let now_real = Instant::now();
+            let room = COUNTRY_EXITS_MAX.saturating_sub(pool.exits.len() + pool.reserved);
+            let cap_room = TOTAL_EXITS_MAX.saturating_sub(total + total_reserved);
+            let candidates = pool.queue.iter().filter(|s| !failed.blocked(&server_key(s), now_real)).count();
+            let attempts = room.min(cap_room).min(candidates);
+            if attempts == 0 || !pool.has_candidate(failed, now_real) {
+                if pool.exits.is_empty() && pool.reserved == 0 {
+                    if cap_room == 0 && room > 0 {
+                        pool.last_error = Some(format!("전체 출구 상한({TOTAL_EXITS_MAX}개)에 도달했습니다"));
+                    } else if pool.last_error.is_none() {
+                        pool.last_error = Some(format!("{code} 후보가 없습니다"));
+                    }
+                }
+                0
+            } else {
+                pool.reserved += attempts;
+                attempts
+            }
+        };
+        for exit in &dead {
+            self.router.forget_exit(exit.id);
+            self.log(format!("국가 출구 제외: [{}] {} ({})", exit.country, exit.host, exit.addr));
+        }
+        drop(dead);
+        if n == 0 {
+            return false;
+        }
+        self.ready.notify_all();
+        for _ in 0..n {
+            let worker = Arc::clone(self);
+            let code = code.to_string();
+            thread::spawn(move || worker.country_fill_one(&code));
+        }
+        true
+    }
+
+    /// 국가 출구 워커 하나. 잡아 둔 자리에서 후보를 하나씩 시도해 성공하면 출구로 넣고 끝낸다.
+    /// 후보가 없거나 상한에 차면 자리를 풀고 last_error를 남긴다.
+    fn country_fill_one(self: Arc<Self>, code: &str) {
+        loop {
+            let now = Instant::now();
+            let mut done = false;
+            let next = {
+                let mut st = self.lock();
+                let total = st.total_exits();
+                let stopped = st.stopped;
+                let State { countries, failed, .. } = &mut *st;
+                let Some(pool) = countries.get_mut(code) else {
+                    return;
+                };
+                if stopped || total >= TOTAL_EXITS_MAX || pool.exits.len() >= COUNTRY_EXITS_MAX {
+                    pool.reserved = pool.reserved.saturating_sub(1);
+                    if pool.exits.is_empty() && pool.reserved == 0 && pool.last_error.is_none() {
+                        pool.last_error = Some(if total >= TOTAL_EXITS_MAX {
+                            format!("전체 출구 상한({TOTAL_EXITS_MAX}개)에 도달했습니다")
+                        } else {
+                            format!("{code} 국가 출구 자리가 이미 찼습니다")
+                        });
+                    }
+                    done = true;
+                    None
+                } else {
+                    let at = pool.queue.iter().position(|s| !failed.blocked(&server_key(s), now));
+                    match at {
+                        Some(at) => pool.queue.remove(at),
+                        None => {
+                            pool.reserved = pool.reserved.saturating_sub(1);
+                            if pool.exits.is_empty() && pool.reserved == 0 && pool.last_error.is_none() {
+                                pool.last_error = Some(format!("{code} 후보가 없습니다"));
+                            }
+                            done = true;
+                            None
+                        }
+                    }
+                }
+            };
+            if done {
+                self.ready.notify_all();
+                return;
+            }
+            let Some(server) = next else {
+                continue;
+            };
+            match self.connector.connect(&server, HANDSHAKE_TIMEOUT) {
+                Ok(link) => {
+                    self.commit_country(code, &server, link);
+                    return;
+                }
+                Err(e) => {
+                    {
+                        let mut st = self.lock();
+                        st.failed.mark(&server_key(&server), Instant::now());
+                        if let Some(pool) = st.countries.get_mut(code) {
+                            pool.last_error = Some(format!("{}: {e}", server.host));
+                        }
+                    }
+                    self.log(format!(
+                        "국가 출구 건너뜀: [{code}] {} ({}:{}) — {e}",
+                        server.host, server.ip, server.config.remote_port
+                    ));
+                }
+            }
+        }
+    }
+
+    /// 국가 출구를 묶음에 넣는다. 그사이 풀이 꺼졌거나 상한에 찼으면 연결을 버린다.
+    fn commit_country(&self, code: &str, server: &VpnServer, link: Box<dyn ExitLink>) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let exit = Arc::new(Exit::new(id, server, link));
+        let now = self.now();
+        let mut accepted_count = None;
+        {
+            let mut st = self.lock();
+            let total = st.total_exits();
+            let stopped = st.stopped;
+            let Some(pool) = st.countries.get_mut(code) else {
+                return;
+            };
+            pool.reserved = pool.reserved.saturating_sub(1);
+            if stopped || pool.exits.len() >= COUNTRY_EXITS_MAX || total >= TOTAL_EXITS_MAX {
+                // 자리만 풀고 연결은 버린다.
+            } else {
+                pool.exits.push(Arc::clone(&exit));
+                pool.last_used = now;
+                pool.last_error = None;
+                accepted_count = Some(pool.exits.len());
+            }
+        }
+        self.ready.notify_all();
+        if let Some(count) = accepted_count {
+            self.log(format!(
+                "국가 출구 연결: [{code}] {} ({}) 터널 {} — {count}/{COUNTRY_EXITS_MAX}",
+                exit.host,
+                exit.country,
+                exit.link.tunnel_ip(),
+            ));
+        }
     }
 
     fn dial(&self, host: &str, port: u16, timeout: Duration) -> io::Result<(Box<dyn VpnStream>, ExitId)> {
@@ -629,6 +981,111 @@ impl Core {
         };
         self.router.report_success(host, id, started.elapsed().as_secs_f64() * 1000.0);
         Ok((stream, id))
+    }
+
+    fn dial_in(
+        self: &Arc<Self>,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+        country: Option<&str>,
+    ) -> io::Result<(Box<dyn VpnStream>, ExitId)> {
+        match country.map(str::trim).filter(|c| !c.is_empty()) {
+            None => self.dial(host, port, timeout),
+            Some(code) => self.dial_country(host, port, timeout, &code.to_ascii_uppercase()),
+        }
+    }
+
+    /// 국가 출구로만 연다. 건강한 출구가 없으면 그 나라 후보에 최대 2곳 동시 연결을 시작하고
+    /// 첫 출구가 붙을 때까지 `timeout`까지 기다린다. 다른 나라 출구로는 넘어가지 않는다.
+    fn dial_country(
+        self: &Arc<Self>,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+        code: &str,
+    ) -> io::Result<(Box<dyn VpnStream>, ExitId)> {
+        let deadline = Instant::now() + timeout;
+        let exits = self.wait_country(code, deadline)?;
+        let started = Instant::now();
+        let views: Vec<ExitView> = exits.iter().map(|e| e.view()).collect();
+        let ids = match self.router.route(host, &views) {
+            RouteDecision::Single(id) => vec![id],
+            RouteDecision::Race(ids) => ids,
+            RouteDecision::NoExit(reason) => return Err(country_error(code, &reason)),
+        };
+        let (stream, id) = match self.dial_legs(&exits, &ids, host, port, time_left(deadline)?) {
+            Ok(done) => done,
+            Err(first) => {
+                // 같은 나라의 다른 건강한 출구로 한 번만 다시 연다.
+                let Some(other) = fallback(&views, &ids) else {
+                    return Err(first);
+                };
+                self.dial_legs(&exits, &[other], host, port, time_left(deadline)?)?
+            }
+        };
+        self.router.report_success(host, id, started.elapsed().as_secs_f64() * 1000.0);
+        Ok((stream, id))
+    }
+
+    /// 그 나라의 건강한 출구를 돌려준다. 없으면 후보 연결을 시작하고 첫 출구가 붙거나
+    /// 후보·시간이 다할 때까지 기다린다. 실패하면 "<국가> 출구를 붙이지 못했습니다: <사유>" 오류다.
+    fn wait_country(self: &Arc<Self>, code: &str, deadline: Instant) -> io::Result<Vec<Arc<Exit>>> {
+        loop {
+            {
+                let mut st = self.lock();
+                while st.phase == Phase::Loading && st.booting && !st.stopped {
+                    let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+                        return Err(country_error(code, "목록 받는 시간 초과"));
+                    };
+                    st = self.ready.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
+                }
+                if st.stopped {
+                    return Err(country_error(code, "VPN 풀이 종료되었습니다"));
+                }
+                if st.phase != Phase::Ready {
+                    return Err(country_error(code, "목록이 준비되지 않았습니다"));
+                }
+            }
+            self.start_country_attempts(code);
+            let now = self.now();
+            let mut st = self.lock();
+            if let Some(pool) = st.countries.get_mut(code) {
+                if pool.reserved > 0
+                    || pool
+                        .exits
+                        .iter()
+                        .any(|e| e.failure_reason().is_none() || e.open.load(Ordering::Relaxed) > 0)
+                {
+                    pool.last_used = now;
+                }
+                let healthy: Vec<Arc<Exit>> = pool
+                    .exits
+                    .iter()
+                    .filter(|e| e.failure_reason().is_none())
+                    .cloned()
+                    .collect();
+                if !healthy.is_empty() {
+                    return Ok(healthy);
+                }
+                if pool.reserved == 0 {
+                    let reason = pool.last_error.clone().unwrap_or_else(|| format!("{code} 후보가 없습니다"));
+                    return Err(country_error(code, &reason));
+                }
+            } else {
+                return Err(country_error(code, "국가 출구를 시작하지 못했습니다"));
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+                let reason = st
+                    .countries
+                    .get(code)
+                    .and_then(|p| p.last_error.clone())
+                    .unwrap_or_else(|| "시간 초과".to_string());
+                return Err(country_error(code, &reason));
+            };
+            let (next, _) = self.ready.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner());
+            drop(next);
+        }
     }
 
     fn dial_legs(
@@ -690,7 +1147,7 @@ impl Core {
     fn status(&self) -> VpnStatus {
         let (running, summary, exits) = {
             let st = self.lock();
-            (!st.stopped, self.summary(&st), st.exits.clone())
+            (!st.stopped, self.summary(&st), st.all_exits())
         };
         VpnStatus {
             running,
@@ -708,11 +1165,25 @@ impl Core {
             Phase::Loading => "목록 받는 중".to_string(),
             Phase::Ready => {
                 let n = st.exits.len();
-                match (n, st.reserved) {
-                    (0, 0) => "연결된 출구가 없습니다".to_string(),
+                let mut codes: Vec<&String> = st.countries.keys().collect();
+                codes.sort();
+                let country: Vec<String> = codes
+                    .into_iter()
+                    .filter_map(|code| {
+                        let count = st.countries[code].exits.len();
+                        (count > 0).then(|| format!("{code} {count}"))
+                    })
+                    .collect();
+                let mut line = match (n, st.reserved) {
+                    (0, 0) if country.is_empty() => "연결된 출구가 없습니다".to_string(),
+                    (0, 0) => format!("출구 0/{} 연결됨", self.target),
                     (_, 0) => format!("출구 {n}/{} 연결됨", self.target),
                     _ => format!("출구 {n}/{} 연결됨, {}개 연결 중", self.target, st.reserved),
+                };
+                if !country.is_empty() {
+                    line.push_str(&format!(" · {}", country.join(" · ")));
                 }
+                line
             }
         }
     }
@@ -726,7 +1197,12 @@ impl Core {
             }
             st.stopped = true;
             st.queue.clear();
-            std::mem::take(&mut st.exits)
+            let mut all = std::mem::take(&mut st.exits);
+            let countries = std::mem::take(&mut st.countries);
+            for pool in countries.values() {
+                all.extend(pool.exits.iter().cloned());
+            }
+            all
         };
         self.ready.notify_all();
         drop(lock_recover(&self.stop_tx).take());
@@ -953,11 +1429,39 @@ fn acquire_servers(
     Ok((vpngate::parse_list(&text), source))
 }
 
-/// 목록에서 TCP 서버만 고르고 국가 필터를 건다. 빈 필터는 전체다.
-fn tcp_candidates(servers: Vec<VpnServer>, countries: &[String]) -> Vec<VpnServer> {
-    let tcp: Vec<VpnServer> = servers.into_iter().filter(|s| s.config.proto == Proto::Tcp).collect();
+/// 목록에서 국가 필터를 걸어 TCP와 UDP 서버를 모두 고른다. 빈 필터는 전체다.
+/// 기본 출구 후보에 UDP도 넣지만 순서(`latency_order`)에서 UDP는 TCP보다 확실히 빠를 때만 앞에 온다.
+fn pool_candidates(servers: &[VpnServer], countries: &[String]) -> Vec<VpnServer> {
     let short: Vec<&str> = countries.iter().map(String::as_str).collect();
-    vpngate::filter_country(&tcp, &short).into_iter().map(|i| tcp[i].clone()).collect()
+    vpngate::filter_country(servers, &short).into_iter().map(|i| servers[i].clone()).collect()
+}
+
+/// 국가 출구 후보를 가까운 순으로 고른다. 그 나라 TCP 후보를 먼저 두고 UDP 후보를 뒤에 둔다.
+/// 지연은 측정값이 있으면 그것을, 없으면 VPN Gate `ping_ms`를 쓴다.
+/// TCP를 먼저 시도해 검증된 경로를 쓰고, TCP 후보가 모자라거나 모두 실패했을 때만 UDP가 뽑힌다.
+fn country_candidates(servers: &[VpnServer], latency: &HashMap<String, f64>, code: &str) -> Vec<VpnServer> {
+    let base = |s: &VpnServer| latency.get(&server_key(s)).copied().unwrap_or(f64::from(s.ping_ms));
+    let mut tcp: Vec<VpnServer> = servers
+        .iter()
+        .filter(|s| s.country_short.eq_ignore_ascii_case(code) && s.config.proto == Proto::Tcp)
+        .cloned()
+        .collect();
+    let mut udp: Vec<VpnServer> = servers
+        .iter()
+        .filter(|s| s.country_short.eq_ignore_ascii_case(code) && s.config.proto == Proto::Udp)
+        .cloned()
+        .collect();
+    let order = |a: &VpnServer, b: &VpnServer| {
+        base(a)
+            .total_cmp(&base(b))
+            .then_with(|| a.ping_ms.cmp(&b.ping_ms))
+            .then_with(|| b.score.cmp(&a.score))
+            .then_with(|| a.host.cmp(&b.host))
+    };
+    tcp.sort_by(order);
+    udp.sort_by(order);
+    tcp.extend(udp);
+    tcp
 }
 
 /// 넷마스크(255.255.255.0)를 프리픽스 길이(24)로 바꾼다. 연속된 1 비트가 아니면 None이다.
@@ -980,10 +1484,6 @@ struct OvpnConnector;
 impl ExitConnector for OvpnConnector {
     fn connect(&self, server: &VpnServer, timeout: Duration) -> Result<Box<dyn ExitLink>, String> {
         let remote = SocketAddr::new(server.ip, server.config.remote_port);
-        let tcp = TcpStream::connect_timeout(&remote, SERVER_CONNECT_TIMEOUT)
-            .map_err(|e| format!("TCP 연결 실패: {e}"))?;
-        // 세션이 TCP를 가져가기 전에 같은 소켓의 핸들을 남겨, 테스트가 서버 연결을 끊을 수 있게 한다.
-        let cut_handle = tcp.try_clone().map_err(|e| format!("TCP 핸들 복제 실패: {e}"))?;
         let mut link = OvpnLink::new(remote);
         link.ca_pem = server.config.ca_pem.clone();
         link.cert_pem = server.config.cert_pem.clone();
@@ -994,7 +1494,22 @@ impl ExitConnector for OvpnConnector {
         if !server.config.auth.is_empty() {
             link.auth = server.config.auth.clone();
         }
-        let session = Session::connect(&link, tcp, timeout)?;
+        // proto에 따라 TCP 또는 UDP 세션을 연다. UDP 서버는 TCP 소켓이 없어 끊기 테스트 핸들을 만들지 않는다.
+        let (session, tcp) = match server.config.proto {
+            Proto::Tcp => {
+                let tcp = TcpStream::connect_timeout(&remote, SERVER_CONNECT_TIMEOUT)
+                    .map_err(|e| format!("TCP 연결 실패: {e}"))?;
+                // 세션이 TCP를 가져가기 전에 같은 소켓의 핸들을 남겨, 테스트가 서버 연결을 끊을 수 있게 한다.
+                let cut_handle = tcp.try_clone().map_err(|e| format!("TCP 핸들 복제 실패: {e}"))?;
+                let session = Session::connect(&link, tcp, timeout)?;
+                (session, Some(cut_handle))
+            }
+            Proto::Udp => {
+                // R25 ovpn-udp 워커 구현을 부른다. 아직 미지원이면 오류가 그대로 이 서버의 실패 사유가 된다.
+                let session = Session::connect_udp(&link, timeout)?;
+                (session, None)
+            }
+        };
         let (tunnel_ip, prefix, dns) = {
             let push = session.push_reply().ok_or("PUSH_REPLY가 없습니다")?;
             let ip = push
@@ -1013,7 +1528,7 @@ impl ExitConnector for OvpnConnector {
         let tunnel = SessionTunnel::new(session, Arc::clone(&failed));
         let stack = NetStack::new(Box::new(tunnel), tunnel_ip, prefix, DEFAULT_MTU)
             .map_err(|e| format!("네트워크 스택 시작 실패: {e}"))?;
-        Ok(Box::new(NetExit { stack, tunnel_ip, dns, failed, tcp: cut_handle }))
+        Ok(Box::new(NetExit { stack, tunnel_ip, dns, failed, tcp }))
     }
 }
 
@@ -1023,9 +1538,9 @@ struct NetExit {
     tunnel_ip: Ipv4Addr,
     dns: Ipv4Addr,
     failed: FailureSlot,
-    /// 서버 TCP 소켓의 두 번째 핸들. 테스트가 끊을 때만 쓴다.
+    /// 서버 TCP 소켓의 두 번째 핸들. 테스트가 끊을 때만 쓴다. UDP 출구에는 없다.
     #[allow(dead_code)] // 실서버 테스트의 연결 끊기에 쓴다
-    tcp: TcpStream,
+    tcp: Option<TcpStream>,
 }
 
 impl ExitLink for NetExit {
@@ -1055,7 +1570,9 @@ impl ExitLink for NetExit {
 
     #[cfg(test)]
     fn cut_tcp(&self) {
-        let _ = self.tcp.shutdown(Shutdown::Both);
+        if let Some(tcp) = &self.tcp {
+            let _ = tcp.shutdown(Shutdown::Both);
+        }
     }
 }
 
@@ -1066,6 +1583,11 @@ fn lock_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn not_connected(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, msg)
+}
+
+/// 국가 출구를 붙이지 못했을 때의 오류다. 다른 나라 출구로 넘어가지 않았다는 뜻이다.
+fn country_error(code: &str, reason: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::NotConnected, format!("{code} 출구를 붙이지 못했습니다: {reason}"))
 }
 
 #[cfg(test)]
@@ -1105,10 +1627,13 @@ mod tests {
 
     struct FakeConnector {
         plans: HashMap<String, Plan>,
+        /// 접속을 시도한 서버 기록(`host:Proto`). TCP 우선·UDP 대체 순서를 확인한다.
+        attempts: Arc<Mutex<Vec<String>>>,
     }
 
     impl ExitConnector for FakeConnector {
         fn connect(&self, server: &VpnServer, _timeout: Duration) -> Result<Box<dyn ExitLink>, String> {
+            self.attempts.lock().unwrap().push(format!("{}:{:?}", server.host, server.config.proto));
             match self.plans.get(&server.host) {
                 Some(Plan::Up(up)) => {
                     thread::sleep(up.delay);
@@ -1297,16 +1822,42 @@ mod tests {
         }
     }
 
-    fn core_with(target: usize, router: Arc<TestRouter>, plans: Vec<(&str, Plan)>) -> Arc<Core> {
+    fn build_core(
+        target: usize,
+        router: Arc<TestRouter>,
+        plans: Vec<(&str, Plan)>,
+        clock: Box<dyn Fn() -> Instant + Send + Sync>,
+    ) -> (Arc<Core>, Arc<Mutex<Vec<String>>>) {
+        let attempts = Arc::new(Mutex::new(Vec::new()));
         let connector = FakeConnector {
             plans: plans.into_iter().map(|(h, p)| (h.to_string(), p)).collect(),
+            attempts: Arc::clone(&attempts),
         };
         let (log_tx, _log_rx) = mpsc::channel();
-        Arc::new(Core::new(target, router, log_tx, Arc::new(connector)))
+        let core = Core::with_clock(target, router, log_tx, Arc::new(connector), clock);
+        (Arc::new(core), attempts)
+    }
+
+    fn core_with_attempts(
+        target: usize,
+        router: Arc<TestRouter>,
+        plans: Vec<(&str, Plan)>,
+    ) -> (Arc<Core>, Arc<Mutex<Vec<String>>>) {
+        build_core(target, router, plans, Box::new(Instant::now))
+    }
+
+    fn core_with(target: usize, router: Arc<TestRouter>, plans: Vec<(&str, Plan)>) -> Arc<Core> {
+        core_with_attempts(target, router, plans).0
+    }
+
+    /// 국가 출구 테스트용: 목록 전체 서버를 상태에 넣는다. 실제로는 bootstrap이 채운다.
+    fn set_servers(core: &Core, servers: Vec<VpnServer>) {
+        core.lock().servers = servers;
     }
 
     fn exit_id(core: &Core, host: &str) -> ExitId {
-        core.lock().exits.iter().find(|e| e.host == host).map(|e| e.id).expect("출구가 있어야 한다")
+        let st = core.lock();
+        st.all_exits().into_iter().find(|e| e.host == host).map(|e| e.id).expect("출구가 있어야 한다")
     }
 
     fn exit_hosts(core: &Core) -> Vec<String> {
@@ -1375,13 +1926,321 @@ mod tests {
     }
 
     #[test]
-    fn tcp_candidates_keep_tcp_and_apply_country_filter() {
+    fn candidates_include_tcp_and_udp_and_apply_country_filter() {
         let mut udp = server("udp-kr", "KR", [10, 0, 0, 3]);
         udp.config.proto = Proto::Udp;
         let servers = vec![server("jp-1", "JP", [10, 0, 0, 1]), server("kr-1", "KR", [10, 0, 0, 2]), udp];
         let hosts = |list: Vec<VpnServer>| list.into_iter().map(|s| s.host).collect::<Vec<_>>();
-        assert_eq!(hosts(tcp_candidates(servers.clone(), &[])), vec!["jp-1", "kr-1"]);
-        assert_eq!(hosts(tcp_candidates(servers, &["kr".to_string()])), vec!["kr-1"]);
+        assert_eq!(hosts(pool_candidates(&servers, &[])), vec!["jp-1", "kr-1", "udp-kr"]);
+        assert_eq!(hosts(pool_candidates(&servers, &["kr".to_string()])), vec!["kr-1", "udp-kr"]);
+    }
+
+    #[test]
+    fn latency_order_puts_udp_first_only_when_clearly_faster() {
+        let mut udp_fast = server("udp-fast", "JP", [10, 0, 0, 1]);
+        udp_fast.config.proto = Proto::Udp;
+        udp_fast.ping_ms = 5;
+        let mut udp_tie = server("udp-tie", "JP", [10, 0, 0, 2]);
+        udp_tie.config.proto = Proto::Udp;
+        udp_tie.ping_ms = 15;
+        let tcp = server("tcp-near", "JP", [10, 0, 0, 3]);
+        let mut latency = HashMap::new();
+        latency.insert(server_key(&tcp), 40.0);
+        // TCP 40ms, UDP 5ms+여유 25ms=30ms → UDP가 확실히 빨라 앞선다.
+        let order = latency_order(vec![tcp.clone(), udp_tie.clone(), udp_fast.clone()], &latency);
+        assert_eq!(order.iter().map(|s| s.host.as_str()).collect::<Vec<_>>(), vec!["udp-fast", "tcp-near", "udp-tie"]);
+        // TCP 40ms, UDP 15ms+25ms=40ms 동률이면 TCP가 앞선다.
+        let order = latency_order(vec![udp_tie, tcp], &latency);
+        assert_eq!(order[0].host, "tcp-near", "같은 조건이면 TCP가 먼저다");
+    }
+
+    #[test]
+    fn country_candidates_try_tcp_first_then_udp_and_ignore_other_countries() {
+        let mut tcp_far = server("jp-tcp-far", "JP", [10, 0, 0, 1]);
+        tcp_far.ping_ms = 80;
+        let mut tcp_near = server("jp-tcp-near", "JP", [10, 0, 0, 2]);
+        tcp_near.ping_ms = 10;
+        let mut udp_fast = server("jp-udp-fast", "JP", [10, 0, 0, 3]);
+        udp_fast.config.proto = Proto::Udp;
+        udp_fast.ping_ms = 1;
+        let kr = server("kr-1", "KR", [10, 0, 0, 4]);
+        let servers = vec![kr, udp_fast, tcp_far, tcp_near];
+        let order: Vec<String> =
+            country_candidates(&servers, &HashMap::new(), "jp").into_iter().map(|s| s.host).collect();
+        assert_eq!(order, vec!["jp-tcp-near", "jp-tcp-far", "jp-udp-fast"], "TCP를 가까운 순으로 먼저, UDP는 뒤에");
+    }
+
+    #[test]
+    fn dial_in_country_waits_for_exit_and_reuses_it() {
+        let router = TestRouter::new(first_healthy());
+        let (core, attempts) = core_with_attempts(1, Arc::clone(&router), vec![("jp-1", Plan::Up(Up::new(300)))]);
+        core.set_queue(VecDeque::new());
+        set_servers(&core, vec![server("jp-1", "JP", [10, 0, 0, 1])]);
+        let pool = ExitPool { core: Arc::clone(&core) };
+        let started = Instant::now();
+        let (stream, id) = pool
+            .dial_in("203.0.113.50", 80, Duration::from_secs(5), Some("JP"))
+            .expect("JP 출구가 붙어야 한다");
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(250) && waited < Duration::from_secs(4), "{waited:?}");
+        let jp_id = exit_id(&core, "jp-1");
+        assert_eq!(id, jp_id);
+        let calls_after_first = attempts.lock().unwrap().len();
+        drop(stream);
+        let (_second, id2) = pool
+            .dial_in("203.0.113.50", 80, Duration::from_secs(2), Some("jp"))
+            .expect("기존 JP 출구를 재사용한다");
+        assert_eq!(id2, jp_id);
+        assert_eq!(attempts.lock().unwrap().len(), calls_after_first, "두 번째 dial은 새로 연결하지 않는다");
+        let status = pool.status();
+        assert_eq!(status.exits.iter().filter(|e| e.country == "JP").count(), 1);
+        assert_eq!(status.summary, "출구 0/1 연결됨 · JP 1");
+    }
+
+    #[test]
+    fn dial_in_country_failure_does_not_fall_back_to_default_exit() {
+        let kr = Up::new(0);
+        let router = TestRouter::new(first_healthy());
+        let (core, attempts) = core_with_attempts(
+            1,
+            Arc::clone(&router),
+            vec![("kr-1", Plan::Up(kr.clone())), ("jp-1", Plan::Down("AUTH_FAILED"))],
+        );
+        let kr_server = server("kr-1", "KR", [10, 0, 0, 2]);
+        core.set_queue(VecDeque::from(vec![kr_server.clone()]));
+        core.fill(0);
+        assert_eq!(exit_hosts(&core), vec!["kr-1"]);
+        set_servers(&core, vec![server("jp-1", "JP", [10, 0, 0, 1]), kr_server]);
+        attempts.lock().unwrap().clear();
+        let pool = ExitPool { core: Arc::clone(&core) };
+        let err = pool
+            .dial_in("203.0.113.50", 80, Duration::from_secs(5), Some("JP"))
+            .err()
+            .expect("JP 출구가 없으면 실패해야 한다");
+        assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+        let msg = err.to_string();
+        assert!(msg.contains("JP 출구를 붙이지 못했습니다"), "{msg}");
+        assert!(msg.contains("AUTH_FAILED"), "{msg}");
+        assert!(kr.dialed.lock().unwrap().is_empty(), "기본 출구로 넘어가지 않는다");
+        assert!(attempts.lock().unwrap().iter().all(|a| a.starts_with("jp-1")), "{:?}", attempts.lock().unwrap());
+        assert!(pool.status().exits.iter().any(|e| e.server_host == "kr-1"), "기본 출구는 그대로 있다");
+    }
+
+    #[test]
+    fn country_exit_closes_after_ten_idle_minutes_with_injected_clock() {
+        let clock = Arc::new(Mutex::new(Instant::now()));
+        let reader = Arc::clone(&clock);
+        let router = TestRouter::new(first_healthy());
+        let (core, _attempts) = build_core(
+            1,
+            Arc::clone(&router),
+            vec![("jp-1", Plan::Up(Up::new(0)))],
+            Box::new(move || *reader.lock().unwrap()),
+        );
+        core.set_queue(VecDeque::new());
+        set_servers(&core, vec![server("jp-1", "JP", [10, 0, 0, 1])]);
+        let pool = ExitPool { core: Arc::clone(&core) };
+        let (stream, id) = pool.dial_in("203.0.113.50", 80, Duration::from_secs(5), Some("JP")).unwrap();
+        drop(stream);
+        assert!(pool.status().summary.contains("JP 1"), "{}", pool.status().summary);
+        *clock.lock().unwrap() += Duration::from_secs(9 * 60);
+        core.health_check();
+        assert!(pool.status().exits.iter().any(|e| e.id == id), "10분 전에는 닫지 않는다");
+        *clock.lock().unwrap() += Duration::from_secs(61);
+        core.health_check();
+        let status = pool.status();
+        assert!(!status.exits.iter().any(|e| e.id == id), "10분 유휴 뒤에는 닫는다");
+        assert!(!status.summary.contains("JP"), "{}", status.summary);
+        assert_eq!(*router.forgotten.lock().unwrap(), vec![id]);
+    }
+
+    #[test]
+    fn country_uses_tcp_before_udp_and_caps_at_two_exits() {
+        let router = TestRouter::new(first_healthy());
+        let mut jp_tcp1 = server("jp-tcp-1", "JP", [10, 0, 0, 1]);
+        jp_tcp1.ping_ms = 10;
+        let mut jp_tcp2 = server("jp-tcp-2", "JP", [10, 0, 0, 2]);
+        jp_tcp2.ping_ms = 20;
+        let mut jp_udp = server("jp-udp", "JP", [10, 0, 0, 3]);
+        jp_udp.config.proto = Proto::Udp;
+        jp_udp.ping_ms = 1;
+        let (core, attempts) = core_with_attempts(
+            1,
+            Arc::clone(&router),
+            vec![
+                ("jp-tcp-1", Plan::Up(Up::new(20))),
+                ("jp-tcp-2", Plan::Up(Up::new(20))),
+                ("jp-udp", Plan::Up(Up::new(0))),
+            ],
+        );
+        core.set_queue(VecDeque::new());
+        set_servers(&core, vec![jp_udp, jp_tcp2, jp_tcp1]);
+        let pool = ExitPool { core: Arc::clone(&core) };
+        let (stream, _) = pool.dial_in("203.0.113.50", 80, Duration::from_secs(5), Some("JP")).unwrap();
+        drop(stream);
+        assert!(
+            wait_until(|| pool.status().exits.iter().filter(|e| e.country == "JP").count() == 2, Duration::from_secs(3)),
+            "국가당 최대 2개: {}",
+            pool.status().summary
+        );
+        let hosts: Vec<String> = attempts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|a| a.split(':').next().unwrap().to_string())
+            .collect();
+        assert!(hosts.iter().all(|h| h.starts_with("jp-tcp")), "TCP 후보가 2개면 UDP는 시도하지 않는다: {hosts:?}");
+        assert_eq!(pool.status().exits.iter().filter(|e| e.country == "JP").count(), 2);
+    }
+
+    #[test]
+    fn country_uses_udp_when_tcp_candidates_are_not_enough() {
+        let router = TestRouter::new(first_healthy());
+        let mut jp_tcp = server("jp-tcp", "JP", [10, 0, 0, 1]);
+        jp_tcp.ping_ms = 10;
+        let mut jp_udp = server("jp-udp", "JP", [10, 0, 0, 2]);
+        jp_udp.config.proto = Proto::Udp;
+        jp_udp.ping_ms = 5;
+        let (core, attempts) = core_with_attempts(
+            1,
+            Arc::clone(&router),
+            vec![("jp-tcp", Plan::Down("AUTH_FAILED")), ("jp-udp", Plan::Up(Up::new(0)))],
+        );
+        core.set_queue(VecDeque::new());
+        set_servers(&core, vec![jp_udp, jp_tcp]);
+        let pool = ExitPool { core: Arc::clone(&core) };
+        let (stream, id) = pool
+            .dial_in("203.0.113.50", 80, Duration::from_secs(5), Some("JP"))
+            .expect("TCP가 실패하면 UDP JP 후보로 붙는다");
+        drop(stream);
+        assert_eq!(id, exit_id(&core, "jp-udp"));
+        let log = attempts.lock().unwrap().clone();
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert!(log[0].starts_with("jp-tcp"), "TCP를 먼저 시도한다: {log:?}");
+        assert!(log[1].starts_with("jp-udp"), "TCP가 모자라면 UDP로 대체한다: {log:?}");
+    }
+
+    #[test]
+    fn dead_country_exit_is_replaced_and_failed_server_is_remembered() {
+        let router = TestRouter::new(first_healthy());
+        let jp1_up = Up::new(0);
+        let bad_plan = server("jp-bad", "JP", [10, 0, 0, 1]);
+        let mut jp_bad = bad_plan.clone();
+        let mut jp1 = server("jp-1", "JP", [10, 0, 0, 2]);
+        let mut jp2 = server("jp-2", "JP", [10, 0, 0, 3]);
+        let mut jp3 = server("jp-3", "JP", [10, 0, 0, 4]);
+        jp_bad.ping_ms = 1;
+        jp1.ping_ms = 10;
+        jp2.ping_ms = 20;
+        jp3.ping_ms = 30;
+        let (core, attempts) = core_with_attempts(
+            1,
+            Arc::clone(&router),
+            vec![
+                ("jp-bad", Plan::Down("AUTH_FAILED")),
+                ("jp-1", Plan::Up(jp1_up.clone())),
+                ("jp-2", Plan::Up(Up::new(30))),
+                ("jp-3", Plan::Up(Up::new(0))),
+            ],
+        );
+        core.set_queue(VecDeque::new());
+        let jp_bad_server = jp_bad.clone();
+        set_servers(&core, vec![jp_bad, jp1, jp2, jp3]);
+        let pool = ExitPool { core: Arc::clone(&core) };
+        let (stream, _) = pool.dial_in("203.0.113.50", 80, Duration::from_secs(5), Some("JP")).unwrap();
+        drop(stream);
+        assert!(
+            wait_until(
+                || {
+                    let st = core.lock();
+                    st.exits.len() + st.countries.get("JP").map_or(0, |p| p.exits.len()) == 2
+                },
+                Duration::from_secs(3)
+            ),
+            "JP 출구 2개가 붙어야 한다"
+        );
+        assert!(
+            core.lock().failed.blocked(&server_key(&jp_bad_server), Instant::now()),
+            "실패한 JP 서버는 30분 기억한다"
+        );
+        assert!(attempts.lock().unwrap().iter().any(|a| a.starts_with("jp-bad")), "느린 순서라도 jp-bad를 먼저 시도한다");
+        let jp1_id = exit_id(&core, "jp-1");
+        let jp2_id = exit_id(&core, "jp-2");
+        *jp1_up.dead.lock().unwrap() = Some("세션 끊김".to_string());
+        core.health_check();
+        assert!(
+            wait_until(
+                || {
+                    let st = core.lock();
+                    st.countries.get("JP").is_some_and(|p| {
+                        p.exits.len() == 2 && p.exits.iter().any(|e| e.host == "jp-3") && p.exits.iter().all(|e| e.host != "jp-1")
+                    })
+                },
+                Duration::from_secs(3)
+            ),
+            "끊긴 JP 출구는 다음 JP 후보로 바뀐다: {}",
+            pool.status().summary
+        );
+        assert!(router.forgotten.lock().unwrap().contains(&jp1_id));
+        assert!(core.lock().countries["JP"].exits.iter().any(|e| e.id == jp2_id), "살아 있는 JP 출구는 남는다");
+    }
+
+    #[test]
+    fn total_exits_cap_blocks_extra_country_exits() {
+        let router = TestRouter::new(first_healthy());
+        let default_hosts = ["def-0", "def-1", "def-2", "def-3", "def-4", "def-5"];
+        let mut plans: Vec<(&str, Plan)> = default_hosts.iter().map(|h| (*h, Plan::Up(Up::new(0)))).collect();
+        plans.extend([
+            ("jp-1", Plan::Up(Up::new(0))),
+            ("jp-2", Plan::Up(Up::new(0))),
+            ("kr-1", Plan::Up(Up::new(0))),
+            ("kr-2", Plan::Up(Up::new(0))),
+            ("us-1", Plan::Up(Up::new(0))),
+            ("us-2", Plan::Up(Up::new(0))),
+        ]);
+        let (core, _attempts) = core_with_attempts(6, Arc::clone(&router), plans);
+        let default_servers: Vec<VpnServer> = default_hosts
+            .iter()
+            .enumerate()
+            .map(|(i, h)| server(h, "ZZ", [10, 1, 0, i as u8 + 1]))
+            .collect();
+        core.set_queue(VecDeque::from(default_servers.clone()));
+        core.fill(0);
+        assert_eq!(exit_hosts(&core).len(), 6);
+
+        let mut servers = default_servers;
+        for (host, country, oct) in [
+            ("jp-1", "JP", 1u8),
+            ("jp-2", "JP", 2),
+            ("kr-1", "KR", 3),
+            ("kr-2", "KR", 4),
+            ("us-1", "US", 5),
+            ("us-2", "US", 6),
+        ] {
+            servers.push(server(host, country, [10, 2, 0, oct]));
+        }
+        set_servers(&core, servers);
+        let pool = ExitPool { core: Arc::clone(&core) };
+        let (s1, _) = pool.dial_in("203.0.113.50", 80, Duration::from_secs(5), Some("JP")).unwrap();
+        drop(s1);
+        assert!(
+            wait_until(|| pool.status().exits.iter().filter(|e| e.country == "JP").count() == 2, Duration::from_secs(3))
+        );
+        let (s2, _) = pool.dial_in("203.0.113.50", 80, Duration::from_secs(5), Some("KR")).unwrap();
+        drop(s2);
+        assert!(wait_until(
+            || pool.status().exits.iter().filter(|e| e.country == "KR").count() == 2,
+            Duration::from_secs(3)
+        ));
+        assert_eq!(pool.status().exits.len(), 10, "기본 6 + 국가 4 = 10");
+        let err = pool
+            .dial_in("203.0.113.50", 80, Duration::from_secs(5), Some("US"))
+            .err()
+            .expect("전체 상한에 차면 실패한다");
+        let msg = err.to_string();
+        assert!(msg.contains("US 출구를 붙이지 못했습니다"), "{msg}");
+        assert!(msg.contains("상한"), "{msg}");
+        assert_eq!(pool.status().exits.len(), 10, "상한을 넘지 않는다");
     }
 
     #[test]
@@ -1662,6 +2521,9 @@ mod tests {
             queue: VecDeque::from(vec![a, b]),
             reserved: 0,
             failed: FailMemory::default(),
+            servers: Vec::new(),
+            latency: HashMap::new(),
+            countries: HashMap::new(),
         };
         state.failed.mark(&key_a, t0);
         assert_eq!(state.candidate_at(t0 + Duration::from_secs(29 * 60)), Some(1), "30분 안에는 건너뛴다");
