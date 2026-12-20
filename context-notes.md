@@ -216,3 +216,13 @@
 - 실제 흐름 검증은 `SNI_UPDATE_TEST_CURRENT=0.1.0`으로 현재 버전을 낮춰 공개된 최신 릴리스로 업데이트되는지 본다.
 - 실행 확인(2026-12-20): 0.12.0을 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1`로 설치하면 실행 중인 앱은 Restart Manager(`CloseApplications=yes`)가 닫고, 설치 뒤 `[Run]`의 `ShouldRelaunch` 항목으로 다시 실행되며 세션이 복원된다. `SNI_UPDATE_TEST_CURRENT=0.1.0`으로 띄우면 v0.11.2를 내려받아 "준비됨 (SHA256 확인)"을 남기고, 메뉴 "업데이트 0.11.2 설치하고 다시 시작"을 누르면 세션 저장 → 설치 프로그램 실행 → 창 닫기 → 0.11.2 설치까지 이어졌다(0.11.2 설치 프로그램에는 재실행 항목이 없어 다시 뜨지 않는 것이 정상).
 - Git Bash에서 설치 프로그램에 `/VERYSILENT` 같은 인자를 넘기면 경로로 바뀌어 무시된다. `MSYS_NO_PATHCONV=1`을 붙여야 한다.
+
+## 2026-12-20 라운드 21 — 브라우저 + 병렬 VPN 방향 결정
+
+- 참고 자료: `C:\Users\cmy\freevpn\collector`는 VPN Gate `api/iphone` 목록을 받아 서버마다 TCP 연결 3회로 응답시간을 재고 `ranking.csv`를 만든다(연결 기능 없음). 95개 중 72개 응답, 일본 37·한국 29 위주, 한국 8~11 ms.
+- OpenVPN 설정 95개가 모두 같은 형식이다(인라인 ca/cert/key, 공용 클라이언트 인증서, `AES-128-CBC`/`SHA1`, tls-auth·사용자 인증 없음). 형식이 하나라 내장 클라이언트가 현실적이다.
+- 엔진은 Rust 내장 OpenVPN + smoltcp로 정했다. 외부 openvpn.exe + TAP 방식은 관리자 권한·어댑터 여러 개·배포 문제가 있고, PC의 OpenVPN은 2.4.12(2022) 구버전이다.
+- VPN 출구는 `proxy.rs`의 `Connector` 지점에 끼운다(R22에서 TcpStream 대신 스트림 트레이트로 일반화).
+- 속도 개선은 동시 연결을 출구 여러 개로 나누고 가장 빨리 연결된 출구를 고르는 데서 나온다. 단일 TCP 스트림은 나눌 수 없고, Range 분할 다운로드는 2단계로 미룬다.
+- 분산 기본값은 사이트(등록 도메인)별 출구 고정이다. 로그인·쿠키 세션이 출구 IP 변경으로 끊기는 것을 막고, 분산을 계정 차단 우회 용도로 쓰지 않기 위해서다.
+- OpenVPN 서버 인증서는 설정 `<ca>`로 체인만 검증한다(OpenVPN 기본 동작). 검증을 끄지 않는다.
