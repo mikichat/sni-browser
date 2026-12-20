@@ -27,7 +27,6 @@ mod page_tools;
 mod proxy;
 mod session;
 mod site_settings;
-#[allow(dead_code)] // R24 통합에서 연결
 mod site_route;
 mod strategy;
 mod tabs;
@@ -2036,9 +2035,12 @@ impl App {
             None => site_settings::SiteSettings::load(std::path::Path::new("sites.json")),
         };
         // 저장된 범위와 사이트 경로를 표에 넣는다. 이후 범위·경로 변경은 이 표를 바꾼다.
-        // R24 통합: settings.routes와 같은 Arc
+        // 프록시와 UI가 같은 표를 본다. 자동 전환으로 배운 사이트는 vpn_routes.json에서 읽는다.
         let routes = Arc::new(RouteTable::new(saved.vpn_scope));
         site_settings::apply_site_routes(&sites, &routes);
+        if let Some(dir) = &data_dir {
+            routes.attach_file(&dir.join("vpn_routes.json"));
+        }
         let settings = Arc::new(ProxyConfig {
             split_sni: AtomicBool::new(saved.split_sni),
             use_doh: AtomicBool::new(saved.use_doh),
@@ -2046,7 +2048,7 @@ impl App {
             block_ads: AtomicBool::new(saved.block_ads),
             vpn_mode: std::sync::atomic::AtomicBool::new(false),
             vpn: std::sync::Mutex::new(None),
-            routes: std::sync::Arc::new(site_route::RouteTable::new(site_route::VpnScope::Auto)),
+            routes: routes.clone(),
         });
         // 포트 0은 빈 포트를 고른다. 실제 포트는 프록시 시작 로그에 남는다.
         let (proxy_port, view_error) =
@@ -5115,8 +5117,8 @@ impl App {
                 Some((rule.domain.clone(), route))
             })
             .collect();
-        // R24 통합: routes.learned()로 배운 사이트 목록을 채운다. 지금은 비어 있다.
-        let learned: Vec<String> = Vec::new();
+        let learned: Vec<(String, String)> = self.routes.learned();
+        let mut forget_site: Option<String> = None;
         let mut release_site: Option<String> = None;
         if pinned_sites.is_empty() && learned.is_empty() {
             menu_empty_row(ui, "VPN을 쓰는 사이트가 없습니다");
@@ -5134,18 +5136,23 @@ impl App {
                 }
             });
         }
-        for domain in &learned {
+        for (domain, reason) in &learned {
             ui.horizontal(|ui| {
                 ui.add_space(18.0);
                 ui.label(
-                    egui::RichText::new(format!("{domain} → VPN (배움)"))
+                    egui::RichText::new(format!("{domain} → VPN (자동)"))
                         .size(12.0)
                         .color(color::TEXT),
                 );
-                if ui.small_button("해제").clicked() {
-                    // R24 통합: routes.forget(domain)을 부른다.
+                if ui.small_button("해제").on_hover_text(reason.as_str()).clicked() {
+                    forget_site = Some(domain.clone());
                 }
             });
+        }
+        if let Some(domain) = forget_site {
+            if self.routes.forget(&domain) {
+                self.push_log(format!("자동 VPN 사이트 해제: {domain}"));
+            }
         }
         if let Some(domain) = release_site {
             self.set_site_route(&domain, SiteRoute::Auto);

@@ -3488,6 +3488,10 @@ mod tests {
             let mut got = vec![0u8; expect];
             s.read_exact(&mut got).unwrap();
             s.write_all(b"PONG").unwrap();
+            // TLS 레코드 분할이 레코드 머리를 더해 hello보다 많이 도착한다. 남은 바이트를 읽지 않고 닫으면
+            // RST가 나가 프록시가 PONG을 넘기기 전에 클라이언트 연결이 끊길 수 있으므로, 상대가 닫을 때까지 비운다.
+            let mut rest = Vec::new();
+            let _ = s.read_to_end(&mut rest);
             got
         });
         let calls = Arc::new(AtomicU64::new(0));
@@ -3508,6 +3512,7 @@ mod tests {
         let mut pong = [0u8; 4];
         c.read_exact(&mut pong).unwrap();
         assert_eq!(&pong, b"PONG");
+        drop(c);
         server.join().unwrap();
         assert!(dialer.calls().is_empty(), "직접 성공이면 VPN을 쓰면 안 된다");
         assert!(calls.load(Ordering::SeqCst) >= 1, "직접 경로는 이름을 푼다");
@@ -3516,7 +3521,6 @@ mod tests {
             routes.decide("direct-ok.example.test"),
             site_route::Decision::DirectThenVpn
         );
-        drop(c);
         assert!(wait_idle(), "연결 처리 스레드가 남아 있다");
     }
 
