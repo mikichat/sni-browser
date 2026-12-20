@@ -387,3 +387,16 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 - [x] 검증: `cargo build` 경고 0, `cargo test` 855 통과·0 실패·15 무시 (R22 기준 845)
 - [ ] 남은 문제: 출구 1개 다운로드 한 건이 읽기 시간 초과(87초, 0.11 MB/s)로 끝남. 원인은 보지 않음. 3개 다운로드는 0.94 MB/s(새 목록)·0.45 MB/s(캐시)
 - [ ] 남은 문제: 빠른 시작으로 뽑힌 서버 중 AUTH_FAILED가 여럿 나와 목표 3개 도달이 KR 서버까지 기다림(8.3초). 실패가 많은 목록에서 목표 도달 시간이 늘어남
+
+## 라운드 24 — 사이트별 VPN 경로 UI와 설정 (r24-ui 워커)
+
+- [x] 설정 `vpn_scope`(auto|all): 새 설치 auto, 키가 없고 `vpn_mode`가 켜진 예전 설정은 all, 시작 때 `RouteTable::new`, 바꿀 때 `set_scope` (`main.rs` `parse_settings`·`set_vpn_scope`)
+- [x] `SiteRule.route`(direct|vpn만 저장, auto는 없음), 잘못된 값 무시, 시작 때 `apply_site_routes`로 표에 넣기 (`site_settings.rs`)
+- [x] 우회 패널 VPN 영역: 범위 선택(자동·전체)과 "이 사이트" 세 칸(자동·직접·VPN), VPN 꺼짐 안내, 바꾸면 sites.json 저장·표 갱신·기록 `사이트 경로: <도메인> → <값>` (`set_site_route`, `widgets::choice_cells`)
+- [x] 주소창 칩: VPN 모드 켬이면 `routes.decide(host)` 결과로 VPN·자동·직접 글자 (`vpn_chip_label`, `bypass_chip`은 `vpn_label` 인자)
+- [x] ⋯ 메뉴 "VPN 출구"에 "VPN을 쓰는 사이트" 목록: 사용자 지정은 "해제"로 자동 복귀, 학습 목록은 빈 목록과 `// R24 통합` 자리
+- [x] 첫 켬 안내에 범위 설명 한 줄 (`VPN_SCOPE_NOTICE`)
+- [x] 테스트 10개 추가: vpn_scope 기본값·마이그레이션·왕복, route 왕복·잘못된 값·auto 미저장·경로만 있는 규칙, 세 칸 선택의 표 반영, 사이트 설정 지우기가 경로를 남김, 시작 때 표 채우기
+- [x] 검증: `cargo build` 경고 0, `cargo test` 865 통과·0 실패·16 무시 (기준 855 + 신규 10)
+- [x] 스크린샷(`SNI_TEST_PANEL=bypass`·`more`, `SNI_TEST_VPN_FAKE=1`, 임시 APPDATA): VPN 꺼짐·켬 패널, 칩 VPN, ⋯ 메뉴 사이트 목록 확인. 이미지는 임시 폴더에만 있고 커밋하지 않음
+- [ ] 남은 문제: 학습 목록(`routes.learned()`)과 해제(`routes.forget`)는 route 워커 작업 뒤 연결. `ProxyConfig.routes`와 App의 `routes`를 같은 Arc로 묶는 일은 지휘자 통합 때 한다

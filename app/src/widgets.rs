@@ -33,6 +33,7 @@ const ZOOM_H: f32 = 18.0;
 const ZOOM_PAD_X: f32 = 8.0;
 
 /// 우회 칩: 막대 3개와 "우회" 또는 "우회 n/3" 글자를 그린다.
+/// `vpn_label`이 있으면(VPN 모드 켬) 글자 대신 그 글(VPN·자동·직접)을 신호색으로 그린다.
 /// `recent_failure`가 false에서 true로 바뀌는 순간부터 0.6초 동안 막대를 한 번 깜박인다.
 pub fn bypass_chip(
     ui: &mut Ui,
@@ -40,15 +41,15 @@ pub fn bypass_chip(
     doh: bool,
     record: bool,
     recent_failure: bool,
-    vpn_on: bool,
+    vpn_label: Option<&str>,
 ) -> Response {
     let on_count = bypass_on_count(sni, doh, record);
-    // VPN 모드가 켜져 있으면 글자를 VPN으로 바꾸고 신호색으로 보인다.
-    let (label, text_color) = if vpn_on {
-        ("VPN".to_owned(), color::SIGNAL)
-    } else {
-        let color = if on_count == BYPASS_TOTAL { color::SIGNAL } else { color::ALERT };
-        (chip_label(on_count), color)
+    let (label, text_color) = match vpn_label {
+        Some(text) => (text.to_owned(), color::SIGNAL),
+        None => {
+            let color = if on_count == BYPASS_TOTAL { color::SIGNAL } else { color::ALERT };
+            (chip_label(on_count), color)
+        }
     };
     let galley = ui.painter().layout_no_wrap(
         label,
@@ -123,6 +124,19 @@ pub fn switch_row(ui: &mut Ui, label: &str, hint: Option<&str>, on: &mut bool) -
         });
     });
     changed
+}
+
+/// 값 여러 개 가운데 하나를 고르는 칸들. 지금 값(`current`)의 칸은 눌린 모양이다.
+/// 지금 값이 아닌 칸을 누르면 그 값을 돌려준다. 가로 배치는 호출한 쪽이 잡는다.
+pub fn choice_cells<T: Copy + PartialEq>(ui: &mut Ui, options: &[(T, &str)], current: T) -> Option<T> {
+    let mut picked = None;
+    for (value, text) in options {
+        let selected = *value == current;
+        if ui.selectable_label(selected, *text).clicked() && !selected {
+            picked = Some(*value);
+        }
+    }
+    picked
 }
 
 /// 주소창 알약 틀(반경 16, color::FIELD 배경, 높이 32)을 그리고 안에 `add_contents`를 세로 가운데 정렬로 배치한다.
