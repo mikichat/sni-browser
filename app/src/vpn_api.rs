@@ -83,6 +83,18 @@ pub trait VpnDialer: Send + Sync {
     /// `host:port`로 가는 연결을 출구를 통해 연다. 이름 풀이도 출구 안(터널 DNS)에서 한다.
     /// 성공하면 쓴 출구 id를 함께 돌려준다.
     fn dial(&self, host: &str, port: u16, timeout: Duration) -> io::Result<(Box<dyn VpnStream>, ExitId)>;
+    /// `country`(VPN Gate 국가 약자, 대문자)가 있으면 그 나라 출구로만 연다. 그 나라 출구가 없으면 필요할 때 붙이고,
+    /// 끝내 없으면 오류다(다른 나라로 넘어가지 않는다). `None`이면 `dial`과 같다.
+    fn dial_in(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+        country: Option<&str>,
+    ) -> io::Result<(Box<dyn VpnStream>, ExitId)> {
+        let _ = country;
+        self.dial(host, port, timeout)
+    }
     fn status(&self) -> VpnStatus;
     /// 풀을 멈추고 모든 출구 세션을 닫는다. 이후 dial은 오류를 돌려준다.
     fn shutdown(&self);

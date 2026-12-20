@@ -808,7 +808,7 @@ fn switch_to_vpn(
     guard: TunnelGuard,
     reason: &str,
 ) {
-    let (mut upstream, id) = match vpn_dial(dialer.as_deref(), host, port) {
+    let (mut upstream, id) = match vpn_dial(dialer.as_deref(), host, port, ctx.settings.routes.country_for(host)) {
         Ok(v) => v,
         Err(why) => {
             if sent_200 {
@@ -880,7 +880,7 @@ fn tunnel_vpn(
 ) {
     // 경로가 바뀌면 이 터널을 닫을 수 있도록 열린 목록에 올린다. 함수가 끝나면 가드가 목록에서 뺀다.
     let _guard = TunnelGuard::new(&client, host, TunnelPath::Vpn);
-    let (mut upstream, id) = match vpn_dial(dialer.as_deref(), host, port) {
+    let (mut upstream, id) = match vpn_dial(dialer.as_deref(), host, port, ctx.settings.routes.country_for(host)) {
         Ok(v) => v,
         Err(why) => return vpn_fail(&mut client, ctx, host, &why),
     };
@@ -902,15 +902,19 @@ fn tunnel_vpn(
 }
 
 /// VPN 출구로 `host:port`를 연다. 출구 풀이 없으면 `None`과 같은 사유 문구를 돌려준다.
+/// 사이트에 출구 국가가 정해져 있으면(`RouteTable::country_for`) 그 나라 출구로만 연다.
 fn vpn_dial(
     dialer: Option<&dyn VpnDialer>,
     host: &str,
     port: u16,
+    country: Option<String>,
 ) -> Result<(Box<dyn VpnStream>, ExitId), String> {
     let Some(dialer) = dialer else {
         return Err("출구가 아직 준비되지 않음".into());
     };
-    dialer.dial(host, port, VPN_DIAL_TIMEOUT).map_err(|e| e.to_string())
+    dialer
+        .dial_in(host, port, VPN_DIAL_TIMEOUT, country.as_deref())
+        .map_err(|e| e.to_string())
 }
 
 /// VPN 출구 연결 실패를 기록하고 502로 답한다. 실패해도 직접 연결로 넘어가지 않는다.
@@ -932,7 +936,7 @@ fn forward_http(mut client: TcpStream, head: &[u8], rest: Vec<u8>, ctx: &Ctx, fo
     let route = if forced_direct { Route::Direct } else { ctx.route(&host) };
     match route {
         Route::Vpn(dialer) => {
-            let (mut upstream, id) = match vpn_dial(dialer.as_deref(), &host, port) {
+            let (mut upstream, id) = match vpn_dial(dialer.as_deref(), &host, port, ctx.settings.routes.country_for(&host)) {
                 Ok(v) => v,
                 Err(why) => return vpn_fail(&mut client, ctx, &host, &why),
             };
@@ -1008,7 +1012,7 @@ fn forward_http_auto(
         }
     }
     // 여기까지 왔으면 직접 경로가 막혔다. 같은 요청을 VPN으로 다시 보낸다.
-    let (mut upstream, id) = match vpn_dial(dialer.as_deref(), &host, port) {
+    let (mut upstream, id) = match vpn_dial(dialer.as_deref(), &host, port, ctx.settings.routes.country_for(&host)) {
         Ok(v) => v,
         Err(why) => return vpn_fail(&mut client, ctx, &host, &why),
     };

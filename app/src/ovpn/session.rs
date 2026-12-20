@@ -133,6 +133,13 @@ pub struct Session {
 }
 
 impl Session {
+    /// UDP(`proto udp`) 서버에 하드 리셋 → TLS → key-method 2 → PUSH_REPLY까지 마친다. 이후 `send_ip`·`recv_ip`는 TCP와 같다.
+    /// R25 ovpn-udp 워커가 구현한다. 지금은 미지원 오류를 돌려준다.
+    pub fn connect_udp(cfg: &OvpnLink, timeout: Duration) -> Result<Session, String> {
+        let _ = (cfg, timeout);
+        Err("UDP 연결은 아직 지원하지 않습니다".into())
+    }
+
     /// 이미 TCP로 연결된 소켓 위에서 하드 리셋 → TLS 핸드셰이크 → key-method 2 → PUSH_REQUEST/PUSH_REPLY까지 마친다.
     /// timeout은 이 전체 과정의 제한 시간이다.
     pub fn connect(cfg: &OvpnLink, tcp: TcpStream, timeout: Duration) -> Result<Session, String> {

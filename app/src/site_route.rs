@@ -90,6 +90,8 @@ struct Learned {
 pub struct RouteTable {
     scope: AtomicU8,
     overrides: Mutex<HashMap<String, SiteRoute>>,
+    /// 사이트(등록 도메인) → VPN 출구 국가(대문자 약자). 경로가 VPN으로 갈 때만 쓴다.
+    countries: Mutex<HashMap<String, String>>,
     /// 직접이 막혀 VPN으로 배운 사이트. 키는 등록 도메인이다.
     learned: Mutex<HashMap<String, Learned>>,
     /// 학습 결과를 저장하고 읽을 파일. `attach_file`로 정한다.
@@ -101,6 +103,7 @@ impl RouteTable {
         RouteTable {
             scope: AtomicU8::new(scope as u8),
             overrides: Mutex::new(HashMap::new()),
+            countries: Mutex::new(HashMap::new()),
             learned: Mutex::new(HashMap::new()),
             file: Mutex::new(None),
         }
@@ -126,6 +129,26 @@ impl RouteTable {
         } else {
             map.insert(domain.to_owned(), route);
         }
+    }
+
+    /// 사이트의 VPN 출구 국가를 정한다. `None`이면 지운다(아무 나라 출구). 약자는 대문자로 바꾼다.
+    pub fn set_country(&self, domain: &str, country: Option<&str>) {
+        let mut map = self.countries.lock().unwrap_or_else(|e| e.into_inner());
+        match country.map(|c| c.trim().to_ascii_uppercase()).filter(|c| !c.is_empty()) {
+            Some(c) => {
+                map.insert(domain.to_owned(), c);
+            }
+            None => {
+                map.remove(domain);
+            }
+        }
+    }
+
+    /// `host`가 VPN으로 갈 때 쓸 출구 국가. 등록 도메인 기준이고, 없으면 `None`.
+    pub fn country_for(&self, host: &str) -> Option<String> {
+        let domain = crate::dns::registrable_domain(host);
+        let map = self.countries.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&domain).cloned()
     }
 
     /// 등록 도메인의 사용자 지정. 없으면 `Auto`.
@@ -795,4 +818,15 @@ mod tests {
             vec![("good.example".to_string(), "시간 \"초과\"".to_string())]
         );
     }
+
+    #[test]
+    fn site_country_is_per_registrable_domain_and_uppercased() {
+        let t = RouteTable::new(VpnScope::Auto);
+        t.set_country("example.com", Some(" jp "));
+        assert_eq!(t.country_for("www.example.com").as_deref(), Some("JP"));
+        assert_eq!(t.country_for("other.org"), None);
+        t.set_country("example.com", None);
+        assert_eq!(t.country_for("example.com"), None);
+    }
+
 }
