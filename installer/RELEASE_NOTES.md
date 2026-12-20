@@ -1,6 +1,8 @@
-# SNI Browser 0.12.3
+# SNI Browser 0.12.4
 
 Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 그리고, 네트워크 연결은 앱 안에서 도는 로컬 프록시(127.0.0.1)가 맡는다. 프록시는 TLS ClientHello의 SNI를 나눠 보내고, 이름은 DNS over HTTPS(DoH)로 해석한다.
+
+0.12.4는 차단 도메인을 여러 개 다루기 쉽게 한 릴리스다. ⋯ 메뉴 "차단 도메인" 입력칸에 도메인이나 주소를 쉼표·공백·줄바꿈으로 구분해 여러 개를 한 번에 붙여 넣고 "추가"를 누르면 모두 추가한다(같은 도메인은 한 번만, 실패한 항목은 입력칸에 남는다). 목록이 10개를 넘으면 맨 위에 "모두 삭제"가 생기며, 한 번 더 눌러 확인해야 모두 지운다.
 
 0.12.3은 사용자가 직접 도메인을 차단할 수 있게 한 릴리스다. ⋯ 메뉴의 "차단 도메인"에서 도메인이나 주소 전체를 붙여 넣어 추가하고(주소를 넣으면 하위 도메인까지 막도록 등록 도메인을 넣는다), 목록에서 눌러 삭제한다. 광고 스크립트가 원치 않는 사이트로 이동시켰다면 우회 칩 패널 맨 아래 "이 사이트 차단"을 눌러 그 도메인을 막고 이전 페이지로 돌아간다. 우회 칩 패널·⋯ 메뉴·북마크 목록이 길어지면 아래가 잘리던 문제도 고쳤다.
 
@@ -38,7 +40,7 @@ Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 
 
 ## 설치 방법
 
-1. `sni-browser-0.12.3-setup.exe`를 실행한다.
+1. `sni-browser-0.12.4-setup.exe`를 실행한다.
 2. 설치 언어를 고른다. 기본은 한국어이고 English도 고를 수 있다.
 3. 설치 위치는 `%LOCALAPPDATA%\Programs\SNI Browser`다. 기본 설치는 현재 사용자만 쓰므로 관리자 권한이 필요 없다.
 4. 바탕 화면 바로가기를 만들지 고른다. 기본값은 체크되어 있다. 시작 메뉴에도 바로가기가 생긴다.
@@ -65,20 +67,20 @@ Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 
 
 ## SHA256 확인
 
-받은 설치 파일의 SHA256 값이 아래 값과 릴리스 자산 목록에 적힌 값과 같은지 확인한다. 값이 다르면 설치하지 않는다. 릴리스 자산에는 `sni-browser-0.12.3-setup.exe`와 같은 해시를 적은 `sni-browser-0.12.3-setup.exe.sha256`을 함께 올린다.
+받은 설치 파일의 SHA256 값이 아래 값과 릴리스 자산 목록에 적힌 값과 같은지 확인한다. 값이 다르면 설치하지 않는다. 릴리스 자산에는 `sni-browser-0.12.4-setup.exe`와 같은 해시를 적은 `sni-browser-0.12.4-setup.exe.sha256`을 함께 올린다.
 
-- `sni-browser-0.12.3-setup.exe` SHA256: `09e7a52958287e4acfeef06e62301f6e3e5d61ac76ab8dc3c93cfab221bd35d3`
+- `sni-browser-0.12.4-setup.exe` SHA256: `be7f61ada4a176d92612eff75868eb85cca709b5d5c4fabd33fb014da7418493`
 
 PowerShell에서 다음을 실행한다.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\sni-browser-0.12.3-setup.exe
+Get-FileHash -Algorithm SHA256 .\sni-browser-0.12.4-setup.exe
 ```
 
 명령 프롬프트에서는 다음을 실행한다.
 
 ```bat
-certutil -hashfile sni-browser-0.12.3-setup.exe SHA256
+certutil -hashfile sni-browser-0.12.4-setup.exe SHA256
 ```
 
 ## 라이선스
