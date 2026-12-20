@@ -489,6 +489,38 @@ fn block_input_domain(input: &str) -> Option<String> {
     Some(text.to_string())
 }
 
+/// 차단 도메인 목록이 이 수보다 많으면 목록 맨 위에 "모두 삭제"를 보인다.
+const BLOCK_CLEAR_ALL_MIN: usize = 10;
+
+/// 입력칸에 쉼표·세미콜론·공백·줄바꿈으로 구분해 붙여 넣은 여러 항목을 나눈다.
+/// 각 항목은 (원래 글자, 차단 규칙)이고, 주소에서 호스트를 찾지 못하면 규칙이 None이다. 같은 규칙은 한 번만 낸다.
+fn block_input_items(input: &str) -> Vec<(String, Option<String>)> {
+    let mut out: Vec<(String, Option<String>)> = Vec::new();
+    for token in input.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let rule = block_input_domain(token);
+        if rule.is_some() && out.iter().any(|(_, r)| r == &rule) {
+            continue;
+        }
+        out.push((token.to_string(), rule));
+    }
+    out
+}
+
+/// 여러 도메인을 추가한 결과 요약 줄.
+fn block_add_summary(added: &[String], failed: usize) -> String {
+    let names = added.join(", ");
+    match (added.len(), failed) {
+        (0, f) => format!("도메인 차단 추가 실패: {f}개"),
+        (1, 0) => format!("도메인 차단 추가: {names}"),
+        (n, 0) => format!("도메인 차단 추가: {n}개 ({names})"),
+        (n, f) => format!("도메인 차단 추가: {n}개 ({names}), 실패 {f}개"),
+    }
+}
+
 /// '이 도메인 차단' 결과를 기록 패널에 남기는 줄.
 fn block_domain_log(host: &str, result: &Result<(), String>) -> String {
     match result {
@@ -1643,6 +1675,8 @@ struct App {
     block_input: String,
     // 사용자 차단 목록(blocklist.txt) 도메인. 하위 목록을 펼치거나 추가·삭제할 때 다시 읽는다.
     user_block_domains: Vec<String>,
+    // "모두 삭제"를 한 번 눌러 확인을 기다리는 중이면 true. 한 번 더 눌러야 실제로 지운다.
+    block_clear_armed: bool,
     more_search_open: bool,
     // 마지막 프레임에 그린 버튼·주소창 위치. 오버레이를 이 아래에 붙이고 바깥 클릭을 판정한다.
     chip_rect: egui::Rect,
@@ -1859,6 +1893,7 @@ impl App {
             more_blocklist_open: false,
             block_input: String::new(),
             user_block_domains: proxy::list_user_block_domains(),
+            block_clear_armed: false,
             more_search_open: false,
             chip_rect: egui::Rect::NOTHING,
             omnibox_rect: egui::Rect::NOTHING,
@@ -2996,6 +3031,7 @@ impl App {
         self.more_history_open = false;
         self.more_downloads_open = false;
         self.more_blocklist_open = false;
+        self.block_clear_armed = false;
         self.more_search_open = false;
     }
 
@@ -4396,6 +4432,7 @@ impl App {
         let mut toggle_blocklist = false;
         let mut add_block = false;
         let mut remove_block: Option<String> = None;
+        let mut clear_blocks = false;
         let search_open = self.more_search_open;
         let history_rows: Vec<(String, String)> = self
             .history
@@ -4534,7 +4571,7 @@ impl App {
                 ui.add_space(14.0);
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.block_input)
-                        .hint_text("도메인 또는 주소 붙여넣기")
+                        .hint_text("도메인·주소 (여러 개는 쉼표·공백)")
                         .desired_width(ui.available_width() - 56.0),
                 );
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -4544,6 +4581,19 @@ impl App {
             });
             if block_domains.is_empty() {
                 menu_empty_row(ui, "차단한 도메인이 없습니다");
+            }
+            if block_domains.len() > BLOCK_CLEAR_ALL_MIN {
+                let (label, hint) = if self.block_clear_armed {
+                    ("한 번 더 누르면 모두 삭제", "확인")
+                } else {
+                    ("모두 삭제", "")
+                };
+                if menu_sub_row(ui, label, Some(hint), self.block_clear_armed)
+                    .on_hover_text("차단 도메인 목록을 모두 비웁니다")
+                    .clicked()
+                {
+                    clear_blocks = true;
+                }
             }
             for domain in &block_domains {
                 if menu_sub_row(ui, domain, Some("삭제"), false)
@@ -4597,18 +4647,50 @@ impl App {
                 self.user_block_domains = proxy::list_user_block_domains();
             }
         } else if add_block {
-            match block_input_domain(&self.block_input) {
-                Some(domain) => {
-                    let result = proxy::add_user_block_domain(&domain);
-                    if result.is_ok() {
-                        self.block_input.clear();
+            self.block_clear_armed = false;
+            let items = block_input_items(&self.block_input);
+            if items.is_empty() {
+                self.push_log("도메인 차단 추가 실패: 입력이 비어 있습니다".to_string());
+            } else {
+                let mut added: Vec<String> = Vec::new();
+                let mut failed_tokens: Vec<String> = Vec::new();
+                for (token, rule) in items {
+                    match rule {
+                        Some(domain) => match proxy::add_user_block_domain(&domain) {
+                            Ok(()) => added.push(domain),
+                            Err(e) => {
+                                self.push_log(format!("도메인 차단 추가 실패: {token}: {e}"));
+                                failed_tokens.push(token);
+                            }
+                        },
+                        None => {
+                            self.push_log(format!("도메인 차단 추가 실패: {token}: 주소에서 호스트를 찾지 못했습니다"));
+                            failed_tokens.push(token);
+                        }
                     }
-                    self.push_log(block_domain_log(&domain, &result));
-                    self.user_block_domains = proxy::list_user_block_domains();
                 }
-                None => self.push_log("도메인 차단 추가 실패: 주소에서 호스트를 찾지 못했습니다".to_string()),
+                self.push_log(block_add_summary(&added, failed_tokens.len()));
+                // 실패한 항목만 입력칸에 남겨 고쳐 다시 넣을 수 있게 한다.
+                self.block_input = failed_tokens.join(", ");
+                self.user_block_domains = proxy::list_user_block_domains();
+            }
+        } else if clear_blocks {
+            if self.block_clear_armed {
+                self.block_clear_armed = false;
+                let mut removed = 0usize;
+                for domain in self.user_block_domains.clone() {
+                    match proxy::remove_user_block_domain(&domain) {
+                        Ok(()) => removed += 1,
+                        Err(e) => self.push_log(format!("도메인 차단 해제 실패: {domain}: {e}")),
+                    }
+                }
+                self.push_log(format!("도메인 차단 모두 해제: {removed}개"));
+                self.user_block_domains = proxy::list_user_block_domains();
+            } else {
+                self.block_clear_armed = true;
             }
         } else if let Some(domain) = remove_block {
+            self.block_clear_armed = false;
             match proxy::remove_user_block_domain(&domain) {
                 Ok(()) => self.push_log(format!("도메인 차단 해제: {domain}")),
                 Err(e) => self.push_log(format!("도메인 차단 해제 실패: {domain}: {e}")),
@@ -5607,6 +5689,31 @@ mod tests {
         );
         assert_eq!(block_input_domain("   "), None);
         assert_eq!(block_input_domain("ftp://example.org/"), None);
+    }
+
+    #[test]
+    fn block_input_items_splits_and_dedupes() {
+        let items = block_input_items("a.example.org, https://ko.example.io/x?y=1\nb.example.org;a.example.org  ftp://z.org/");
+        assert_eq!(
+            items,
+            vec![
+                ("a.example.org".to_string(), Some("a.example.org".to_string())),
+                ("https://ko.example.io/x?y=1".to_string(), Some("example.io".to_string())),
+                ("b.example.org".to_string(), Some("b.example.org".to_string())),
+                ("ftp://z.org/".to_string(), None),
+            ]
+        );
+        assert!(block_input_items(" , ;\n ").is_empty());
+    }
+
+    #[test]
+    fn block_add_summary_counts() {
+        assert_eq!(block_add_summary(&["a.org".to_string()], 0), "도메인 차단 추가: a.org");
+        assert_eq!(
+            block_add_summary(&["a.org".to_string(), "b.org".to_string()], 1),
+            "도메인 차단 추가: 2개 (a.org, b.org), 실패 1개"
+        );
+        assert_eq!(block_add_summary(&[], 2), "도메인 차단 추가 실패: 2개");
     }
 
     #[test]
