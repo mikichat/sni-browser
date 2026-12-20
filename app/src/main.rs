@@ -19,6 +19,8 @@ mod history;
 mod html;
 mod logfile;
 mod omnibox;
+#[allow(dead_code)] // R22에서 연결
+mod ovpn;
 mod page_tools;
 mod proxy;
 mod session;
