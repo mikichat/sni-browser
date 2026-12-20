@@ -23,8 +23,9 @@ pub const DEFAULT_MTU: usize = 1400;
 pub const MIN_MTU: usize = 576;
 /// 허용하는 최대 MTU.
 pub const MAX_MTU: usize = 9000;
-/// 스트림 소켓 버퍼 기본값 256 KiB. TCP 창 크기가 처리량을 좌우한다.
-pub const DEFAULT_BUFFER_SIZE: usize = 256 * 1024;
+/// 스트림 소켓 버퍼 기본값 1 MiB. 한 연결의 처리량 상한은 창 크기 ÷ RTT다(R23 실측: RTT 100ms에서 256 KiB는
+/// 1.7~1.9 MiB/s, 1 MiB는 4.6~5.6 MiB/s). 연결 하나가 송신·수신 버퍼를 각각 가지므로 연결당 2 MiB를 쓴다.
+pub const DEFAULT_BUFFER_SIZE: usize = 1024 * 1024;
 /// 허용하는 최소 소켓 버퍼.
 pub const MIN_BUFFER_SIZE: usize = 1024;
 /// 허용하는 최대 소켓 버퍼.
@@ -49,6 +50,8 @@ pub trait PacketTunnel: Send {
     /// IP 패킷 하나를 터널로 보낸다.
     fn send(&mut self, ip_packet: &[u8]) -> io::Result<()>;
     /// 최대 `timeout` 동안 다음 IP 패킷을 기다린다. 시간이 지나면 `Ok(None)`이다.
+    /// 구현은 `timeout`을 지켜야 한다. 0이면 기다리지 않고 바로 돌아와야 하고, 그렇지 않으면 스택 루프가
+    /// 매번 그만큼 멈춘다(R23 실험: 최소 20ms를 기다리는 터널에서 0.2초짜리 4 MiB 업로드가 118초 걸렸다).
     fn recv(&mut self, timeout: Duration) -> io::Result<Option<Vec<u8>>>;
 }
 
@@ -72,12 +75,12 @@ pub struct NetStackConfig {
     pub prefix_len: u8,
     /// 터널 IP MTU(기본 1400).
     pub mtu: usize,
-    /// TCP 소켓 버퍼와 스트림 대기 큐 크기(기본 256 KiB).
+    /// TCP 소켓 버퍼와 스트림 대기 큐 크기(기본 1 MiB).
     pub buffer_size: usize,
 }
 
 impl NetStackConfig {
-    /// 기본 MTU(1400)와 기본 버퍼(256 KiB)로 설정을 만든다.
+    /// 기본 MTU(1400)와 기본 버퍼(1 MiB)로 설정을 만든다.
     pub fn new(local_ip: Ipv4Addr, prefix_len: u8) -> Self {
         Self {
             local_ip,
@@ -450,7 +453,7 @@ pub struct NetStack {
 }
 
 impl NetStack {
-    /// 기본 설정(MTU 1400, 버퍼 256 KiB)으로 스택 스레드를 시작한다.
+    /// 기본 설정(MTU 1400, 버퍼 1 MiB)으로 스택 스레드를 시작한다.
     pub fn new(
         tunnel: Box<dyn PacketTunnel>,
         local_ip: Ipv4Addr,
@@ -1237,6 +1240,9 @@ mod tests {
         }
     }
 
+    /// 손실 파이프가 버린 패킷 수(양방향 합계). 실험 테스트가 재전송 횟수를 가늠할 때 쓴다.
+    static DROPPED: AtomicU64 = AtomicU64::new(0);
+
     struct FaultyTunnel {
         inner: Box<dyn PacketTunnel>,
         drop_percent: u32,
@@ -1266,6 +1272,7 @@ mod tests {
     impl PacketTunnel for FaultyTunnel {
         fn send(&mut self, ip_packet: &[u8]) -> io::Result<()> {
             if self.drop_percent > 0 && (self.next_rand() % 100) < self.drop_percent as u64 {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }
             if !self.delay.is_zero() {
@@ -1927,6 +1934,211 @@ mod tests {
             elapsed.as_secs_f64(),
             DEFAULT_MTU,
             DEFAULT_BUFFER_SIZE / 1024
+        );
+    }
+
+    /// 한 방향 지연을 흉내 낸다. 보내는 쪽이 도착 시각(ns, 프로세스 기준)을 패킷 앞 8바이트에 적고,
+    /// 받는 쪽은 그 시각이 되기 전까지 패킷을 붙잡아 둔다. 양쪽에 씌우면 RTT는 2 × delay다.
+    struct LatencyTunnel {
+        inner: Box<dyn PacketTunnel>,
+        delay: Duration,
+        held: VecDeque<(u64, Vec<u8>)>,
+    }
+
+    impl LatencyTunnel {
+        fn wrap(inner: Box<dyn PacketTunnel>, delay: Duration) -> Box<dyn PacketTunnel> {
+            Box::new(Self {
+                inner,
+                delay,
+                held: VecDeque::new(),
+            })
+        }
+    }
+
+    fn epoch_nanos() -> u64 {
+        static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64
+    }
+
+    impl PacketTunnel for LatencyTunnel {
+        fn send(&mut self, ip_packet: &[u8]) -> io::Result<()> {
+            let due = epoch_nanos() + self.delay.as_nanos() as u64;
+            let mut framed = Vec::with_capacity(8 + ip_packet.len());
+            framed.extend_from_slice(&due.to_le_bytes());
+            framed.extend_from_slice(ip_packet);
+            self.inner.send(&framed)
+        }
+
+        fn recv(&mut self, timeout: Duration) -> io::Result<Option<Vec<u8>>> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let now = epoch_nanos();
+                if let Some((due, _)) = self.held.front() {
+                    if *due <= now {
+                        return Ok(self.held.pop_front().map(|(_, packet)| packet));
+                    }
+                }
+                let mut wait = deadline.saturating_duration_since(Instant::now());
+                if let Some((due, _)) = self.held.front() {
+                    wait = wait.min(Duration::from_nanos(due.saturating_sub(now)));
+                }
+                if let Some(framed) = self.inner.recv(wait)? {
+                    let due = u64::from_le_bytes(framed[..8].try_into().expect("8바이트 머리"));
+                    self.held.push_back((due, framed[8..].to_vec()));
+                }
+                if Instant::now() >= deadline
+                    && self.held.front().map_or(true, |(due, _)| *due > epoch_nanos())
+                {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    /// `recv`가 요청한 timeout보다 최소 `min_wait`만큼 기다리는 터널. ovpn 세션이 TCP 읽기 20ms 제한 때문에
+    /// 짧은 timeout을 무시하는 동작을 흉내 낸다(실험용).
+    struct MinWaitTunnel {
+        inner: Box<dyn PacketTunnel>,
+        min_wait: Duration,
+    }
+
+    impl PacketTunnel for MinWaitTunnel {
+        fn send(&mut self, ip_packet: &[u8]) -> io::Result<()> {
+            self.inner.send(ip_packet)
+        }
+
+        fn recv(&mut self, timeout: Duration) -> io::Result<Option<Vec<u8>>> {
+            self.inner.recv(timeout.max(self.min_wait))
+        }
+    }
+
+    fn env_usize(name: &str, default: usize) -> usize {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    }
+
+    /// 조건을 환경 변수로 받는 수동 업로드 실험. 한 줄 결과(`NETSTACK_EXP`)를 낸다.
+    /// `SNI_NS_TOTAL`(바이트), `SNI_NS_DROP`(%, 양방향), `SNI_NS_DELAY_MS`(한 방향 ms), `SNI_NS_BUF`(소켓 버퍼 바이트).
+    /// 예: `SNI_NS_DELAY_MS=50 SNI_NS_BUF=262144 cargo test netstack_experiment -- --ignored --nocapture`
+    #[test]
+    #[ignore = "수동 실험: 환경 변수로 손실·지연·버퍼를 바꿔 업로드 시간을 잰다"]
+    fn netstack_experiment() {
+        let total = env_usize("SNI_NS_TOTAL", 4 * 1024 * 1024);
+        let drop_percent = env_usize("SNI_NS_DROP", 0) as u32;
+        let delay = Duration::from_millis(env_usize("SNI_NS_DELAY_MS", 0) as u64);
+        let buffer = env_usize("SNI_NS_BUF", DEFAULT_BUFFER_SIZE);
+        let download = std::env::var("SNI_NS_DIR").map_or(false, |v| v == "down");
+
+        let (client_raw, server_raw) = MemoryTunnel::pair();
+        let min_wait = Duration::from_millis(env_usize("SNI_NS_MINWAIT_MS", 0) as u64);
+        let client_inner = LatencyTunnel::wrap(client_raw, delay);
+        let client_inner: Box<dyn PacketTunnel> = Box::new(MinWaitTunnel { inner: client_inner, min_wait });
+        let client_tunnel = FaultyTunnel::wrap(client_inner, drop_percent, Duration::ZERO);
+        let server_tunnel = FaultyTunnel::wrap(LatencyTunnel::wrap(server_raw, delay), drop_percent, Duration::ZERO);
+        DROPPED.store(0, Ordering::Relaxed);
+        let mode = if download { ServerMode::Source } else { ServerMode::Sink };
+        let _server = spawn_server(mode, server_tunnel, DEFAULT_MTU, buffer);
+        let stack = NetStack::with_config(client_tunnel, NetStackConfig::new(CLIENT_IP, PREFIX).with_buffer_size(buffer))
+            .expect("클라이언트 NetStack");
+        if download {
+            return netstack_experiment_download(&stack, buffer, drop_percent, delay);
+        }
+        let mut stream = stack
+            .connect(addr(SERVER_IP, SINK_PORT), CONNECT_TIMEOUT)
+            .expect("연결");
+        stream.set_read_timeout(Some(Duration::from_secs(900))).unwrap();
+
+        let mut chunk = vec![0u8; 64 * 1024];
+        let mut sent = 0usize;
+        let mut expected_hash = fnv1a_init();
+        let mut stalls = 0u32;
+        let mut stall_total = Duration::ZERO;
+        let mut stall_max = Duration::ZERO;
+        let started = Instant::now();
+        while sent < total {
+            let n = (total - sent).min(chunk.len());
+            fill_pattern(sent, &mut chunk[..n]);
+            expected_hash = fnv1a_update(expected_hash, &chunk[..n]);
+            let write_started = Instant::now();
+            stream.write_all(&chunk[..n]).expect("업로드");
+            let blocked = write_started.elapsed();
+            if blocked >= Duration::from_millis(20) {
+                stalls += 1;
+                stall_total += blocked;
+                stall_max = stall_max.max(blocked);
+            }
+            sent += n;
+        }
+        stream.shutdown(Shutdown::Write).unwrap();
+        let mut reply = [0u8; 16];
+        stream.read_exact(&mut reply).unwrap();
+        let elapsed = started.elapsed();
+        let got_hash = u64::from_le_bytes(reply[8..16].try_into().unwrap());
+        assert_eq!(u64::from_le_bytes(reply[0..8].try_into().unwrap()), total as u64);
+        assert_eq!(got_hash, expected_hash);
+        let secs = elapsed.as_secs_f64();
+        eprintln!(
+            "NETSTACK_EXP total={}B drop={}% rtt={}ms buf={}KiB secs={:.2} mib_s={:.2} dropped_pkts={} client_out={}B write_stalls={} stall_total={:.2}s stall_max={:.0}ms",
+            total,
+            drop_percent,
+            delay.as_millis() * 2,
+            buffer / 1024,
+            secs,
+            (total as f64 / (1024.0 * 1024.0)) / secs,
+            DROPPED.load(Ordering::Relaxed),
+            stack.stats().bytes_out,
+            stalls,
+            stall_total.as_secs_f64(),
+            stall_max.as_millis(),
+        );
+    }
+
+    /// `netstack_experiment`의 다운로드 방향. 서버(Source 모드)가 `LARGE_LEN`을 보내고 읽기 정지 시간을 잰다.
+    fn netstack_experiment_download(stack: &NetStack, buffer: usize, drop_percent: u32, delay: Duration) {
+        let mut stream = stack
+            .connect(addr(SERVER_IP, SOURCE_PORT), CONNECT_TIMEOUT)
+            .expect("연결");
+        stream.set_read_timeout(Some(Duration::from_secs(900))).unwrap();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut got = 0usize;
+        let mut hash = fnv1a_init();
+        let mut stalls = 0u32;
+        let mut stall_total = Duration::ZERO;
+        let mut stall_max = Duration::ZERO;
+        let started = Instant::now();
+        loop {
+            let read_started = Instant::now();
+            let n = stream.read(&mut buf).expect("다운로드");
+            let blocked = read_started.elapsed();
+            if blocked >= Duration::from_millis(20) {
+                stalls += 1;
+                stall_total += blocked;
+                stall_max = stall_max.max(blocked);
+            }
+            if n == 0 {
+                break;
+            }
+            hash = fnv1a_update(hash, &buf[..n]);
+            got += n;
+        }
+        let secs = started.elapsed().as_secs_f64();
+        assert_eq!(got, LARGE_LEN);
+        assert_eq!(hash, pattern_hash(LARGE_LEN));
+        eprintln!(
+            "NETSTACK_EXP dir=down total={}B drop={}% rtt={}ms buf={}KiB secs={:.2} mib_s={:.2} dropped_pkts={} client_out={}B read_stalls={} stall_total={:.2}s stall_max={:.0}ms",
+            got,
+            drop_percent,
+            delay.as_millis() * 2,
+            buffer / 1024,
+            secs,
+            (got as f64 / (1024.0 * 1024.0)) / secs,
+            DROPPED.load(Ordering::Relaxed),
+            stack.stats().bytes_out,
+            stalls,
+            stall_total.as_secs_f64(),
+            stall_max.as_millis(),
         );
     }
 }
