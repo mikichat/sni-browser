@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,7 @@ use crate::ovpn::session::{OvpnLink, Session};
 use crate::vpn_api::{
     ExitId, ExitStatus, ExitView, RouteDecision, Router, VpnDialer, VpnStatus, VpnStream,
 };
-use crate::vpngate::{self, Proto, VpnServer};
+use crate::vpngate::{self, Probe, Proto, VpnServer};
 
 use super::tunnel::{FailureSlot, SessionTunnel};
 
@@ -25,8 +25,12 @@ use super::tunnel::{FailureSlot, SessionTunnel};
 pub const DEFAULT_EXITS: usize = 3;
 /// 출구 수 상한.
 pub const MAX_EXITS: usize = 6;
-/// 상태 점검 주기.
-const HEALTH_INTERVAL: Duration = Duration::from_secs(15);
+/// 상태 점검 주기. 끊긴 출구를 이 간격 안에 찾아 다음 후보로 바꾼다.
+const HEALTH_INTERVAL: Duration = Duration::from_secs(5);
+/// 빠른 시작에서 목표 수 밖에 더 동시에 시도하는 자리 수.
+const SPARE_ATTEMPTS: usize = 2;
+/// 연결에 실패한 서버를 후보에서 빼 두는 시간. 풀이 살아 있는 동안만 기억한다.
+const FAIL_MEMORY: Duration = Duration::from_secs(30 * 60);
 /// 연속 dial 실패 한계. 넘으면 출구를 빼고 다음 순위 서버로 바꾼다.
 const FAIL_LIMIT: u32 = 3;
 /// 이름 풀이 캐시 TTL.
@@ -70,6 +74,9 @@ pub trait ExitLink: Send + Sync {
     fn stats(&self) -> NetStats;
     /// 세션이 끊겼으면 사유를 돌려준다.
     fn failure(&self) -> Option<String>;
+    /// 테스트용: 출구의 서버 TCP 연결을 끊는다. 실제 구현만 동작하고 나머지는 아무것도 하지 않는다.
+    #[cfg(test)]
+    fn cut_tcp(&self) {}
 }
 
 /// 서버 하나에 출구 연결을 맺는다. 실제 구현은 OpenVPN 핸드셰이크와 NetStack 생성이고, 테스트는 가짜를 넣는다.
@@ -83,15 +90,16 @@ pub struct ExitPool {
 }
 
 impl ExitPool {
-    /// 풀을 시작한다. 목록 받기·측정·연결은 백그라운드 스레드에서 하므로 바로 돌아온다.
+    /// 풀을 시작한다. 목록 받기·연결은 백그라운드 스레드에서 하므로 바로 돌아온다.
     pub fn start(opts: PoolOptions, router: Arc<dyn Router>, log: Sender<String>) -> Arc<ExitPool> {
         let target = opts.exits.clamp(1, MAX_EXITS);
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let core = Arc::new(Core::new(target, router, log, Arc::new(OvpnConnector)));
         *lock_recover(&core.stop_tx) = Some(stop_tx);
+        core.lock().booting = true;
         let worker = Arc::clone(&core);
         thread::spawn(move || {
-            worker.bootstrap(opts);
+            Arc::clone(&worker).bootstrap(opts);
             worker.health_loop(stop_rx);
         });
         Arc::new(ExitPool { core })
@@ -128,23 +136,65 @@ struct Core {
     /// 드롭되면 상태 점검 루프가 끝난다.
     stop_tx: Mutex<Option<Sender<()>>>,
     state: Mutex<State>,
+    /// 출구가 붙거나 시작이 끝나거나 풀이 멈추면 깨운다. 첫 출구를 기다리는 dial이 쓴다.
+    ready: Condvar,
 }
 
 struct State {
     stopped: bool,
+    /// 시작 단계(목록 받기와 첫 연결 시도)가 아직 도는 중이면 true다.
+    booting: bool,
     phase: Phase,
     exits: Vec<Arc<Exit>>,
-    /// 아직 시도하지 않은 후보. 순위가 높은 것부터 나간다.
+    /// 아직 시도하지 않은 후보. 빠른 시작에서는 score·ping 순이고, 측정이 끝나면 측정 순위로 바뀐다.
     queue: VecDeque<VpnServer>,
     /// 접속을 시도 중인 자리 수. 목표 수 계산에 넣는다.
     reserved: usize,
+    /// 연결에 실패한 서버의 기억. 기억이 살아 있는 동안 후보에서 건너뛴다.
+    failed: FailMemory,
+}
+
+impl State {
+    /// 지금 시도할 수 있는 후보의 위치다. 최근에 실패해 막힌 서버는 건너뛴다.
+    fn candidate_at(&self, now: Instant) -> Option<usize> {
+        self.queue.iter().position(|s| !self.failed.blocked(&server_key(s), now))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Loading,
-    Probing,
     Ready,
+}
+
+/// 연결에 실패한 서버를 `ip:port` 키로 기억한다. 기억은 메모리에만 두고 풀이 끝나면 사라진다.
+#[derive(Default)]
+struct FailMemory {
+    at: HashMap<String, Instant>,
+}
+
+impl FailMemory {
+    fn mark(&mut self, key: &str, now: Instant) {
+        self.at.insert(key.to_string(), now);
+    }
+
+    /// `FAIL_MEMORY` 안에 실패한 적이 있으면 막혀 있다.
+    fn blocked(&self, key: &str, now: Instant) -> bool {
+        self.at
+            .get(key)
+            .is_some_and(|&failed| now.saturating_duration_since(failed) < FAIL_MEMORY)
+    }
+}
+
+/// 서버를 가리키는 키다(`ip:port`). 실패 기억과 측정 캐시가 같이 쓴다.
+fn server_key(server: &VpnServer) -> String {
+    format!("{}:{}", server.ip, server.config.remote_port)
+}
+
+/// 빠른 시작 후보 순서다. VPN Gate 점수가 높은 것부터, 같으면 핑이 짧은 것부터 나간다.
+fn quick_order(mut servers: Vec<VpnServer>) -> Vec<VpnServer> {
+    servers.sort_by(|a, b| b.score.cmp(&a.score).then(a.ping_ms.cmp(&b.ping_ms)));
+    servers
 }
 
 /// 출구 하나. 연결 능력, 이름 풀이 캐시, 열린 연결 수, 지연과 연속 실패 기록을 가진다.
@@ -244,11 +294,14 @@ impl Core {
             stop_tx: Mutex::new(None),
             state: Mutex::new(State {
                 stopped: false,
+                booting: false,
                 phase: Phase::Loading,
                 exits: Vec::new(),
                 queue: VecDeque::new(),
                 reserved: 0,
+                failed: FailMemory::default(),
             }),
+            ready: Condvar::new(),
         }
     }
 
@@ -260,8 +313,8 @@ impl Core {
         let _ = self.log_tx.send(msg.into());
     }
 
-    /// 목록을 받고, TCP 서버를 골라 측정하고, 목표 수까지 연결한다.
-    fn bootstrap(&self, opts: PoolOptions) {
+    /// 목록을 받고, score·ping 순 상위 후보에 목표 수 + 2개를 바로 동시에 연결한다. 전체 측정은 뒤에서 따로 돈다.
+    fn bootstrap(self: Arc<Self>, opts: PoolOptions) {
         let PoolOptions { countries, appdata_dir, list_fetch, .. } = opts;
         let servers = match acquire_servers(&appdata_dir, list_fetch.as_ref(), &self.log_tx) {
             Ok((servers, source)) => {
@@ -275,16 +328,75 @@ impl Core {
             Err(e) => {
                 self.log(format!("VPN 목록을 받지 못했습니다: {e}"));
                 self.set_queue(VecDeque::new());
+                self.finish_boot();
                 return;
             }
         };
-        let candidates = tcp_candidates(servers, &countries);
-        self.set_phase(Phase::Probing);
-        self.log(format!("VPN 후보 {}개 측정 중", candidates.len()));
-        let probes = vpngate::probe_all(&candidates, PROBE_ROUNDS, PROBE_TIMEOUT, vpngate::DEFAULT_MAX_THREADS);
+        let candidates = quick_order(tcp_candidates(servers, &countries));
+        self.log(format!("VPN 후보 {}개, 상위부터 연결합니다", candidates.len()));
+        self.set_queue(VecDeque::from(candidates.clone()));
+        let measurer = Arc::clone(&self);
+        thread::spawn(move || measurer.measure_and_rank(candidates, appdata_dir));
+        self.fill(SPARE_ATTEMPTS);
+        self.finish_boot();
+    }
+
+    /// 목록 전체를 TCP로 재서 측정 캐시에 넣고, 아직 시도하지 않은 후보의 순서를 측정 순위로 바꾼다.
+    /// 측정은 빠른 시작을 기다리지 않는다. 결과는 교체 후보 순위에만 쓴다.
+    fn measure_and_rank(&self, candidates: Vec<VpnServer>, appdata_dir: PathBuf) {
+        let path = vpngate::probe_cache_path(&appdata_dir);
+        let now = vpngate::unix_now();
+        let mut cache = vpngate::load_probe_cache(&path, now, vpngate::PROBE_CACHE_MAX_AGE);
+        let unmeasured: Vec<VpnServer> = candidates
+            .iter()
+            .filter(|s| !cache.contains_key(&server_key(s)))
+            .cloned()
+            .collect();
+        if !unmeasured.is_empty() {
+            let probes = vpngate::probe_all(&unmeasured, PROBE_ROUNDS, PROBE_TIMEOUT, vpngate::DEFAULT_MAX_THREADS);
+            for probe in probes {
+                if let (Some(ms), Some(server)) = (probe.avg_ms, unmeasured.get(probe.idx)) {
+                    cache.insert(server_key(server), (ms, now));
+                }
+            }
+            if let Err(e) = vpngate::save_probe_cache(&path, &cache) {
+                self.log(format!("VPN 측정 캐시 저장 실패: {e}"));
+            }
+        }
+        let probes: Vec<Probe> = candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, server)| {
+                cache.get(&server_key(server)).map(|&(ms, _)| Probe {
+                    idx,
+                    ok: 1,
+                    rounds: 1,
+                    avg_ms: Some(ms),
+                    skipped: false,
+                })
+            })
+            .collect();
         let order = vpngate::rank(&candidates, &probes);
-        self.set_queue(order.into_iter().map(|i| candidates[i].clone()).collect());
-        self.fill();
+        let position: HashMap<String, usize> = order
+            .iter()
+            .enumerate()
+            .map(|(pos, &i)| (server_key(&candidates[i]), pos))
+            .collect();
+        let mut st = self.lock();
+        if st.stopped {
+            return;
+        }
+        st.queue
+            .make_contiguous()
+            .sort_by_key(|s| position.get(&server_key(s)).copied().unwrap_or(usize::MAX));
+        drop(st);
+        self.log(format!("VPN 서버 측정 완료: {}개 중 {}개", candidates.len(), probes.len()));
+    }
+
+    /// 시작 단계가 끝났음을 알린다. 첫 출구를 기다리던 dial은 깨어나 결과를 본다.
+    fn finish_boot(&self) {
+        self.lock().booting = false;
+        self.ready.notify_all();
     }
 
     /// 주기마다 실패한 출구를 빼고 다음 순위로 채운다. 풀이 꺼지면 끝난다.
@@ -320,11 +432,7 @@ impl Core {
         }
         // NetStack을 내리는 일은 상태 락 밖에서 한다.
         drop(dead);
-        self.fill();
-    }
-
-    fn set_phase(&self, phase: Phase) {
-        self.lock().phase = phase;
+        self.fill(0);
     }
 
     fn set_queue(&self, queue: VecDeque<VpnServer>) {
@@ -338,35 +446,61 @@ impl Core {
         self.lock().stopped
     }
 
-    fn snapshot(&self) -> io::Result<Vec<Arc<Exit>>> {
-        let st = self.lock();
-        if st.stopped {
-            return Err(not_connected("VPN 풀이 종료되었습니다"));
+    /// 테스트용: 출구 `id`의 서버 TCP 연결을 끊는다. 그런 출구가 없으면 false다.
+    #[cfg(test)]
+    fn cut_exit(&self, id: ExitId) -> bool {
+        let exit = self.lock().exits.iter().find(|e| e.id == id).cloned();
+        match exit {
+            Some(exit) => {
+                exit.link.cut_tcp();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 건강한 출구가 하나도 없고 시작 단계가 아직 도는 중이면 첫 출구가 붙을 때까지 `timeout`만큼 기다린다.
+    /// 그 밖에는 기다리지 않는다. 시작이 끝났는데 출구가 없으면 바로 돌아오고, 호출자가 라우팅에서 실패로 끝낸다.
+    fn wait_for_exit(&self, timeout: Duration) -> io::Result<Vec<Arc<Exit>>> {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.lock();
+        loop {
+            if st.stopped {
+                return Err(not_connected("VPN 풀이 종료되었습니다"));
+            }
+            if !st.booting || st.exits.iter().any(|e| e.failure_reason().is_none()) {
+                break;
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+                break;
+            };
+            st = self.ready.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
         }
         Ok(st.exits.clone())
     }
 
-    /// 목표 수에서 지금 있는 출구와 접속 중인 자리를 뺀 수. 후보가 없으면 0이다.
-    fn missing(&self) -> usize {
+    /// 목표 수에 `spare`를 더한 자리에서 지금 있는 출구와 접속 중인 자리를 뺀 수다.
+    /// 출구가 목표 수에 찼거나 시도할 후보가 없으면 0이다.
+    fn missing(&self, spare: usize) -> usize {
         let st = self.lock();
-        if st.queue.is_empty() {
+        if st.exits.len() >= self.target || st.candidate_at(Instant::now()).is_none() {
             return 0;
         }
-        self.target.saturating_sub(st.exits.len() + st.reserved)
+        (self.target + spare).saturating_sub(st.exits.len() + st.reserved)
     }
 
     /// 빈 자리마다 워커 하나를 띄워 후보를 순위대로 시도한다. 워커들이 끝날 때까지 기다린다.
-    fn fill(&self) {
-        let need = self.missing();
+    fn fill(&self, spare: usize) {
+        let need = self.missing(spare);
         thread::scope(|scope| {
             for _ in 0..need {
-                scope.spawn(|| self.fill_one());
+                scope.spawn(|| self.fill_one(spare));
             }
         });
     }
 
-    fn fill_one(&self) {
-        if !self.reserve() {
+    fn fill_one(&self, spare: usize) {
+        if !self.reserve(spare) {
             return;
         }
         while let Some(server) = self.next_candidate() {
@@ -375,17 +509,20 @@ impl Core {
                     self.commit(&server, link);
                     return;
                 }
-                Err(e) => self.log(format!("출구 건너뜀: {} ({}:{}) — {e}", server.host, server.ip, server.config.remote_port)),
+                Err(e) => {
+                    self.lock().failed.mark(&server_key(&server), Instant::now());
+                    self.log(format!("출구 건너뜀: {} ({}:{}) — {e}", server.host, server.ip, server.config.remote_port));
+                }
             }
         }
         self.release();
         self.log("VPN 후보 서버를 모두 시도했습니다");
     }
 
-    /// 목표 수 안이고 풀이 살아 있으면 자리 하나를 잡는다.
-    fn reserve(&self) -> bool {
+    /// 출구가 목표 수보다 적고 목표 수에 `spare`를 더한 자리가 남았으면 자리 하나를 잡는다.
+    fn reserve(&self, spare: usize) -> bool {
         let mut st = self.lock();
-        if st.stopped || st.exits.len() + st.reserved >= self.target {
+        if st.stopped || st.exits.len() >= self.target || st.exits.len() + st.reserved >= self.target + spare {
             return false;
         }
         st.reserved += 1;
@@ -402,22 +539,24 @@ impl Core {
         if st.stopped {
             return None;
         }
-        st.queue.pop_front()
+        let at = st.candidate_at(Instant::now())?;
+        st.queue.remove(at)
     }
 
-    /// 잡아 둔 자리에 연결을 넣는다. 그사이 풀이 꺼졌으면 연결을 버린다.
+    /// 잡아 둔 자리에 연결을 넣는다. 그사이 풀이 꺼졌거나 출구가 목표 수에 찼으면(여분 시도) 연결을 버린다.
     fn commit(&self, server: &VpnServer, link: Box<dyn ExitLink>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let exit = Arc::new(Exit::new(id, server, link));
         let count = {
             let mut st = self.lock();
             st.reserved = st.reserved.saturating_sub(1);
-            if st.stopped {
+            if st.stopped || st.exits.len() >= self.target {
                 return;
             }
             st.exits.push(Arc::clone(&exit));
             st.exits.len()
         };
+        self.ready.notify_all();
         self.log(format!(
             "출구 연결: {} ({}) 터널 {} — {count}/{}",
             exit.host,
@@ -428,26 +567,23 @@ impl Core {
     }
 
     fn dial(&self, host: &str, port: u16, timeout: Duration) -> io::Result<(Box<dyn VpnStream>, ExitId)> {
+        let deadline = Instant::now() + timeout;
+        let exits = self.wait_for_exit(timeout)?;
         let started = Instant::now();
-        let exits = self.snapshot()?;
         let views: Vec<ExitView> = exits.iter().map(|e| e.view()).collect();
         let ids = match self.router.route(host, &views) {
             RouteDecision::Single(id) => vec![id],
             RouteDecision::Race(ids) => ids,
             RouteDecision::NoExit(reason) => return Err(not_connected(&reason)),
         };
-        let (stream, id) = match self.dial_legs(&exits, &ids, host, port, timeout) {
+        let (stream, id) = match self.dial_legs(&exits, &ids, host, port, time_left(deadline)?) {
             Ok(done) => done,
             Err(first) => {
                 // 실패하면 다른 건강한 출구로 한 번만 다시 연다.
                 let Some(other) = fallback(&views, &ids) else {
                     return Err(first);
                 };
-                let left = timeout
-                    .checked_sub(started.elapsed())
-                    .filter(|d| !d.is_zero())
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "출구 연결 시간 초과"))?;
-                self.dial_legs(&exits, &[other], host, port, left)?
+                self.dial_legs(&exits, &[other], host, port, time_left(deadline)?)?
             }
         };
         self.router.report_success(host, id, started.elapsed().as_secs_f64() * 1000.0);
@@ -529,7 +665,6 @@ impl Core {
         }
         match st.phase {
             Phase::Loading => "목록 받는 중".to_string(),
-            Phase::Probing => "서버 측정 중".to_string(),
             Phase::Ready => {
                 let n = st.exits.len();
                 match (n, st.reserved) {
@@ -552,6 +687,7 @@ impl Core {
             st.queue.clear();
             std::mem::take(&mut st.exits)
         };
+        self.ready.notify_all();
         drop(lock_recover(&self.stop_tx).take());
         for exit in &exits {
             self.router.forget_exit(exit.id);
@@ -805,6 +941,8 @@ impl ExitConnector for OvpnConnector {
         let remote = SocketAddr::new(server.ip, server.config.remote_port);
         let tcp = TcpStream::connect_timeout(&remote, SERVER_CONNECT_TIMEOUT)
             .map_err(|e| format!("TCP 연결 실패: {e}"))?;
+        // 세션이 TCP를 가져가기 전에 같은 소켓의 핸들을 남겨, 테스트가 서버 연결을 끊을 수 있게 한다.
+        let cut_handle = tcp.try_clone().map_err(|e| format!("TCP 핸들 복제 실패: {e}"))?;
         let mut link = OvpnLink::new(remote);
         link.ca_pem = server.config.ca_pem.clone();
         link.cert_pem = server.config.cert_pem.clone();
@@ -834,7 +972,7 @@ impl ExitConnector for OvpnConnector {
         let tunnel = SessionTunnel::new(session, Arc::clone(&failed));
         let stack = NetStack::new(Box::new(tunnel), tunnel_ip, prefix, DEFAULT_MTU)
             .map_err(|e| format!("네트워크 스택 시작 실패: {e}"))?;
-        Ok(Box::new(NetExit { stack, tunnel_ip, dns, failed }))
+        Ok(Box::new(NetExit { stack, tunnel_ip, dns, failed, tcp: cut_handle }))
     }
 }
 
@@ -844,6 +982,9 @@ struct NetExit {
     tunnel_ip: Ipv4Addr,
     dns: Ipv4Addr,
     failed: FailureSlot,
+    /// 서버 TCP 소켓의 두 번째 핸들. 테스트가 끊을 때만 쓴다.
+    #[allow(dead_code)] // 실서버 테스트의 연결 끊기에 쓴다
+    tcp: TcpStream,
 }
 
 impl ExitLink for NetExit {
@@ -869,6 +1010,11 @@ impl ExitLink for NetExit {
 
     fn failure(&self) -> Option<String> {
         lock_recover(&self.failed).clone()
+    }
+
+    #[cfg(test)]
+    fn cut_tcp(&self) {
+        let _ = self.tcp.shutdown(Shutdown::Both);
     }
 }
 
@@ -923,7 +1069,10 @@ mod tests {
     impl ExitConnector for FakeConnector {
         fn connect(&self, server: &VpnServer, _timeout: Duration) -> Result<Box<dyn ExitLink>, String> {
             match self.plans.get(&server.host) {
-                Some(Plan::Up(up)) => Ok(Box::new(FakeLink { up: up.clone() })),
+                Some(Plan::Up(up)) => {
+                    thread::sleep(up.delay);
+                    Ok(Box::new(FakeLink { up: up.clone() }))
+                }
                 Some(Plan::Down(msg)) => Err(msg.to_string()),
                 None => Err("계획 없음".to_string()),
             }
@@ -1230,7 +1379,7 @@ mod tests {
         let router = TestRouter::new(first_healthy());
         let core = core_with(1, Arc::clone(&router), vec![("jp-1", Plan::Up(up.clone()))]);
         core.set_queue(VecDeque::from(vec![server("jp-1", "JP", [203, 0, 113, 1])]));
-        core.fill();
+        core.fill(0);
         let pool = ExitPool { core: Arc::clone(&core) };
 
         let (first, _) = pool.dial("Example.com", 80, Duration::from_secs(5)).unwrap();
@@ -1252,7 +1401,7 @@ mod tests {
             vec![("aa", Plan::Up(broken.clone())), ("bb", Plan::Up(good.clone()))],
         );
         core.set_queue(VecDeque::from(vec![server("aa", "AA", [10, 0, 0, 1]), server("bb", "BB", [10, 0, 0, 2])]));
-        core.fill();
+        core.fill(0);
         let aa = exit_id(&core, "aa");
         let bb = exit_id(&core, "bb");
         *broken.dead.lock().unwrap() = Some("세션 끊김".to_string());
@@ -1276,7 +1425,7 @@ mod tests {
             vec![("fast", Plan::Up(fast.clone())), ("slow", Plan::Up(slow.clone()))],
         );
         core.set_queue(VecDeque::from(vec![server("fast", "AA", [10, 0, 0, 1]), server("slow", "BB", [10, 0, 0, 2])]));
-        core.fill();
+        core.fill(0);
         let fast_id = exit_id(&core, "fast");
         let pool = ExitPool { core: Arc::clone(&core) };
 
@@ -1305,7 +1454,7 @@ mod tests {
         let router = TestRouter::new(first_healthy());
         let core = core_with(1, router, vec![("jp-1", Plan::Up(Up::new(0)))]);
         core.set_queue(VecDeque::from(vec![server("jp-1", "JP", [203, 0, 113, 1])]));
-        core.fill();
+        core.fill(0);
         let pool = ExitPool { core: Arc::clone(&core) };
         assert!(pool.dial("2001:db8::1", 80, Duration::from_secs(1)).is_err());
         assert_eq!(core.lock().exits[0].fails.load(Ordering::Relaxed), 0);
@@ -1332,7 +1481,7 @@ mod tests {
             server("ok-2", "JP", [10, 0, 0, 4]),
             server("ok-3", "JP", [10, 0, 0, 5]),
         ]));
-        core.fill();
+        core.fill(0);
         assert_eq!(exit_hosts(&core), vec!["ok-1", "ok-2", "ok-3"]);
     }
 
@@ -1354,7 +1503,7 @@ mod tests {
             server("b", "JP", [10, 0, 0, 2]),
             server("c", "JP", [10, 0, 0, 3]),
         ]));
-        core.fill();
+        core.fill(0);
         assert_eq!(exit_hosts(&core), vec!["a", "b"]);
         let a_id = exit_id(&core, "a");
 
@@ -1369,7 +1518,7 @@ mod tests {
         let router = TestRouter::new(first_healthy());
         let core = core_with(1, Arc::clone(&router), vec![("jp-1", Plan::Up(Up::new(0)))]);
         core.set_queue(VecDeque::from(vec![server("jp-1", "JP", [10, 0, 0, 1])]));
-        core.fill();
+        core.fill(0);
         let exit = Arc::clone(&core.lock().exits[0]);
         exit.record_failure();
         exit.record_failure();
@@ -1397,7 +1546,7 @@ mod tests {
         let pool = ExitPool { core: Arc::clone(&core) };
         assert_eq!(pool.status().summary, "목록 받는 중");
         core.set_queue(VecDeque::from(vec![server("a", "JP", [10, 0, 0, 1]), server("b", "KR", [10, 0, 0, 2])]));
-        core.fill();
+        core.fill(0);
         let status = pool.status();
         assert!(status.running);
         assert_eq!(status.summary, "출구 2/2 연결됨");
@@ -1410,7 +1559,7 @@ mod tests {
         let router = TestRouter::new(first_healthy());
         let core = core_with(1, Arc::clone(&router), vec![("jp-1", Plan::Up(Up::new(0)))]);
         core.set_queue(VecDeque::from(vec![server("jp-1", "JP", [10, 0, 0, 1])]));
-        core.fill();
+        core.fill(0);
         let id = exit_id(&core, "jp-1");
         let pool = ExitPool { core: Arc::clone(&core) };
 
@@ -1422,6 +1571,215 @@ mod tests {
         assert!(status.exits.is_empty());
         assert_eq!(*router.forgotten.lock().unwrap(), vec![id]);
         assert!(pool.dial("example.com", 80, Duration::from_secs(1)).is_err());
+    }
+
+    fn server_on(host: &str, ip: [u8; 4], port: u16) -> VpnServer {
+        let mut s = server(host, "JP", ip);
+        s.config.remote_port = port;
+        s
+    }
+
+    #[test]
+    fn quick_start_orders_candidates_by_score_then_ping() {
+        let scored = |host: &str, score: u64, ping_ms: u32| {
+            let mut s = server(host, "JP", [10, 0, 0, 1]);
+            s.score = score;
+            s.ping_ms = ping_ms;
+            s
+        };
+        let order = quick_order(vec![scored("a", 10, 50), scored("b", 30, 20), scored("c", 30, 5)]);
+        let hosts: Vec<&str> = order.iter().map(|s| s.host.as_str()).collect();
+        assert_eq!(hosts, vec!["c", "b", "a"], "점수가 높은 순, 같으면 핑이 짧은 순");
+    }
+
+    #[test]
+    fn failed_server_is_skipped_until_memory_expires() {
+        let a = server("a", "JP", [10, 0, 0, 1]);
+        let b = server("b", "JP", [10, 0, 0, 2]);
+        let key_a = server_key(&a);
+        let t0 = Instant::now();
+        let mut state = State {
+            stopped: false,
+            booting: false,
+            phase: Phase::Ready,
+            exits: Vec::new(),
+            queue: VecDeque::from(vec![a, b]),
+            reserved: 0,
+            failed: FailMemory::default(),
+        };
+        state.failed.mark(&key_a, t0);
+        assert_eq!(state.candidate_at(t0 + Duration::from_secs(29 * 60)), Some(1), "30분 안에는 건너뛴다");
+        assert_eq!(state.candidate_at(t0 + Duration::from_secs(31 * 60)), Some(0), "30분이 지나면 다시 후보가 된다");
+    }
+
+    #[test]
+    fn connect_failure_is_remembered_and_not_retried_by_the_next_fill() {
+        let router = TestRouter::new(first_healthy());
+        let core = core_with(1, router, vec![("bad", Plan::Down("AUTH_FAILED"))]);
+        core.set_queue(VecDeque::from(vec![server("bad", "JP", [10, 0, 0, 1])]));
+        core.fill(0);
+        assert!(core.lock().exits.is_empty());
+        assert!(core.lock().queue.is_empty(), "실패한 서버는 큐에서 한 번 뽑힌다");
+
+        core.set_queue(VecDeque::from(vec![server("bad", "JP", [10, 0, 0, 1])]));
+        core.fill(0);
+        assert_eq!(core.lock().queue.len(), 1, "기억 안의 서버는 다시 시도하지 않고 큐에 남는다");
+        assert_eq!(core.missing(0), 0, "시도할 후보가 없으면 빈 자리를 채우지 않는다");
+    }
+
+    #[test]
+    fn quick_start_attempts_target_plus_two_and_keeps_only_target_exits() {
+        let router = TestRouter::new(first_healthy());
+        let core = core_with(
+            2,
+            router,
+            vec![
+                ("a", Plan::Up(Up::new(200))),
+                ("b", Plan::Up(Up::new(200))),
+                ("c", Plan::Up(Up::new(200))),
+                ("d", Plan::Up(Up::new(200))),
+            ],
+        );
+        core.set_queue(VecDeque::from(vec![
+            server("a", "JP", [10, 0, 0, 1]),
+            server("b", "JP", [10, 0, 0, 2]),
+            server("c", "JP", [10, 0, 0, 3]),
+            server("d", "JP", [10, 0, 0, 4]),
+        ]));
+        core.fill(SPARE_ATTEMPTS);
+        assert_eq!(exit_hosts(&core).len(), 2, "목표 수만 남기고 여분으로 붙은 연결은 닫는다");
+        assert_eq!(core.lock().reserved, 0);
+    }
+
+    #[test]
+    fn dial_waits_for_the_first_exit_while_booting() {
+        let router = TestRouter::new(first_healthy());
+        let core = core_with(1, router, vec![("jp-1", Plan::Up(Up::new(0)))]);
+        core.set_queue(VecDeque::from(vec![server("jp-1", "JP", [10, 0, 0, 1])]));
+        core.lock().booting = true;
+        let late = Arc::clone(&core);
+        let filler = thread::spawn(move || {
+            thread::sleep(Duration::from_secs(2));
+            late.fill(0);
+        });
+        let pool = ExitPool { core: Arc::clone(&core) };
+        let started = Instant::now();
+        let (_stream, id) = pool
+            .dial("203.0.113.50", 80, Duration::from_secs(10))
+            .expect("첫 출구가 붙으면 dial이 성공한다");
+        let waited = started.elapsed();
+        filler.join().unwrap();
+        assert!(waited >= Duration::from_millis(1500) && waited < Duration::from_secs(8), "{waited:?}");
+        assert_eq!(id, exit_id(&core, "jp-1"));
+    }
+
+    #[test]
+    fn dial_fails_at_once_when_boot_ends_without_exit() {
+        let router = TestRouter::new(first_healthy());
+        let core = core_with(1, router, Vec::new());
+        core.lock().booting = true;
+        let ending = Arc::clone(&core);
+        let ender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            ending.finish_boot();
+        });
+        let pool = ExitPool { core };
+        let started = Instant::now();
+        let err = pool
+            .dial("example.com", 80, Duration::from_secs(10))
+            .err()
+            .expect("시작이 끝나고 출구가 없으면 실패한다");
+        ender.join().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn dial_gives_up_after_its_timeout_while_booting() {
+        let router = TestRouter::new(first_healthy());
+        let core = core_with(1, router, Vec::new());
+        core.lock().booting = true;
+        let pool = ExitPool { core };
+        let started = Instant::now();
+        let err = pool.dial("example.com", 80, Duration::from_secs(1)).err().expect("출구가 붙지 않으면 실패한다");
+        let waited = started.elapsed();
+        assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+        assert!(waited >= Duration::from_millis(900) && waited < Duration::from_secs(5), "{waited:?}");
+    }
+
+    #[test]
+    fn measure_moves_measured_servers_to_the_front_and_caches_them() {
+        let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open_port = open.local_addr().unwrap().port();
+        let closed_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let closed = server_on("closed", [127, 0, 0, 1], closed_port);
+        let good = server_on("good", [127, 0, 0, 1], open_port);
+        let router = TestRouter::new(first_healthy());
+        let core = core_with(1, router, Vec::new());
+        core.set_queue(VecDeque::from(vec![closed.clone(), good.clone()]));
+
+        let dir = std::env::temp_dir().join(format!("sni-vpn-measure-{}", std::process::id()));
+        core.measure_and_rank(vec![closed, good], dir.clone());
+        let queue: Vec<String> = core.lock().queue.iter().map(|s| s.host.clone()).collect();
+        assert_eq!(queue, vec!["good", "closed"], "측정에 성공한 서버가 앞에 온다");
+
+        let cache = vpngate::load_probe_cache(
+            &vpngate::probe_cache_path(&dir),
+            vpngate::unix_now(),
+            vpngate::PROBE_CACHE_MAX_AGE,
+        );
+        assert!(cache.contains_key(&format!("127.0.0.1:{open_port}")), "{cache:?}");
+        assert!(!cache.contains_key(&format!("127.0.0.1:{closed_port}")), "잰 적 없는 서버는 캐시에 없다");
+        let _ = std::fs::remove_dir_all(&dir);
+        drop(open);
+    }
+
+    /// 실제 VPN Gate 출구 2개에 붙은 뒤 한 출구의 서버 TCP를 끊어, 15초 안에 다른 서버로 바뀌고 그 출구의 사이트 고정이 풀리는지 본다.
+    /// 망과 VPN Gate에 접속하므로 수동으로만 돌린다.
+    /// 실행: `SNI_VPN_LIST=<list.csv 경로> cargo test live_cut_exit_is_replaced_within_15s -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_cut_exit_is_replaced_within_15s() {
+        let path = std::env::var("SNI_VPN_LIST").expect("SNI_VPN_LIST에 목록 파일 경로를 준다");
+        let text = std::fs::read_to_string(&path).expect("목록 파일을 읽는다");
+        let opts = PoolOptions {
+            exits: 2,
+            countries: Vec::new(),
+            appdata_dir: std::env::temp_dir().join(format!("sni-vpn-cut-{}", std::process::id())),
+            list_fetch: Box::new(move |_| Ok(text.clone())),
+        };
+        let (log_tx, log_rx) = mpsc::channel();
+        let router: Arc<dyn Router> = Arc::new(crate::vpn::router::SiteRouter::new());
+        let pool = ExitPool::start(opts, router, log_tx);
+        let started = Instant::now();
+        while pool.status().exits.len() < 2 && started.elapsed() < Duration::from_secs(300) {
+            thread::sleep(Duration::from_secs(1));
+        }
+        assert_eq!(pool.status().exits.len(), 2, "출구 2개가 붙어야 한다");
+
+        let (stream, pinned) = pool.dial("example.com", 80, Duration::from_secs(30)).expect("example.com:80 연결");
+        drop(stream);
+        assert!(pool.status().pins.iter().any(|(site, id)| site == "example.com" && *id == pinned), "고정이 생겨야 한다");
+
+        assert!(pool.core.cut_exit(pinned), "끊을 출구가 있어야 한다");
+        let cut_at = Instant::now();
+        let replaced = wait_until(
+            || {
+                let s = pool.status();
+                s.exits.len() == 2 && !s.exits.iter().any(|e| e.id == pinned)
+            },
+            Duration::from_secs(60),
+        );
+        let elapsed = cut_at.elapsed();
+        for line in log_rx.try_iter() {
+            eprintln!("{line}");
+        }
+        let status = pool.status();
+        eprintln!("끊은 뒤 {:.1}초: {} / 고정 {:?}", elapsed.as_secs_f64(), status.summary, status.pins);
+        assert!(replaced, "60초 안에 교체되지 않았다: {}", status.summary);
+        assert!(elapsed <= Duration::from_secs(15), "15초를 넘었다: {elapsed:?}");
+        assert!(!status.pins.iter().any(|(_, id)| *id == pinned), "끊긴 출구의 고정은 풀려야 한다");
+        pool.shutdown();
     }
 
     /// 실제 VPN Gate 출구 3개에 붙어 example.com:80 GET 응답을 받는다. 망과 VPN Gate에 접속하므로 수동으로만 돌린다.
