@@ -1946,6 +1946,7 @@ mod tests {
             block_ads: std::sync::atomic::AtomicBool::new(false),
             vpn_mode: std::sync::atomic::AtomicBool::new(false),
             vpn: std::sync::Mutex::new(None),
+            routes: std::sync::Arc::new(crate::site_route::RouteTable::new(crate::site_route::VpnScope::Auto)),
         });
         let (tx, _rx) = channel::<String>();
         let (port, _handle) =

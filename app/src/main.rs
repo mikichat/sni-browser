@@ -2008,6 +2008,7 @@ impl App {
             block_ads: AtomicBool::new(saved.block_ads),
             vpn_mode: std::sync::atomic::AtomicBool::new(false),
             vpn: std::sync::Mutex::new(None),
+            routes: std::sync::Arc::new(site_route::RouteTable::new(site_route::VpnScope::Auto)),
         });
         // 포트 0은 빈 포트를 고른다. 실제 포트는 프록시 시작 로그에 남는다.
         let (proxy_port, view_error) =
@@ -5880,6 +5881,7 @@ fn run_proxy_only(port: u16) {
         block_ads: AtomicBool::new(false),
         vpn_mode: std::sync::atomic::AtomicBool::new(false),
         vpn: std::sync::Mutex::new(None),
+        routes: std::sync::Arc::new(site_route::RouteTable::new(site_route::VpnScope::Auto)),
     });
     match proxy::start(port, tls::build_config(), settings, log_tx) {
         Ok((_, handle)) => {
@@ -7184,6 +7186,7 @@ mod tests {
             block_ads: AtomicBool::new(false),
             vpn_mode: std::sync::atomic::AtomicBool::new(false),
             vpn: std::sync::Mutex::new(None),
+            routes: std::sync::Arc::new(site_route::RouteTable::new(site_route::VpnScope::Auto)),
         });
         let (tx, _rx) = channel::<String>();
         let (port, _handle) = proxy::start(0, tls::build_config(), settings, tx).expect("프록시 시작");

@@ -43,6 +43,9 @@ mod strategy;
 #[path = "../src/vpn_api.rs"]
 mod vpn_api;
 #[allow(dead_code)]
+#[path = "../src/site_route.rs"]
+mod site_route;
+#[allow(dead_code)]
 #[path = "../src/proxy.rs"]
 mod proxy;
 #[allow(dead_code)]
@@ -992,6 +995,7 @@ fn child_session(cli: &Cli) -> (bool, Fields) {
             block_ads: AtomicBool::new(false),
             vpn_mode: std::sync::atomic::AtomicBool::new(false),
             vpn: std::sync::Mutex::new(None),
+            routes: std::sync::Arc::new(site_route::RouteTable::new(site_route::VpnScope::Auto)),
         });
         let (log_tx, log_rx) = channel::<String>();
         match proxy::start(0, tls::build_config(), settings, log_tx) {
@@ -1449,6 +1453,7 @@ fn run_handshake(host: &str, cli: &Cli) -> ! {
         block_ads: AtomicBool::new(false),
         vpn_mode: std::sync::atomic::AtomicBool::new(false),
         vpn: std::sync::Mutex::new(None),
+        routes: std::sync::Arc::new(site_route::RouteTable::new(site_route::VpnScope::Auto)),
     });
     let (log_tx, log_rx) = channel::<String>();
     let port = match proxy::start(0, cfg.clone(), settings.clone(), log_tx) {
