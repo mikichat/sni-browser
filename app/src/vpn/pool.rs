@@ -49,6 +49,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 /// 후보 측정: 서버마다 연결 횟수와 제한 시간.
 const PROBE_ROUNDS: u32 = 2;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// 빠른 시작 전 1라운드 측정의 연결 제한 시간. 가까운 서버만 고르면 되므로 짧게 둔다.
+const QUICK_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 /// 연결 수립 시간 이동 평균에서 새 표본의 가중치.
 const LATENCY_ALPHA: f64 = 0.3;
 
@@ -197,6 +199,19 @@ fn quick_order(mut servers: Vec<VpnServer>) -> Vec<VpnServer> {
     servers
 }
 
+/// 빠른 시작 순서다. 지연을 아는 서버(측정 캐시 또는 1라운드 짧은 측정)를 지연이 짧은 순으로 앞에 두고,
+/// 모르는 서버는 점수 순으로 뒤에 둔다. 점수 순만 쓰면 먼 서버가 먼저 붙어 연결당 처리량이 떨어진다(창 크기 ÷ RTT).
+fn latency_order(servers: Vec<VpnServer>, latency: &HashMap<String, f64>) -> Vec<VpnServer> {
+    let mut servers = quick_order(servers);
+    servers.sort_by(|a, b| match (latency.get(&server_key(a)), latency.get(&server_key(b))) {
+        (Some(x), Some(y)) => x.total_cmp(y),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    servers
+}
+
 /// 출구 하나. 연결 능력, 이름 풀이 캐시, 열린 연결 수, 지연과 연속 실패 기록을 가진다.
 struct Exit {
     id: ExitId,
@@ -332,13 +347,39 @@ impl Core {
                 return;
             }
         };
-        let candidates = quick_order(tcp_candidates(servers, &countries));
-        self.log(format!("VPN 후보 {}개, 상위부터 연결합니다", candidates.len()));
+        let candidates = tcp_candidates(servers, &countries);
+        let latency = self.quick_latency(&candidates, &appdata_dir);
+        let candidates = latency_order(candidates, &latency);
+        self.log(format!(
+            "VPN 후보 {}개(지연 확인 {}개), 가까운 서버부터 연결합니다",
+            candidates.len(),
+            latency.len()
+        ));
         self.set_queue(VecDeque::from(candidates.clone()));
         let measurer = Arc::clone(&self);
         thread::spawn(move || measurer.measure_and_rank(candidates, appdata_dir));
         self.fill(SPARE_ATTEMPTS);
         self.finish_boot();
+    }
+
+    /// 빠른 시작 순서에 쓸 서버별 지연(ms). 측정 캐시가 후보 절반 이상을 덮으면 캐시만 쓰고,
+    /// 아니면 전체 후보를 1라운드·짧은 제한 시간으로 동시에 잰다(1초 안팎).
+    fn quick_latency(&self, candidates: &[VpnServer], appdata_dir: &Path) -> HashMap<String, f64> {
+        let now = vpngate::unix_now();
+        let cache = vpngate::load_probe_cache(&vpngate::probe_cache_path(appdata_dir), now, vpngate::PROBE_CACHE_MAX_AGE);
+        let mut latency: HashMap<String, f64> = candidates
+            .iter()
+            .filter_map(|s| cache.get(&server_key(s)).map(|&(ms, _)| (server_key(s), ms)))
+            .collect();
+        if latency.len() * 2 >= candidates.len() {
+            return latency;
+        }
+        for probe in vpngate::probe_all(candidates, 1, QUICK_PROBE_TIMEOUT, 64) {
+            if let (Some(ms), Some(server)) = (probe.avg_ms, candidates.get(probe.idx)) {
+                latency.insert(server_key(server), ms);
+            }
+        }
+        latency
     }
 
     /// 목록 전체를 TCP로 재서 측정 캐시에 넣고, 아직 시도하지 않은 후보의 순서를 측정 순위로 바꾼다.
@@ -1577,6 +1618,21 @@ mod tests {
         let mut s = server(host, "JP", ip);
         s.config.remote_port = port;
         s
+    }
+
+    #[test]
+    fn latency_order_puts_known_near_servers_first_then_score() {
+        let scored = |host: &str, ip: [u8; 4], score: u64| {
+            let mut s = server(host, "JP", ip);
+            s.score = score;
+            s
+        };
+        let servers = vec![scored("far", [10, 0, 0, 1], 100), scored("near", [10, 0, 0, 2], 1), scored("unknown", [10, 0, 0, 3], 50)];
+        let mut latency = HashMap::new();
+        latency.insert(server_key(&servers[0]), 45.0);
+        latency.insert(server_key(&servers[1]), 9.0);
+        let order: Vec<String> = latency_order(servers, &latency).into_iter().map(|s| s.host).collect();
+        assert_eq!(order, vec!["near", "far", "unknown"]);
     }
 
     #[test]
