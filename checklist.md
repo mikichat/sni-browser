@@ -392,10 +392,14 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 
 배경: 직접 연결(11 MB/s)이 VPN(출구 3개 9.6 MB/s)보다 빠르므로 VPN 모드에서 일반 사이트는 직접, 막힌 사이트만 VPN으로 보낸다. 계약 `app/src/site_route.rs`(4b8d9c3). 범위 `vpn_scope`: `auto`(새 기본, 직접 먼저·실패 시 같은 연결에서 VPN 전환·학습) / `all`(0.13.0 동작, 키 없이 `vpn_mode`가 켜져 있던 설정은 `all`로 유지).
 
-- [ ] r24-route (MCode): 프록시 DirectThenVpn 전환, warning.or.kr 판정, 학습(`vpn_routes.json`, 7일)
-- [ ] r24-ui (Haiku): `vpn_scope` 설정·마이그레이션, `sites.json` route, 우회 패널 범위·이 사이트 선택, ⋯ 메뉴 VPN 사이트 목록
+- [x] r24-route (MCode, 8e0f55c): 프록시 DirectThenVpn 전환, warning.or.kr 판정, 학습(`vpn_routes.json`, 7일)
+- [x] r24-ui (Haiku, e65f263): `vpn_scope` 설정·마이그레이션, `sites.json` route, 우회 패널 범위·이 사이트 선택, ⋯ 메뉴 VPN 사이트 목록
 - [ ] r24-cc (MCode): smoltcp Reno·Cubic 측정과 기본값 결정
-- [ ] 병합·통합(RouteTable 하나로 묶기)·GUI 실측·0.14.0(승인 필요)
+- [x] 병합·통합(8963556): 프록시와 UI가 같은 `RouteTable`, 시작 때 `vpn_routes.json` 연결, 학습 목록·해제 메뉴 연결. 불안정 테스트 `auto_route_direct_success_keeps_vpn_unused` 원인(레코드 분할로 늘어난 바이트를 시험 서버가 안 읽고 닫아 RST) 수정, 10회 연속 통과, 전체 884 통과
+- [x] GUI 실측(격리): 자동 범위에서 ipify는 직접 IP(116.121.94.9), 칩 "자동". 이 사이트 → VPN 누르면 칩 "VPN"·`sites.json` route=vpn·기록 `사이트 경로: ipify.org → VPN`. 재시작 뒤 출구 IP 219.100.37.244
+- [ ] 남은 문제: 경로를 바꿔도 웹뷰가 이미 열어 둔 연결(HTTP/2 재사용)은 닫힐 때까지 예전 경로를 씀. 실측에서 바꾼 직후 새로고침은 직접 IP 그대로였음
+- [ ] 자동 전환 실측: 막힌 사이트가 대부분 성인·도박 사이트라 실제 사이트로는 확인하지 않음(단위 테스트로 확인)
+- [ ] r24-cc 결과 병합, 0.14.0(승인 필요)
 
 ## 라운드 24 — 사이트별 VPN 경로 UI와 설정 (r24-ui 워커)
 
