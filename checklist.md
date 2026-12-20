@@ -387,3 +387,12 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 - [x] 검증: `cargo build` 경고 0, `cargo test` 855 통과·0 실패·15 무시 (R22 기준 845)
 - [ ] 남은 문제: 출구 1개 다운로드 한 건이 읽기 시간 초과(87초, 0.11 MB/s)로 끝남. 원인은 보지 않음. 3개 다운로드는 0.94 MB/s(새 목록)·0.45 MB/s(캐시)
 - [ ] 남은 문제: 빠른 시작으로 뽑힌 서버 중 AUTH_FAILED가 여럿 나와 목표 3개 도달이 KR 서버까지 기다림(8.3초). 실패가 많은 목록에서 목표 도달 시간이 늘어남
+
+## 라운드 24 — 사이트별 VPN 자동 선택과 혼잡 제어 실험 (MCode 2 + Haiku 1)
+
+배경: 직접 연결(11 MB/s)이 VPN(출구 3개 9.6 MB/s)보다 빠르므로 VPN 모드에서 일반 사이트는 직접, 막힌 사이트만 VPN으로 보낸다. 계약 `app/src/site_route.rs`(4b8d9c3). 범위 `vpn_scope`: `auto`(새 기본, 직접 먼저·실패 시 같은 연결에서 VPN 전환·학습) / `all`(0.13.0 동작, 키 없이 `vpn_mode`가 켜져 있던 설정은 `all`로 유지).
+
+- [ ] r24-route (MCode): 프록시 DirectThenVpn 전환, warning.or.kr 판정, 학습(`vpn_routes.json`, 7일)
+- [ ] r24-ui (Haiku): `vpn_scope` 설정·마이그레이션, `sites.json` route, 우회 패널 범위·이 사이트 선택, ⋯ 메뉴 VPN 사이트 목록
+- [ ] r24-cc (MCode): smoltcp Reno·Cubic 측정과 기본값 결정
+- [ ] 병합·통합(RouteTable 하나로 묶기)·GUI 실측·0.14.0(승인 필요)
