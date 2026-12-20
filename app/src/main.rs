@@ -27,6 +27,8 @@ mod page_tools;
 mod proxy;
 mod session;
 mod site_settings;
+#[allow(dead_code)] // R24 통합에서 연결
+mod site_route;
 mod strategy;
 mod tabs;
 mod tabstrip;
