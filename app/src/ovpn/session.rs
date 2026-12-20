@@ -1,31 +1,34 @@
-//! OpenVPN TCP 세션: 하드 리셋, TLS 핸드셰이크, key-method 2, PUSH_REQUEST/PUSH_REPLY 파싱, 데이터 채널 송수신과 keepalive를 조립한다.
+//! OpenVPN TCP·UDP 세션: 하드 리셋, TLS 핸드셰이크, key-method 2, PUSH_REQUEST/PUSH_REPLY 파싱, 데이터 채널 송수신과 keepalive를 조립한다.
 
 use std::collections::VecDeque;
-use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 use super::data::{DataChannel, PING_STRING};
 use super::keys::{self, ClientKeySource, ServerKeyMethod2};
 use super::packet::{
-    decode_control, decode_data, encode_control, encode_data, is_control_opcode, is_data_opcode, opcode_of, tcp_frame, ControlPacket,
+    decode_control, decode_data, encode_control, encode_data, is_control_opcode, is_data_opcode, opcode_of, ControlPacket,
     MAX_ACKS_DEDICATED, MAX_ACKS_PIGGYBACK, P_ACK_V1, P_CONTROL_HARD_RESET_CLIENT_V2, P_CONTROL_HARD_RESET_SERVER_V2,
     P_CONTROL_SOFT_RESET_V1, P_CONTROL_V1,
 };
 use super::reliable::Reliable;
 use super::tls::TlsChannel;
+use super::transport::{is_timeout, Transport, TransportKind};
 
-/// TCP 읽기 한 번에 기다리는 최대 시간. 제어 채널 ACK와 재전송 타이머를 이 주기로 처리한다.
+/// 읽기 한 번에 기다리는 최대 시간. 제어 채널 ACK와 재전송 타이머를 이 주기로 처리한다.
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
-/// P_CONTROL_V1 패킷 하나에 싣는 TLS 바이트 상한. SoftEther 제어 패킷 데이터 상한 1200보다 여유를 둔다.
+/// P_CONTROL_V1 패킷 하나에 싣는 TLS 바이트 상한. SoftEther 제어 패킷 데이터 상한 1200과 UDP 제어 패킷 상한 1250보다 여유를 둔다.
 pub const MAX_CONTROL_PAYLOAD: usize = 1000;
+/// 터널 IP MTU 권장값. 1400바이트 IP 패킷도 데이터 채널 헤더(최대 약 57바이트)와 UDP/IP 헤더 28바이트를 더해
+/// 1500바이트를 넘지 않아 UDP 데이터그램이 IP 단편화되지 않는다.
+pub const RECOMMENDED_MTU: usize = 1400;
 /// PUSH_REQUEST를 다시 보내는 간격.
 pub const PUSH_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
 
 /// VPN Gate 서버 설정에서 뽑은 연결 정보. 다른 모듈에 의존하지 않고 이 모듈 안에서 정의한다.
 #[derive(Debug, Clone)]
 pub struct OvpnLink {
-    /// 접속할 서버 주소(TCP).
+    /// 접속할 서버 주소(TCP 또는 UDP).
     pub remote: SocketAddr,
     /// 인라인 `<ca>` PEM. 서버 인증서 체인 검증에 쓴다.
     pub ca_pem: String,
@@ -101,9 +104,9 @@ impl PushReply {
     }
 }
 
-/// OpenVPN TCP 세션 하나.
+/// OpenVPN 세션 하나(TCP 또는 UDP).
 pub struct Session {
-    stream: TcpStream,
+    transport: Transport,
     tls: TlsChannel,
     reliable: Reliable,
     client_sid: [u8; 8],
@@ -116,7 +119,6 @@ pub struct Session {
     auth: String,
     tls_plain: Vec<u8>,
     tls_dirty: bool,
-    rx_buf: Vec<u8>,
     ip_queue: VecDeque<Vec<u8>>,
     push_options: Vec<String>,
     push_expected_more: bool,
@@ -128,34 +130,36 @@ pub struct Session {
     last_recv: Instant,
     data_decrypt_errors: u64,
     last_data_error: Option<String>,
+    /// 보낸 제어 패킷 수(재전송 포함).
+    control_tx: u64,
+    /// 받은 제어 패킷 수(중복 포함).
+    control_rx: u64,
     stage: &'static str,
     last_error: Option<String>,
 }
 
 impl Session {
     /// UDP(`proto udp`) 서버에 하드 리셋 → TLS → key-method 2 → PUSH_REPLY까지 마친다. 이후 `send_ip`·`recv_ip`는 TCP와 같다.
-    /// R25 ovpn-udp 워커가 구현한다. 지금은 미지원 오류를 돌려준다.
+    /// `cfg.remote`로 `0.0.0.0:0` 소켓을 연결해 사용하며, timeout은 하드 리셋부터 PUSH_REPLY까지 전체 제한 시간이다.
     pub fn connect_udp(cfg: &OvpnLink, timeout: Duration) -> Result<Session, String> {
-        let _ = (cfg, timeout);
-        Err("UDP 연결은 아직 지원하지 않습니다".into())
+        validate_crypto(cfg)?;
+        let transport = Transport::connect_udp(cfg.remote)?;
+        Self::connect_transport(cfg, transport, timeout)
     }
 
     /// 이미 TCP로 연결된 소켓 위에서 하드 리셋 → TLS 핸드셰이크 → key-method 2 → PUSH_REQUEST/PUSH_REPLY까지 마친다.
     /// timeout은 이 전체 과정의 제한 시간이다.
     pub fn connect(cfg: &OvpnLink, tcp: TcpStream, timeout: Duration) -> Result<Session, String> {
-        if !cfg.cipher.eq_ignore_ascii_case("AES-128-CBC") {
-            return Err(format!("지원하지 않는 데이터 암호입니다: {} (AES-128-CBC만 지원)", cfg.cipher));
-        }
-        if !cfg.auth.eq_ignore_ascii_case("SHA1") {
-            return Err(format!("지원하지 않는 인증 방식입니다: {} (SHA1만 지원)", cfg.auth));
-        }
+        validate_crypto(cfg)?;
         if let Err(e) = tcp.set_nodelay(true) {
             return Err(format!("TCP_NODELAY 설정 실패: {e}"));
         }
-        if let Err(e) = tcp.set_read_timeout(Some(POLL_INTERVAL)) {
-            return Err(format!("TCP 읽기 제한 시간 설정 실패: {e}"));
-        }
+        let transport = Transport::from_tcp(tcp);
+        Self::connect_transport(cfg, transport, timeout)
+    }
 
+    /// 전송 계층(TCP 또는 UDP) 위에서 핸드셰이크와 PUSH_REPLY까지 진행한다.
+    fn connect_transport(cfg: &OvpnLink, transport: Transport, timeout: Duration) -> Result<Session, String> {
         let start = Instant::now();
         let deadline = start + timeout;
         let client_sid = keys::random_session_id()?;
@@ -163,7 +167,7 @@ impl Session {
         let tls = TlsChannel::new(&cfg.ca_pem, &cfg.cert_pem, &cfg.key_pem)?;
 
         let mut s = Session {
-            stream: tcp,
+            transport,
             tls,
             reliable: Reliable::new(),
             client_sid,
@@ -176,7 +180,6 @@ impl Session {
             auth: cfg.auth.clone(),
             tls_plain: Vec::new(),
             tls_dirty: false,
-            rx_buf: Vec::new(),
             ip_queue: VecDeque::new(),
             push_options: Vec::new(),
             push_expected_more: false,
@@ -188,6 +191,8 @@ impl Session {
             last_recv: start,
             data_decrypt_errors: 0,
             last_data_error: None,
+            control_tx: 0,
+            control_rx: 0,
             stage: "hard-reset",
             last_error: None,
         };
@@ -203,7 +208,11 @@ impl Session {
                 break;
             }
             if now >= deadline {
-                return Err(s.error(format!("서버 HARD_RESET 응답이 없습니다({timeout:?} 초과)")));
+                let msg = format!(
+                    "서버 HARD_RESET 응답이 없습니다({timeout:?} 초과, 제어 송신 {}회, 수신 {}회)",
+                    s.control_tx, s.control_rx
+                );
+                return Err(s.error(msg));
             }
         }
 
@@ -216,7 +225,11 @@ impl Session {
                 break;
             }
             if now >= deadline {
-                return Err(s.error(format!("TLS 핸드셰이크가 끝나지 않았습니다({timeout:?} 초과)")));
+                let msg = format!(
+                    "TLS 핸드셰이크가 끝나지 않았습니다({timeout:?} 초과, 제어 송신 {}회, 수신 {}회)",
+                    s.control_tx, s.control_rx
+                );
+                return Err(s.error(msg));
             }
         }
 
@@ -228,10 +241,13 @@ impl Session {
                 break;
             }
             if now >= deadline {
-                return Err(s.error(format!(
-                    "PUSH_REPLY를 받지 못했습니다({timeout:?} 초과, 키 준비={})",
-                    s.keys.is_some()
-                )));
+                let msg = format!(
+                    "PUSH_REPLY를 받지 못했습니다({timeout:?} 초과, 키 준비={}, 제어 송신 {}회, 수신 {}회)",
+                    s.keys.is_some(),
+                    s.control_tx,
+                    s.control_rx
+                );
+                return Err(s.error(msg));
             }
         }
         s.stage = "data";
@@ -278,9 +294,24 @@ impl Session {
         self.last_data_error.as_deref()
     }
 
+    /// 지금까지 보낸 제어 패킷 수(재전송 포함).
+    pub fn control_packets_sent(&self) -> u64 {
+        self.control_tx
+    }
+
+    /// 지금까지 받은 제어 패킷 수(중복 포함).
+    pub fn control_packets_recv(&self) -> u64 {
+        self.control_rx
+    }
+
     /// 서버 주소.
     pub fn remote_addr(&self) -> Option<SocketAddr> {
-        self.stream.peer_addr().ok()
+        self.transport.peer_addr().ok()
+    }
+
+    /// 이 터널에 권장하는 IP MTU. UDP 데이터그램이 IP 단편화되지 않도록 1400 이하로 둔다.
+    pub fn recommended_mtu(&self) -> usize {
+        RECOMMENDED_MTU
     }
 
     /// IPv4/IPv6 패킷 하나를 데이터 채널로 암호화해 보낸다.
@@ -331,105 +362,63 @@ impl Session {
         text
     }
 
-    /// 들어온 TCP 바이트를 모두 처리하고, TLS 출력·제어 재전송·keepalive를 진행한다.
-    /// TCP 읽기는 `wait`만큼만 기다린다(0이면 기다리지 않는다).
+    /// 도착한 패킷(완전한 TCP 프레임 또는 UDP 데이터그램)을 모두 처리하고, TLS 출력·제어 재전송·keepalive를 진행한다.
+    /// 읽기는 `wait`만큼만 기다린다(0이면 기다리지 않는다).
     fn pump(&mut self, now: Instant, wait: Duration) -> Result<(), String> {
-        if self.has_complete_frame() {
-            self.process_frames(now)?;
-        } else {
-            let mut tmp = [0u8; 8192];
-            let r = self.read_tcp(&mut tmp, wait);
-            match r {
-                Ok(0) => return Err(self.error("서버가 TCP 연결을 닫았습니다")),
-                Ok(n) => {
-                    self.rx_buf.extend_from_slice(&tmp[..n]);
-                    self.process_frames(now)?;
+        match self.transport.read_packets(wait) {
+            Ok(packets) => {
+                for body in packets {
+                    self.process_packet(body, now)?;
                 }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted
-                    ) => {}
-                Err(e) => return Err(self.error(format!("TCP 읽기 오류: {e}"))),
             }
+            Err(e) if is_timeout(&e) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Err(self.error(e.to_string())),
+            Err(e) => return Err(self.error(format!("{} 읽기 오류: {e}", self.transport.label()))),
         }
+        let now = Instant::now();
         if self.server_sid.is_some() {
             self.flush_tls(now)?;
         }
         self.tick(now)
     }
 
-    /// TCP에서 한 번 읽는다. `wait`이 0이면 논블로킹으로 읽고, 아니면 `wait`(최소 1ms)까지만 기다린다.
-    fn read_tcp(&mut self, buf: &mut [u8], wait: Duration) -> std::io::Result<usize> {
-        if wait.is_zero() {
-            self.stream.set_nonblocking(true)?;
-            let result = self.stream.read(buf);
-            self.stream.set_nonblocking(false)?;
-            result
-        } else {
-            // Windows 소켓의 읽기 제한 시간은 밀리초 단위이고 0이면 무한 대기이므로 최소 1ms로 맞춘다.
-            self.stream.set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
-            self.stream.read(buf)
-        }
-    }
-
-    /// rx_buf 맨 앞에 완전한 TCP 프레임이 있는지.
-    fn has_complete_frame(&self) -> bool {
-        if self.rx_buf.len() < 2 {
-            return false;
-        }
-        let len = u16::from_be_bytes([self.rx_buf[0], self.rx_buf[1]]) as usize;
-        len > 0 && self.rx_buf.len() >= 2 + len
-    }
-
-    /// rx_buf에서 완전한 프레임을 꺼내 제어 패킷·데이터 패킷으로 나눠 처리한다.
-    fn process_frames(&mut self, now: Instant) -> Result<(), String> {
-        loop {
-            if self.rx_buf.len() < 2 {
-                break;
+    /// 패킷 본문 하나(TCP 길이 필드·UDP 데이터그램 경계를 뺀 것)를 제어 패킷·데이터 패킷으로 나눠 처리한다.
+    fn process_packet(&mut self, body: Vec<u8>, now: Instant) -> Result<(), String> {
+        let Some(&first) = body.first() else {
+            return Ok(());
+        };
+        let opcode = opcode_of(first);
+        if is_control_opcode(opcode) {
+            let pkt = match decode_control(&body) {
+                Ok(p) => p,
+                Err(e) => return Err(self.error(format!("제어 패킷 디코드 실패: {e}"))),
+            };
+            self.handle_control(pkt, now)?;
+        } else if is_data_opcode(opcode) {
+            if self.keys.is_none() {
+                return Ok(());
             }
-            let len = u16::from_be_bytes([self.rx_buf[0], self.rx_buf[1]]) as usize;
-            if len == 0 {
-                return Err(self.error("길이가 0인 TCP 프레임을 받았습니다"));
-            }
-            if self.rx_buf.len() < 2 + len {
-                break;
-            }
-            let body: Vec<u8> = self.rx_buf[2..2 + len].to_vec();
-            self.rx_buf.drain(..2 + len);
-            let opcode = opcode_of(body[0]);
-            if is_control_opcode(opcode) {
-                let pkt = match decode_control(&body) {
-                    Ok(p) => p,
-                    Err(e) => return Err(self.error(format!("제어 패킷 디코드 실패: {e}"))),
-                };
-                self.handle_control(pkt, now)?;
-            } else if is_data_opcode(opcode) {
-                if self.keys.is_none() {
-                    continue;
+            let dp = match decode_data(&body) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.data_decrypt_errors += 1;
+                    self.last_data_error = Some(e);
+                    return Ok(());
                 }
-                let dp = match decode_data(&body) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        self.data_decrypt_errors += 1;
-                        self.last_data_error = Some(e);
-                        continue;
+            };
+            let result = self.keys.as_mut().map(|dc| dc.decrypt(&dp));
+            match result {
+                Some(Ok(payload)) => {
+                    self.last_recv = now;
+                    if payload.as_slice() != PING_STRING {
+                        self.ip_queue.push_back(payload);
                     }
-                };
-                let result = self.keys.as_mut().map(|dc| dc.decrypt(&dp));
-                match result {
-                    Some(Ok(payload)) => {
-                        self.last_recv = now;
-                        if payload.as_slice() != PING_STRING {
-                            self.ip_queue.push_back(payload);
-                        }
-                    }
-                    Some(Err(e)) => {
-                        self.data_decrypt_errors += 1;
-                        self.last_data_error = Some(e);
-                    }
-                    None => {}
                 }
+                Some(Err(e)) => {
+                    self.data_decrypt_errors += 1;
+                    self.last_data_error = Some(e);
+                }
+                None => {}
             }
         }
         Ok(())
@@ -456,6 +445,7 @@ impl Session {
             }
         }
         self.last_recv = now;
+        self.control_rx += 1;
         if !pkt.acks.is_empty() && pkt.ack_session_id == Some(self.client_sid) {
             self.reliable.handle_ack(&pkt.acks);
         }
@@ -509,7 +499,8 @@ impl Session {
         if !self.tls.is_handshaking() && !self.key_method_sent {
             let built = match self.key_source.as_ref() {
                 Some(ks) => {
-                    let options = keys::options_string(&self.cipher, &self.auth);
+                    let udp = self.transport.kind() == TransportKind::Udp;
+                    let options = keys::options_string_for(udp, &self.cipher, &self.auth);
                     let peer_info = keys::peer_info_string(&self.cipher);
                     keys::build_client_key_method2(ks, &options, &peer_info)
                 }
@@ -688,18 +679,13 @@ impl Session {
             Ok(b) => b,
             Err(e) => return Err(self.error(e)),
         };
-        let frame = match tcp_frame(&body) {
-            Ok(f) => f,
-            Err(e) => return Err(self.error(e)),
-        };
-        self.write_raw(&frame)
-    }
-
-    fn write_raw(&mut self, bytes: &[u8]) -> Result<(), String> {
-        let r = self.stream.write_all(bytes);
+        let r = self.transport.send(&body);
         match r {
-            Ok(()) => Ok(()),
-            Err(e) => Err(self.error(format!("TCP 쓰기 오류: {e}"))),
+            Ok(()) => {
+                self.control_tx += 1;
+                Ok(())
+            }
+            Err(e) => Err(self.error(e)),
         }
     }
 
@@ -717,14 +703,26 @@ impl Session {
             Ok(b) => b,
             Err(e) => return Err(self.error(e)),
         };
-        let frame = match tcp_frame(&body) {
-            Ok(f) => f,
-            Err(e) => return Err(self.error(e)),
-        };
-        self.write_raw(&frame)?;
-        self.last_send = now;
-        Ok(())
+        let r = self.transport.send(&body);
+        match r {
+            Ok(()) => {
+                self.last_send = now;
+                Ok(())
+            }
+            Err(e) => Err(self.error(e)),
+        }
     }
+}
+
+/// 데이터 채널 암호·인증 방식이 지원 범위인지 확인한다.
+fn validate_crypto(cfg: &OvpnLink) -> Result<(), String> {
+    if !cfg.cipher.eq_ignore_ascii_case("AES-128-CBC") {
+        return Err(format!("지원하지 않는 데이터 암호입니다: {} (AES-128-CBC만 지원)", cfg.cipher));
+    }
+    if !cfg.auth.eq_ignore_ascii_case("SHA1") {
+        return Err(format!("지원하지 않는 인증 방식입니다: {} (SHA1만 지원)", cfg.auth));
+    }
+    Ok(())
 }
 
 /// 쉼표로 토큰을 나누되 백슬래시로 이스케이프한 문자는 그대로 담는다.
@@ -1023,5 +1021,88 @@ mod tests {
         assert!(options.is_empty());
         assert!(!more);
         assert_eq!(parse_push_reply("PUSH_REPLY").raw, "PUSH_REPLY");
+    }
+
+    /// 테스트용: 픽스처 VPN Gate 설정의 CA·클라이언트 인증서·키를 꺼낸다.
+    fn fixture_certs() -> (String, String, String) {
+        use base64::Engine as _;
+        let csv = include_str!("../../tests/fixtures/vpngate_sample.csv");
+        let line = csv.lines().find(|l| l.starts_with("public-vpn-221,")).unwrap();
+        let b64 = line.rsplit(',').next().unwrap();
+        let text = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(b64.trim()).unwrap()).unwrap();
+        let block = |tag: &str| -> String {
+            let open = format!("<{tag}>");
+            let close = format!("</{tag}>");
+            let s = text.find(&open).unwrap() + open.len();
+            let e = text[s..].find(&close).unwrap() + s;
+            text[s..e].trim().to_string()
+        };
+        (block("ca"), block("cert"), block("key"))
+    }
+
+    #[test]
+    fn recv_ip_udp_respects_timeout_and_control_chunks_fit_udp_limit() {
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let transport = Transport::connect_udp(silent.local_addr().unwrap()).unwrap();
+        let (ca, cert, key) = fixture_certs();
+        let tls = TlsChannel::new(&ca, &cert, &key).unwrap();
+        let start = Instant::now();
+        let mut s = Session {
+            transport,
+            tls,
+            reliable: Reliable::new(),
+            client_sid: keys::random_session_id().unwrap(),
+            server_sid: None,
+            key_source: Some(ClientKeySource::generate().unwrap()),
+            key_method_sent: false,
+            server_key: None,
+            keys: None,
+            cipher: "AES-128-CBC".to_string(),
+            auth: "SHA1".to_string(),
+            tls_plain: Vec::new(),
+            tls_dirty: false,
+            ip_queue: VecDeque::new(),
+            push_options: Vec::new(),
+            push_expected_more: false,
+            push_reply: None,
+            last_push_request: None,
+            ping_interval: None,
+            ping_restart: None,
+            last_send: start,
+            last_recv: start,
+            data_decrypt_errors: 0,
+            last_data_error: None,
+            control_tx: 0,
+            control_rx: 0,
+            stage: "data",
+            last_error: None,
+        };
+        assert_eq!(s.recommended_mtu(), RECOMMENDED_MTU);
+        assert!(s.recommended_mtu() <= 1400);
+
+        // timeout 0은 기다리지 않는다.
+        let t0 = Instant::now();
+        assert!(s.recv_ip(Duration::ZERO).is_none());
+        assert!(t0.elapsed() < Duration::from_millis(120), "{:?}", t0.elapsed());
+        // 80ms 제한은 대략 그만큼만 기다린다(20ms 고정 대기 때문에 늘어나지 않는다).
+        let t1 = Instant::now();
+        assert!(s.recv_ip(Duration::from_millis(80)).is_none());
+        let waited = t1.elapsed();
+        assert!(waited >= Duration::from_millis(40), "waited={waited:?}");
+        assert!(waited < Duration::from_millis(500), "waited={waited:?}");
+        assert!(s.last_error().is_none(), "타임아웃은 오류가 아니다");
+
+        // UDP 제어 패킷 하나는 최대 ACK 4개를 실어도 1250바이트 이하이다.
+        let pkt = ControlPacket {
+            opcode: P_CONTROL_V1,
+            key_id: 0,
+            session_id: [1u8; 8],
+            acks: vec![1, 2, 3, 4],
+            ack_session_id: Some([2u8; 8]),
+            packet_id: Some(0),
+            payload: vec![0u8; MAX_CONTROL_PAYLOAD],
+        };
+        let body = encode_control(&pkt).unwrap();
+        assert!(body.len() <= 1250, "control body={}바이트", body.len());
     }
 }

@@ -123,10 +123,7 @@ impl TlsChannel {
                 Err(e) => return Err(format!("TLS 출력 쓰기 실패: {e}")),
             }
         }
-        if all.is_empty() {
-            return Ok(Vec::new());
-        }
-        Ok(all.chunks(max_chunk.max(16)).map(|c| c.to_vec()).collect())
+        Ok(split_outgoing_chunks(&all, max_chunk))
     }
 
     /// 제어 채널 평문(TLS 응용 데이터)을 보낸다.
@@ -151,6 +148,15 @@ impl TlsChannel {
         }
         Ok(out)
     }
+}
+
+/// TLS 출력 바이트를 제어 패킷 하나에 실을 수 있는 크기 이하 조각으로 나눈다.
+/// 큰 TLS 레코드(예: 서버 인증서 체인)도 여러 P_CONTROL_V1 패킷으로 나뉘어 UDP 데이터그램 크기 상한을 넘지 않는다.
+fn split_outgoing_chunks(all: &[u8], max_chunk: usize) -> Vec<Vec<u8>> {
+    if all.is_empty() {
+        return Vec::new();
+    }
+    all.chunks(max_chunk.max(16)).map(|c| c.to_vec()).collect()
 }
 
 /// 항상 같은 클라이언트 인증서·키를 내놓는 리졸버.
@@ -469,6 +475,19 @@ mod tests {
         assert_eq!(subject, "CN=server.example, O=Example Org");
         assert_eq!(issuer, subject);
         assert!(cert_names(&[0x30, 0x00]).is_none());
+    }
+
+    #[test]
+    fn large_tls_record_splits_into_bounded_control_chunks() {
+        // 5000바이트 TLS 레코드(서버 인증서 체인 등)가 1000바이트 조각 5개로 나뉜다.
+        let record: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        let chunks = split_outgoing_chunks(&record, 1000);
+        assert_eq!(chunks.len(), 5);
+        assert!(chunks.iter().all(|c| c.len() == 1000));
+        assert_eq!(chunks.concat(), record);
+        assert!(split_outgoing_chunks(&[], 1000).is_empty());
+        // 16바이트 밑으로는 자르지 않는다.
+        assert_eq!(split_outgoing_chunks(&[1, 2, 3], 1), vec![vec![1, 2, 3]]);
     }
 
     #[test]
