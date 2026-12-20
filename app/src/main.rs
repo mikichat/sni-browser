@@ -33,6 +33,8 @@ mod tabstrip;
 mod theme;
 mod tls;
 mod update;
+#[allow(dead_code)] // R22 통합에서 연결
+mod vpn;
 #[allow(dead_code)] // R22에서 연결
 mod vpngate;
 #[allow(dead_code)] // R22에서 연결
