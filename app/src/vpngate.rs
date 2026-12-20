@@ -1,11 +1,12 @@
 //! VPN Gate 공개 서버 목록을 받아 해석하고 TCP 응답시간을 병렬로 재는 모듈이다. collector의 기능을 옮겼다.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustls::pki_types::ServerName;
 use rustls::ClientConnection;
@@ -28,6 +29,10 @@ const IO_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_PORT: u16 = 1194;
 /// 캐시 파일 이름이다.
 const CACHE_FILE: &str = "vpngate.csv";
+/// 측정 캐시 파일 이름이다.
+const PROBE_CACHE_FILE: &str = "vpngate-probe.csv";
+/// 측정 캐시 항목의 최대 나이다. 목록 캐시와 같이 1시간이다.
+pub const PROBE_CACHE_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// OpenVPN 전송 방식이다. `tcp`와 `tcp-client`는 Tcp, `udp`는 Udp다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -420,6 +425,59 @@ pub fn save_cache(path: &Path, text: &str) -> io::Result<()> {
     fs::rename(&tmp, path)
 }
 
+/// 측정 캐시다. 키는 `ip:port`이고 값은 (평균 ms, 측정한 unix 초)다.
+pub type ProbeCache = HashMap<String, (f64, u64)>;
+
+/// 측정 캐시 파일 경로다(`<appdata>/vpngate-probe.csv`).
+pub fn probe_cache_path(appdata_dir: &Path) -> PathBuf {
+    appdata_dir.join(PROBE_CACHE_FILE)
+}
+
+/// 현재 시각을 unix 초로 돌려준다. 시계가 1970년 이전이면 0이다.
+pub fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// 측정 캐시 텍스트를 읽는다. 줄마다 `ip:port,평균ms,측정 unix 초`다.
+/// 깨진 줄과 `max_age`를 넘었거나 미래 시각인 항목은 버린다.
+pub fn parse_probe_cache(text: &str, now: u64, max_age: Duration) -> ProbeCache {
+    let max = max_age.as_secs();
+    text.lines()
+        .filter_map(|line| {
+            let mut cols = line.split(',');
+            let key = cols.next()?.trim();
+            let ms: f64 = cols.next()?.trim().parse().ok()?;
+            let at: u64 = cols.next()?.trim().parse().ok()?;
+            let fresh = now >= at && now - at <= max;
+            (!key.is_empty() && ms.is_finite() && fresh).then(|| (key.to_string(), (ms, at)))
+        })
+        .collect()
+}
+
+/// 측정 캐시를 줄 형식 텍스트로 만든다. 줄은 키 순서로 나온다.
+pub fn format_probe_cache(cache: &ProbeCache) -> String {
+    let mut keys: Vec<&String> = cache.keys().collect();
+    keys.sort();
+    keys.iter()
+        .map(|key| {
+            let (ms, at) = cache[*key];
+            format!("{key},{ms:.3},{at}\n")
+        })
+        .collect()
+}
+
+/// 측정 캐시 파일을 읽는다. 파일이 없거나 읽지 못하면 빈 캐시다.
+pub fn load_probe_cache(path: &Path, now: u64, max_age: Duration) -> ProbeCache {
+    fs::read_to_string(path)
+        .map(|text| parse_probe_cache(&text, now, max_age))
+        .unwrap_or_default()
+}
+
+/// 측정 캐시를 목록 캐시와 같은 방식(임시 파일 후 이름 바꾸기)으로 저장한다.
+pub fn save_probe_cache(path: &Path, cache: &ProbeCache) -> io::Result<()> {
+    save_cache(path, &format_probe_cache(cache))
+}
+
 /// 목록 전체를 TCP로 잰다. UDP 서버는 건너뛴다. 스레드는 `max_threads`개를 넘지 않게 나눠 돈다.
 /// 결과는 서버 순서(`idx`)대로 돌려준다. 한 번 연결할 때마다 `timeout`까지 기다린다.
 pub fn probe_all(servers: &[VpnServer], rounds: u32, timeout: Duration, max_threads: usize) -> Vec<Probe> {
@@ -713,6 +771,32 @@ mod tests {
         assert!(probes[0].avg_ms.is_some());
         assert_eq!((probes[1].ok, probes[1].rounds, probes[1].skipped), (0, 0, true));
         assert_eq!((probes[2].ok, probes[2].rounds, probes[2].avg_ms), (0, 3, None));
+    }
+
+    #[test]
+    fn probe_cache_keeps_fresh_entries_and_drops_expired_future_or_broken_lines() {
+        let text = "1.2.3.4:443,12.5,1000\n5.6.7.8:443,20.0,100\nbroken\n9.9.9.9:443,x,1000\n10.0.0.1:443,3.0,2000\n";
+        let cache = parse_probe_cache(text, 1060, Duration::from_secs(600));
+        assert_eq!(cache.len(), 1, "{cache:?}");
+        assert_eq!(cache.get("1.2.3.4:443"), Some(&(12.5, 1000)));
+    }
+
+    #[test]
+    fn probe_cache_roundtrips_through_a_file_and_expires_after_an_hour() {
+        let now = unix_now();
+        let dir = std::env::temp_dir().join(format!("vpngate-probe-test-{}-{now}", std::process::id()));
+        let path = probe_cache_path(&dir);
+        assert!(path.ends_with("vpngate-probe.csv"));
+        assert!(load_probe_cache(&path, now, PROBE_CACHE_MAX_AGE).is_empty(), "파일이 없으면 빈 캐시");
+
+        let mut cache = ProbeCache::new();
+        cache.insert("1.2.3.4:443".to_string(), (12.5, now));
+        cache.insert("5.6.7.8:1194".to_string(), (80.25, now - 60));
+        save_probe_cache(&path, &cache).unwrap();
+        assert!(!path.with_extension("csv.tmp").exists(), "임시 파일은 남지 않는다");
+        assert_eq!(load_probe_cache(&path, now, PROBE_CACHE_MAX_AGE), cache);
+        assert!(load_probe_cache(&path, now + 3700, PROBE_CACHE_MAX_AGE).is_empty(), "1시간이 지나면 버린다");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// 실제 VPN Gate 목록을 받아 파싱 개수를 본다. 망에 접속하므로 수동으로만 돌린다: cargo test -- --ignored vpngate

@@ -1,4 +1,4 @@
-// VPN 출구 1개와 3개 풀을 차례로 띄워, 동시 6개 평문 다운로드 시간과 www.google.com:443 연결 시간을 비교한다.
+// VPN 출구 풀을 차례로 띄워(1개 새 목록, 3개 새 목록, 3개 캐시), 첫 출구·목표 도달 시간과 동시 6개 평문 다운로드, www.google.com:443 연결 시간을 비교한다.
 //
 // 사용법: vpn_bench <list.csv 경로>
 //   목록은 www.vpngate.net을 직접 받지 않고 파일에서 읽는다(R21에서 직접 GET이 RST를 받았다).
@@ -81,8 +81,10 @@ impl Router for RoundRobin {
 
 /// 한 번의 측정 결과.
 struct Row {
+    label: &'static str,
     exits: usize,
     up: usize,
+    first_secs: Option<f64>,
     ready_secs: f64,
     downloads: Vec<String>,
     total_secs: f64,
@@ -99,18 +101,20 @@ fn main() {
         eprintln!("목록 파일을 읽지 못했습니다: {e}");
         std::process::exit(1);
     });
+    // 첫 실행은 캐시를 지우고 새 목록·새 측정으로 돈다. 두 번째 실행은 그 캐시를 그대로 쓴다.
     let mut rows = Vec::new();
-    for exits in [1usize, 3] {
-        match run(&text, exits) {
+    for (exits, label, cold) in [(1usize, "새 목록", true), (3, "새 목록", true), (3, "캐시", false)] {
+        match run(&text, exits, label, cold) {
             Ok(row) => rows.push(row),
-            Err(e) => println!("출구 {exits}개: 실패 — {e}"),
+            Err(e) => println!("출구 {exits}개({label}): 실패 — {e}"),
         }
     }
     println!();
     for row in &rows {
+        let first = row.first_secs.map_or("없음".to_string(), |s| format!("{s:.1}초"));
         println!(
-            "출구 {}개 요청 / {}개 연결 (준비 {:.1}초)",
-            row.exits, row.up, row.ready_secs
+            "출구 {}개 요청 [{}] / {}개 연결 (첫 출구 {first}, 목표 도달 {:.1}초)",
+            row.exits, row.label, row.up, row.ready_secs
         );
         for line in &row.downloads {
             println!("  다운로드: {line}");
@@ -127,21 +131,33 @@ fn main() {
     }
 }
 
-fn run(text: &str, exits: usize) -> Result<Row, String> {
+fn run(text: &str, exits: usize, label: &'static str, cold: bool) -> Result<Row, String> {
     let (log_tx, log_rx) = mpsc::channel::<String>();
     let owned = text.to_string();
+    let appdata_dir = std::env::temp_dir().join("sni-vpn-bench");
+    if cold {
+        let _ = std::fs::remove_dir_all(&appdata_dir);
+    }
     let opts = PoolOptions {
         exits,
         countries: Vec::new(),
-        appdata_dir: std::env::temp_dir().join(format!("sni-vpn-bench-{exits}-{}", std::process::id())),
+        appdata_dir,
         list_fetch: Box::new(move |_| Ok(owned.clone())),
     };
     let router = Arc::new(RoundRobin { next: AtomicUsize::new(0) });
     let pool = ExitPool::start(opts, router, log_tx);
 
     let started = Instant::now();
-    while pool.status().exits.len() < exits && started.elapsed() < READY_TIMEOUT {
-        thread::sleep(Duration::from_millis(500));
+    let mut first_secs = None;
+    loop {
+        let up = pool.status().exits.len();
+        if up >= 1 && first_secs.is_none() {
+            first_secs = Some(started.elapsed().as_secs_f64());
+        }
+        if up >= exits || started.elapsed() >= READY_TIMEOUT {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
     }
     let ready_secs = started.elapsed().as_secs_f64();
     let status = pool.status();
@@ -188,8 +204,10 @@ fn run(text: &str, exits: usize) -> Result<Row, String> {
     };
     pool.shutdown();
     Ok(Row {
+        label,
         exits,
         up: status.exits.len(),
+        first_secs,
         ready_secs,
         downloads,
         total_secs,

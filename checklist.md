@@ -373,3 +373,16 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 - [ ] AUTH_FAILED 서버 기억해 건너뛰기, 실서버 출구 교체 확인
 - [ ] 영상 재생 처리량 비교(출구 1개 대 3개), 손실 시 netstack 처리량
 - [ ] README·CHANGELOG·app/CLAUDE.md VPN 모드 문서, 0.13.0
+
+## 라운드 23 — 출구 풀 시작 대기·빠른 시작·실패 서버 기억 (r23-pool 워커)
+
+- [x] dial 시작 대기: 출구 0개이고 시작 중이면 첫 출구까지 Condvar로 timeout만큼 기다림, 시작 끝 0개면 즉시 실패 (`pool.rs` `wait_for_exit`)
+- [x] 빠른 시작: score 내림차순·같으면 ping 오름차순 상위 후보에 목표 + 2개 동시 연결 (`quick_order`, `fill(SPARE_ATTEMPTS)`)
+- [x] 전체 측정 백그라운드화: `measure_and_rank`가 교체 후보 순위만 바꿈, 결과는 `vpngate-probe.csv`에 1시간 캐시 (`vpngate.rs` `load_probe_cache`·`save_probe_cache`)
+- [x] 실패 서버 기억: 연결 실패(AUTH_FAILED·핸드셰이크·TCP 시간 초과·거부)를 `ip:port`로 30분 제외, 풀 수명 동안만 (`FailMemory`)
+- [x] 실서버 교체 확인: `live_cut_exit_is_replaced_within_15s`(#[ignore]), 출구 TCP shutdown 뒤 4.2초에 다른 서버로 교체, 끊긴 출구 고정 해제
+- [x] 단위 테스트 추가 10개: 대기 2초 뒤 성공, 시작 끝 0개 즉시 실패, 대기 시간 초과, 실패 기억 만료, 빠른 시작 순서, 목표+2 시도와 여분 닫기, 측정 캐시 읽기·만료·파일 왕복, 측정 후 큐 재정렬
+- [x] 실측 (`vpn_bench`, 목록 `list.csv` 83개 중 TCP JP·KR): 새 목록 출구 1개 첫 출구 0.9초, 새 목록 3개 첫 출구 1.2초·목표 8.3초, 캐시 3개 첫 출구 1.1초·목표 1.4초 (R22: 새 목록 31초, 캐시 7초)
+- [x] 검증: `cargo build` 경고 0, `cargo test` 855 통과·0 실패·15 무시 (R22 기준 845)
+- [ ] 남은 문제: 출구 1개 다운로드 한 건이 읽기 시간 초과(87초, 0.11 MB/s)로 끝남. 원인은 보지 않음. 3개 다운로드는 0.94 MB/s(새 목록)·0.45 MB/s(캐시)
+- [ ] 남은 문제: 빠른 시작으로 뽑힌 서버 중 AUTH_FAILED가 여럿 나와 목표 3개 도달이 KR 서버까지 기다림(8.3초). 실패가 많은 목록에서 목표 도달 시간이 늘어남
