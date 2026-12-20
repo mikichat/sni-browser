@@ -476,6 +476,19 @@ fn background_closed_log(host: &str) -> String {
     format!("뒤에서 연 팝업 닫음: {host}")
 }
 
+/// "차단 도메인" 입력칸의 값을 차단 규칙으로 바꾼다. 주소를 붙여 넣으면 그 호스트의 등록 도메인(예: `www.example.co.kr` → `example.co.kr`)을,
+/// 도메인만 쓰면 쓴 그대로를 돌려준다. 비어 있으면 None이다. 형식 검사는 proxy가 한다.
+fn block_input_domain(input: &str) -> Option<String> {
+    let text = input.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if text.contains("://") {
+        return url_host(text).map(|host| dns::registrable_domain(&host));
+    }
+    Some(text.to_string())
+}
+
 /// '이 도메인 차단' 결과를 기록 패널에 남기는 줄.
 fn block_domain_log(host: &str, result: &Result<(), String>) -> String {
     match result {
@@ -1624,6 +1637,12 @@ struct App {
     blocked_list_open: bool,
     more_history_open: bool,
     more_downloads_open: bool,
+    // ⋯ 메뉴의 "차단 도메인" 하위 목록이 펼쳐졌는지.
+    more_blocklist_open: bool,
+    // "차단 도메인" 추가 입력칸 내용.
+    block_input: String,
+    // 사용자 차단 목록(blocklist.txt) 도메인. 하위 목록을 펼치거나 추가·삭제할 때 다시 읽는다.
+    user_block_domains: Vec<String>,
     more_search_open: bool,
     // 마지막 프레임에 그린 버튼·주소창 위치. 오버레이를 이 아래에 붙이고 바깥 클릭을 판정한다.
     chip_rect: egui::Rect,
@@ -1837,6 +1856,9 @@ impl App {
             blocked_list_open: false,
             more_history_open: false,
             more_downloads_open: false,
+            more_blocklist_open: false,
+            block_input: String::new(),
+            user_block_domains: proxy::list_user_block_domains(),
             more_search_open: false,
             chip_rect: egui::Rect::NOTHING,
             omnibox_rect: egui::Rect::NOTHING,
@@ -2973,6 +2995,7 @@ impl App {
         self.blocked_list_open = false;
         self.more_history_open = false;
         self.more_downloads_open = false;
+        self.more_blocklist_open = false;
         self.more_search_open = false;
     }
 
@@ -3815,6 +3838,8 @@ impl App {
                         .inner_margin(egui::Margin::same(11.0))
                         .show(ui, |ui| {
                             ui.set_width(PANEL_W - 22.0);
+                            // Area가 이전 프레임 크기를 최대 높이로 넘겨 스크롤 영역이 커지지 못하므로 최대 높이를 다시 연다.
+                            ui.set_max_height(max_h);
                             overlay_scroll_area(max_h).show(ui, |ui| self.bypass_panel_ui(ui));
                         });
                 });
@@ -3831,6 +3856,8 @@ impl App {
                         .inner_margin(egui::Margin::same(6.0))
                         .show(ui, |ui| {
                             ui.set_width(MENU_W - 14.0);
+                            // Area가 이전 프레임 크기를 최대 높이로 넘겨 스크롤 영역이 커지지 못하므로 최대 높이를 다시 연다.
+                            ui.set_max_height(max_h);
                             overlay_scroll_area(max_h).show(ui, |ui| self.more_menu_ui(ui));
                         });
                 });
@@ -3847,6 +3874,8 @@ impl App {
                         .inner_margin(egui::Margin::same(11.0))
                         .show(ui, |ui| {
                             ui.set_width(BOOKMARKS_W - 22.0);
+                            // Area가 이전 프레임 크기를 최대 높이로 넘겨 스크롤 영역이 커지지 못하므로 최대 높이를 다시 연다.
+                            ui.set_max_height(max_h);
                             overlay_scroll_area(max_h).show(ui, |ui| self.bookmarks_panel_ui(ui));
                         });
                 });
@@ -4008,6 +4037,7 @@ impl App {
         let mut toggle_blocked_list = false;
         let mut open_blocked: Option<String> = None;
         let mut block_host: Option<String> = None;
+        let mut block_this_site = false;
 
         ui.horizontal(|ui| {
             let title = host.clone().unwrap_or_else(|| "페이지 없음".to_string());
@@ -4218,6 +4248,14 @@ impl App {
         if has_rule && ui.button("이 사이트 설정 지우기").clicked() {
             clear_rule = true;
         }
+        if let Some(domain) = &domain {
+            if menu_row(ui, "이 사이트 차단", Some(domain))
+                .on_hover_text("차단 도메인 목록에 넣고 이전 페이지로 돌아갑니다. ⋯ 메뉴의 차단 도메인에서 풀 수 있습니다")
+                .clicked()
+            {
+                block_this_site = true;
+            }
+        }
 
         if toggle_log {
             self.toggle_log_panel();
@@ -4266,6 +4304,15 @@ impl App {
         }
         if let Some(h) = block_host {
             self.block_domain(&h);
+        }
+        if block_this_site {
+            if let Some(domain) = &domain {
+                let domain = domain.clone();
+                self.block_domain(&domain);
+                self.user_block_domains = proxy::list_user_block_domains();
+                self.web_cmd(|v| v.go_back());
+                self.close_overlays();
+            }
         }
         if clear_rule {
             if let Some(domain) = &domain {
@@ -4344,6 +4391,11 @@ impl App {
         let percent = (self.zoom * 100.0).round() as u32;
         let history_open = self.more_history_open;
         let downloads_open = self.more_downloads_open;
+        let blocklist_open = self.more_blocklist_open;
+        let block_domains = self.user_block_domains.clone();
+        let mut toggle_blocklist = false;
+        let mut add_block = false;
+        let mut remove_block: Option<String> = None;
         let search_open = self.more_search_open;
         let history_rows: Vec<(String, String)> = self
             .history
@@ -4470,6 +4522,38 @@ impl App {
                 }
             }
         }
+        let block_count = block_domains.len().to_string();
+        if menu_row(ui, "차단 도메인", Some(&block_count))
+            .on_hover_text("이 목록의 도메인과 하위 도메인으로는 연결하지 않습니다")
+            .clicked()
+        {
+            toggle_blocklist = true;
+        }
+        if blocklist_open {
+            ui.horizontal(|ui| {
+                ui.add_space(14.0);
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.block_input)
+                        .hint_text("도메인 또는 주소 붙여넣기")
+                        .desired_width(ui.available_width() - 56.0),
+                );
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.button("추가").clicked() || enter {
+                    add_block = true;
+                }
+            });
+            if block_domains.is_empty() {
+                menu_empty_row(ui, "차단한 도메인이 없습니다");
+            }
+            for domain in &block_domains {
+                if menu_sub_row(ui, domain, Some("삭제"), false)
+                    .on_hover_text("누르면 차단 목록에서 뺍니다")
+                    .clicked()
+                {
+                    remove_block = Some(domain.clone());
+                }
+            }
+        }
         if menu_row(ui, "페이지에서 찾기", Some("Ctrl+F")).clicked() {
             open_find = true;
         }
@@ -4507,7 +4591,30 @@ impl App {
             check_update = true;
         }
 
-        if let Some(path) = install_update {
+        if toggle_blocklist {
+            self.more_blocklist_open = !self.more_blocklist_open;
+            if self.more_blocklist_open {
+                self.user_block_domains = proxy::list_user_block_domains();
+            }
+        } else if add_block {
+            match block_input_domain(&self.block_input) {
+                Some(domain) => {
+                    let result = proxy::add_user_block_domain(&domain);
+                    if result.is_ok() {
+                        self.block_input.clear();
+                    }
+                    self.push_log(block_domain_log(&domain, &result));
+                    self.user_block_domains = proxy::list_user_block_domains();
+                }
+                None => self.push_log("도메인 차단 추가 실패: 주소에서 호스트를 찾지 못했습니다".to_string()),
+            }
+        } else if let Some(domain) = remove_block {
+            match proxy::remove_user_block_domain(&domain) {
+                Ok(()) => self.push_log(format!("도메인 차단 해제: {domain}")),
+                Err(e) => self.push_log(format!("도메인 차단 해제 실패: {domain}: {e}")),
+            }
+            self.user_block_domains = proxy::list_user_block_domains();
+        } else if let Some(path) = install_update {
             let ctx = ui.ctx().clone();
             self.install_update(&ctx, &path);
         } else if let Some(url) = open_update {
@@ -5489,6 +5596,17 @@ mod tests {
             parse_settings("{\"search_engine\": \"wat\"}").search_engine,
             SearchEngine::Google
         );
+    }
+
+    #[test]
+    fn block_input_domain_accepts_domain_or_url() {
+        assert_eq!(block_input_domain("  ads.example.org "), Some("ads.example.org".to_string()));
+        assert_eq!(
+            block_input_domain("https://ko.example.io/room?x=1&y=2"),
+            Some("example.io".to_string())
+        );
+        assert_eq!(block_input_domain("   "), None);
+        assert_eq!(block_input_domain("ftp://example.org/"), None);
     }
 
     #[test]

@@ -1071,6 +1071,71 @@ fn append_user_rule(path: &Path, host: &str) -> Result<(), String> {
     })
 }
 
+/// 사용자 차단 목록(`blocklist.txt`)의 도메인 규칙을 파일 순서대로 돌려준다. 파일이 없거나 읽지 못하면 빈 목록이다.
+pub fn list_user_block_domains() -> Vec<String> {
+    dns::user_blocklist_path()
+        .map(|path| user_rules_at(&path))
+        .unwrap_or_default()
+}
+
+/// `path` 파일의 규칙 목록. 같은 규칙이 여러 줄이면 한 번만 낸다.
+fn user_rules_at(path: &Path) -> Vec<String> {
+    let Ok(bytes) = fs::read(path) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for rule in dns::parse_rules(&dns::decode_text(&bytes)) {
+        if !out.contains(&rule) {
+            out.push(rule);
+        }
+    }
+    out
+}
+
+/// 사용자 차단 목록에서 도메인 규칙을 지우고, 프록시가 쓰는 목록을 바로 다시 읽는다.
+/// 그 규칙이 적힌 줄만 지우고 주석과 다른 줄은 그대로 둔다. 없는 도메인이면 파일을 건드리지 않고 `Ok`다.
+pub fn remove_user_block_domain(domain: &str) -> Result<(), String> {
+    let path = dns::user_blocklist_path()
+        .ok_or_else(|| "APPDATA가 없어 사용자 차단 목록을 쓸 수 없습니다".to_string())?;
+    remove_user_rule_at(&path, domain)
+}
+
+/// `path` 파일에서 규칙을 지운 뒤 활성 차단 목록을 다시 읽는다. 테스트가 임시 파일로 쓸 수 있게 따로 뺐다.
+fn remove_user_rule_at(path: &Path, domain: &str) -> Result<(), String> {
+    let rule = normalize_user_domain(domain)?;
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("차단 목록을 읽지 못했습니다: {e}")),
+    };
+    let text = dns::decode_text(&bytes);
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|line| dns::parse_rules(line).first() != Some(&rule))
+        .collect();
+    if kept.len() == text.lines().count() {
+        return Ok(());
+    }
+    let mut content = kept.join("\n");
+    if !content.is_empty() {
+        content.push('\n');
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    fs::write(&tmp, content.as_bytes())
+        .map_err(|e| format!("차단 목록 임시 파일에 쓰지 못했습니다: {e}"))?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("차단 목록을 바꿔 쓰지 못했습니다: {e}")
+    })?;
+    let active = ACTIVE_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(blocks) = active {
+        blocks.reload(Instant::now());
+    }
+    Ok(())
+}
+
 /// 사용자 입력을 목록 규칙으로 바꾼다. 소문자로 맞추고 앞뒤 공백과 점을 뗀다.
 /// 빈 값이거나 가운데 공백·제어 문자, 또는 `/ \ : # ? @ *`가 있으면 거부한다. `:`·`/`는 포트나 주소 형식이고, `#`은 목록의 주석 시작이라 파일 형식을 깨뜨린다.
 fn normalize_user_domain(host: &str) -> Result<String, String> {
@@ -1888,6 +1953,26 @@ mod tests {
         for bad in ["", "   ", ".", "a b.com", "a.com/x", "https://a.com", "a.com:443", "a.com#메모", "*.a.com", "a.com?x"] {
             assert!(normalize_user_domain(bad).is_err(), "{bad:?}가 통과했다");
         }
+    }
+
+    #[test]
+    fn remove_user_rule_keeps_comments_and_other_rules() {
+        let (dir, file) = temp_user_file("remove");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "# 내 목록\nads.example.org\n.Track.Example.NET. # 메모\nads.example.org\n").unwrap();
+        assert_eq!(user_rules_at(&file), vec!["ads.example.org", "track.example.net"]);
+        remove_user_rule_at(&file, "track.example.net").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "# 내 목록\nads.example.org\nads.example.org\n");
+        remove_user_rule_at(&file, "ADS.example.org").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "# 내 목록\n");
+        assert!(user_rules_at(&file).is_empty());
+        // 없는 규칙과 없는 파일은 그대로 성공한다.
+        remove_user_rule_at(&file, "none.example.org").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "# 내 목록\n");
+        let _ = fs::remove_dir_all(&dir);
+        remove_user_rule_at(&file, "ads.example.org").unwrap();
+        assert!(!file.exists());
+        assert!(user_rules_at(&file).is_empty());
     }
 
     #[test]
