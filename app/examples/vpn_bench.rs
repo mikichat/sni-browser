@@ -1,6 +1,7 @@
 // VPN 출구 1개와 3개 풀을 차례로 띄워, 동시 6개 평문 다운로드 시간과 www.google.com:443 연결 시간을 비교한다.
 //
-// 사용법: vpn_bench <list.csv 경로>
+// 사용법: vpn_bench <list.csv 경로> [--grid]
+//   --grid를 주면 출구 1·2·3·4개 × 동시 연결 1·6·12개 격자와 직접 연결 기준값을 재고 마크다운 표를 낸다(run_grid).
 //   목록은 www.vpngate.net을 직접 받지 않고 파일에서 읽는다(R21에서 직접 GET이 RST를 받았다).
 //   연결은 라운드로빈으로 출구에 나눠 보낸다. 출구가 여럿일 때 동시 연결이 고르게 나가게 하려는 측정용 라우터다.
 
@@ -92,13 +93,17 @@ struct Row {
 
 fn main() {
     let Some(list_path) = std::env::args().nth(1) else {
-        eprintln!("사용법: vpn_bench <list.csv 경로>");
+        eprintln!("사용법: vpn_bench <list.csv 경로> [--grid]");
         std::process::exit(2);
     };
     let text = std::fs::read_to_string(&list_path).unwrap_or_else(|e| {
         eprintln!("목록 파일을 읽지 못했습니다: {e}");
         std::process::exit(1);
     });
+    if std::env::args().nth(2).as_deref() == Some("--grid") {
+        run_grid(&text);
+        return;
+    }
     let mut rows = Vec::new();
     for exits in [1usize, 3] {
         match run(&text, exits) {
@@ -222,4 +227,125 @@ fn download(pool: &ExitPool) -> Result<Download, String> {
         .unwrap_or("")
         .to_string();
     Ok(Download { exit, status, bytes: body.len() })
+}
+
+/// 격자 행은 출구 수, 열은 동시 연결 수다. 셀마다 같은 조건을 `GRID_REPS`번 재고 중앙값을 쓴다.
+const GRID_EXITS: [usize; 4] = [1, 2, 3, 4];
+const GRID_CONNS: [usize; 3] = [1, 6, 12];
+const GRID_REPS: usize = 3;
+
+/// 격자 한 셀의 반복별 처리량(MB/s)과 실패 연결 수.
+struct GridCell {
+    runs: Vec<f64>,
+    failed: usize,
+}
+
+impl GridCell {
+    /// 반복 수가 홀수(3회)라서 정렬 뒤 가운데 값이 곧 중앙값이다.
+    fn median(&self) -> Option<f64> {
+        let mut runs = self.runs.clone();
+        runs.sort_by(|a, b| a.total_cmp(b));
+        runs.get(runs.len() / 2).copied()
+    }
+
+    fn label(&self) -> String {
+        match self.median() {
+            Some(mbps) if self.failed == 0 => format!("{mbps:.2}"),
+            Some(mbps) => format!("{mbps:.2} (실패 {})", self.failed),
+            None => "-".to_string(),
+        }
+    }
+}
+
+/// `conns`개 동시 다운로드 한 번의 처리량(MB/s)과 실패 연결 수. 성공한 연결의 바이트 합을 전체 벽시계 시간으로 나눈다.
+fn timed_batch(conns: usize, get: &(dyn Fn() -> Result<usize, String> + Sync)) -> (f64, usize) {
+    let t0 = Instant::now();
+    let results: Vec<Result<usize, String>> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..conns).map(|_| scope.spawn(|| get())).collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err("스레드 패닉".to_string())))
+            .collect()
+    });
+    let secs = t0.elapsed().as_secs_f64();
+    let bytes: usize = results.iter().filter_map(|r| r.as_ref().ok()).sum();
+    let failed = results.iter().filter(|r| r.is_err()).count();
+    (bytes as f64 / 1_000_000.0 / secs.max(f64::EPSILON), failed)
+}
+
+/// 같은 조건을 `GRID_REPS`번 재서 셀을 만든다. 반복별 값은 표준 오류 출력에 남긴다.
+fn measure_cell(label: &str, conns: usize, get: &(dyn Fn() -> Result<usize, String> + Sync)) -> GridCell {
+    let mut cell = GridCell { runs: Vec::new(), failed: 0 };
+    for rep in 1..=GRID_REPS {
+        let (mbps, failed) = timed_batch(conns, get);
+        eprintln!("  [{label}] 동시 {conns} 반복 {rep}: {mbps:.2} MB/s (실패 {failed})");
+        cell.runs.push(mbps);
+        cell.failed += failed;
+    }
+    cell
+}
+
+/// VPN 없이 같은 요청을 직접 보낸다(기준값). 이름 풀이는 시스템 DNS를 쓴다.
+fn direct_download() -> Result<usize, String> {
+    let mut stream =
+        std::net::TcpStream::connect((DOWNLOAD_HOST, 80)).map_err(|e| format!("직접 연결 실패: {e}"))?;
+    stream
+        .set_read_timeout(Some(IO_TIMEOUT))
+        .map_err(|e| format!("직접 시간 제한 설정 실패: {e}"))?;
+    stream
+        .write_all(DOWNLOAD_REQUEST.as_bytes())
+        .map_err(|e| format!("직접 요청 전송 실패: {e}"))?;
+    let mut body = Vec::new();
+    stream
+        .read_to_end(&mut body)
+        .map_err(|e| format!("직접 응답 읽기 실패 ({} 바이트 뒤): {e}", body.len()))?;
+    Ok(body.len())
+}
+
+/// 격자 측정 전체를 돌리고 마크다운 표를 표준 출력에 낸다. 출구 수마다 풀을 한 번 띄워 그 풀에서 모든 동시 수를 잰다.
+fn run_grid(text: &str) {
+    let mut table = String::new();
+    table.push_str("| 구성 | 동시 1 | 동시 6 | 동시 12 |\n");
+    table.push_str("|---|---|---|---|\n");
+
+    let direct: Vec<String> = GRID_CONNS
+        .iter()
+        .map(|&conns| measure_cell("직접", conns, &|| direct_download()).label())
+        .collect();
+    table.push_str(&format!("| 직접 연결 (VPN 없음) | {} |\n", direct.join(" | ")));
+
+    for exits in GRID_EXITS {
+        let (log_tx, _log_rx) = mpsc::channel::<String>();
+        let owned = text.to_string();
+        let opts = PoolOptions {
+            exits,
+            countries: Vec::new(),
+            appdata_dir: std::env::temp_dir().join(format!("sni-vpn-grid-{exits}-{}", std::process::id())),
+            list_fetch: Box::new(move |_| Ok(owned.clone())),
+        };
+        let router = Arc::new(RoundRobin { next: AtomicUsize::new(0) });
+        let pool = ExitPool::start(opts, router, log_tx);
+        let started = Instant::now();
+        while pool.status().exits.len() < exits && started.elapsed() < READY_TIMEOUT {
+            thread::sleep(Duration::from_millis(500));
+        }
+        let up = pool.status().exits.len();
+        if up == 0 {
+            table.push_str(&format!("| 출구 {exits}개 요청 / 0개 연결 | 실패 | 실패 | 실패 |\n"));
+            pool.shutdown();
+            continue;
+        }
+        let cells: Vec<String> = GRID_CONNS
+            .iter()
+            .map(|&conns| {
+                measure_cell(&format!("출구 {exits}"), conns, &|| download(&pool).map(|d| d.bytes)).label()
+            })
+            .collect();
+        table.push_str(&format!("| 출구 {exits}개 요청 / {up}개 연결 | {} |\n", cells.join(" | ")));
+        pool.shutdown();
+    }
+
+    println!("# 측정 격자 (처리량 MB/s, 셀마다 {GRID_REPS}회 중앙값, 다운로드 2MB)");
+    println!();
+    print!("{table}");
 }
