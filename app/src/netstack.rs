@@ -333,6 +333,8 @@ struct StreamState {
     shutdown_read: bool,
     dropped: bool,
     read_timeout: Option<Duration>,
+    /// 이 연결을 가리키는 살아 있는 `NetTcpStream` 핸들 수. 0이 되어야 연결을 닫는다.
+    handles: usize,
 }
 
 struct StreamShared {
@@ -356,6 +358,7 @@ impl StreamShared {
                 shutdown_read: false,
                 dropped: false,
                 read_timeout: None,
+                handles: 1,
             }),
             condvar: Condvar::new(),
         }
@@ -615,6 +618,18 @@ impl NetTcpStream {
     pub fn read_timeout(&self) -> io::Result<Option<Duration>> {
         Ok(self.shared.lock().read_timeout)
     }
+
+    /// 같은 연결을 가리키는 두 번째 핸들을 만든다. 모든 핸들이 버려져야 스택이 연결을 닫는다.
+    pub fn try_clone(&self) -> io::Result<NetTcpStream> {
+        let mut st = self.shared.lock();
+        if st.dropped {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "연결이 이미 닫혔습니다"));
+        }
+        st.handles += 1;
+        Ok(NetTcpStream {
+            shared: Arc::clone(&self.shared),
+        })
+    }
 }
 
 impl Read for NetTcpStream {
@@ -693,6 +708,10 @@ impl Write for NetTcpStream {
 impl Drop for NetTcpStream {
     fn drop(&mut self) {
         let mut st = self.shared.lock();
+        st.handles = st.handles.saturating_sub(1);
+        if st.handles > 0 {
+            return;
+        }
         st.dropped = true;
         st.tx_closed = true;
         st.rx.clear();
@@ -1632,6 +1651,29 @@ mod tests {
         let mut rest = Vec::new();
         stream.read_to_end(&mut rest).unwrap();
         assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn try_clone_keeps_connection_until_last_handle_drops() {
+        let (client_tunnel, server_tunnel) = MemoryTunnel::pair();
+        let _server = spawn_server(ServerMode::Echo, server_tunnel, DEFAULT_MTU, DEFAULT_BUFFER_SIZE);
+        let stack = client_stack(client_tunnel);
+        let first = stack
+            .connect(addr(SERVER_IP, ECHO_PORT), CONNECT_TIMEOUT)
+            .expect("연결");
+        first.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        let mut second = first.try_clone().expect("두 번째 핸들");
+        drop(first);
+        assert!(stack.stats().open_sockets >= 1, "첫 핸들이 버려져도 연결은 살아 있어야 한다");
+        second.write_all(b"still open").unwrap();
+        let mut buf = [0u8; 10];
+        second.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"still open");
+        drop(second);
+        assert!(
+            wait_until(|| stack.stats().open_sockets == 0, IO_TIMEOUT),
+            "모든 핸들이 버려지면 소켓이 닫혀야 한다"
+        );
     }
 
     #[test]
