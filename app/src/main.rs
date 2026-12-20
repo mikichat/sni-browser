@@ -37,6 +37,8 @@ mod update;
 mod vpngate;
 #[allow(dead_code)] // R22에서 연결
 mod vpn_api;
+#[allow(dead_code)] // R22 통합에서 연결
+mod vpn;
 mod webview;
 mod widgets;
 
