@@ -8,15 +8,18 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rustls::ClientConfig;
+use ring::rand::{SecureRandom, SystemRandom};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection};
 
 use crate::dns::{self, AdBlocklist, Source};
 use crate::strategy::{next_after_failure, Strategy, StrategyMemory};
-use crate::tls::{find_sub, first_flight_plan, split_plan};
+use crate::tls::{dechunk, find_sub, first_flight_plan, split_plan};
+use crate::vpn_api::{ExitId, VpnDialer, VpnStream};
 
 /// 요청 헤더의 최대 크기.
 const HEAD_LIMIT: usize = 16 * 1024;
@@ -40,6 +43,19 @@ const FIRST_RESPONSE_WAIT: Duration = Duration::from_secs(5);
 const STRATEGY_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 /// 전략 기억을 파일에 저장하는 최소 간격.
 const STRATEGY_SAVE_INTERVAL: Duration = Duration::from_secs(3);
+
+/// VPN 출구로 연결을 여는 제한 시간. `VpnDialer::dial`의 timeout 인자로 넘긴다.
+const VPN_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 직접 경로 표시 헤더 이름. `vpn_list_fetcher`가 붙이고, 프록시가 이 헤더를 받으면 VPN 대신 직접 연결하며 원격으로는 보내지 않는다.
+const DIRECT_HEADER: &str = "X-Sni-Direct";
+
+/// VPN 목록 요청의 소켓 제한 시간.
+const LIST_GET_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// VPN 목록 응답 상한. VPN Gate 목록은 수백 KB 수준이라 8MiB면 넉넉하다.
+const LIST_MAX_BYTES: usize = 8 * 1024 * 1024;
+
 /// 프록시가 시작할 때 정하는 전략 기억 파일 경로. 테스트가 부르는 start_with_resolver에서는 None이라 실제 APPDATA를 건드리지 않는다.
 static STRATEGY_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// 마지막으로 전략 기억을 저장한 때. 여러 연결이 한꺼번에 보고해도 이 간격 안에는 한 번만 쓴다.
@@ -119,6 +135,11 @@ pub struct ProxyConfig {
     /// 켜져 있으면 내장 광고 차단 목록에 일치하는 호스트로 가는 연결을 업스트림에 잇지 않고 403으로 거부한다.
     /// 사용자가 직접 추가한 도메인(`blocklist.txt`)은 이 값과 상관없이 항상 거부한다.
     pub block_ads: AtomicBool,
+    /// 켜져 있으면 CONNECT와 평문 HTTP를 `vpn`의 출구로 연다. 이름 풀이·SNI 분할·TLS 레코드 분할·전략 기억은 건너뛴다.
+    /// 꺼져 있으면 지금 경로다.
+    pub vpn_mode: AtomicBool,
+    /// VPN 출구 풀. 아직 준비되지 않았으면 `None`이고, VPN 모드가 켜진 채 `None`이면 연결을 502로 끝낸다(직접 연결하지 않는다).
+    pub vpn: Mutex<Option<Arc<dyn VpnDialer>>>,
 }
 
 /// 127.0.0.1의 `port`(0이면 자동)에서 프록시를 시작한다. 실제 포트와 수락 스레드 핸들을 돌려준다.
@@ -302,6 +323,21 @@ impl Ctx<'_> {
             self.settings.block_ads.load(Ordering::Relaxed),
         )
     }
+
+    /// 지금 설정에서 새 연결이 나갈 길. VPN 모드가 꺼져 있으면 직접 연결이다.
+    fn route(&self) -> Route {
+        if !self.settings.vpn_mode.load(Ordering::Relaxed) {
+            return Route::Direct;
+        }
+        let dialer = self.settings.vpn.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Route::Vpn(dialer)
+    }
+}
+
+/// 연결 하나가 나갈 길. 직접 연결이거나 VPN 출구 풀이다. 출구 풀이 아직 없으면 `Vpn(None)`이고, 그 연결은 502로 끝난다.
+enum Route {
+    Direct,
+    Vpn(Option<Arc<dyn VpnDialer>>),
 }
 
 /// 연결 하나를 처리한다. CONNECT면 터널, 그 밖이면 평문 HTTP로 넘긴다.
@@ -321,10 +357,12 @@ fn handle_client(mut client: TcpStream, ctx: &Ctx) {
     else {
         return reply(&mut client, ctx, "400 Bad Request", "요청 줄 형식이 잘못되었습니다");
     };
+    // 직접 경로 표시가 맞으면 VPN 모드와 상관없이 직접 연결한다(목록 받기 전용).
+    let route = if direct_request(&head) { Route::Direct } else { ctx.route() };
     if method.eq_ignore_ascii_case("CONNECT") {
-        tunnel(client, target, rest, ctx);
+        tunnel(client, target, rest, ctx, route);
     } else {
-        forward_http(client, &head, rest, ctx);
+        forward_http(client, &head, rest, ctx, route);
     }
 }
 
@@ -359,12 +397,15 @@ fn probe_first_response(upstream: &mut TcpStream, client: &mut TcpStream) -> Pro
 /// CONNECT 터널: 주소 확인과 연결 → 200 응답 → 첫 TLS 레코드를 나눠 보냄 → 양방향 중계.
 /// 호스트별로 기억한 전략(없으면 체크박스 기본 전략)으로 보내고, 첫 서버 응답 전에 연결이 끊기거나
 /// 리셋되면 `next_after_failure`의 다음 전략으로 다시 시도하며 성공·실패를 기억에 보고한다.
-fn tunnel(mut client: TcpStream, target: &str, rest: Vec<u8>, ctx: &Ctx) {
+fn tunnel(mut client: TcpStream, target: &str, rest: Vec<u8>, ctx: &Ctx, route: Route) {
     let Some((host, port)) = parse_authority(target) else {
         return reply(&mut client, ctx, "400 Bad Request", "CONNECT 대상은 host:port 형식이어야 합니다");
     };
     if ctx.ad_blocked(host) {
         return deny(&mut client, ctx, host);
+    }
+    if let Route::Vpn(dialer) = route {
+        return tunnel_vpn(client, host, port, rest, dialer, ctx);
     }
     let (mut upstream, mut addr, mut src) = match open_upstream(host, port, ctx) {
         Ok(v) => v,
@@ -470,8 +511,57 @@ fn tunnel(mut client: TcpStream, target: &str, rest: Vec<u8>, ctx: &Ctx) {
     relay_and_log(client, upstream, ctx);
 }
 
+/// VPN 출구 경로의 CONNECT. 출구로 `host:port`를 연 뒤 200을 보내고, 클라이언트 바이트를 그대로 중계한다.
+/// 이름 풀이, SNI·TLS 레코드 분할, 전략 기억은 쓰지 않는다. 출구가 없거나 연결에 실패하면 직접 연결하지 않고 502로 끝낸다.
+fn tunnel_vpn(
+    mut client: TcpStream,
+    host: &str,
+    port: u16,
+    rest: Vec<u8>,
+    dialer: Option<Arc<dyn VpnDialer>>,
+    ctx: &Ctx,
+) {
+    let (mut upstream, id) = match vpn_dial(dialer.as_deref(), host, port) {
+        Ok(v) => v,
+        Err(why) => return vpn_fail(&mut client, ctx, host, &why),
+    };
+    if client
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .is_err()
+    {
+        return ctx.fail("200 응답 전송 실패");
+    }
+    // 200 전에 받아 둔 바이트(클라이언트가 CONNECT 바로 뒤에 보낸 TLS 레코드)를 먼저 출구로 보낸다.
+    if !rest.is_empty() {
+        if let Err(e) = upstream.write_all(&rest) {
+            return ctx.fail(format!("VPN 출구 쓰기 실패: {e}"));
+        }
+        BYTES_UP.fetch_add(rest.len() as u64, Ordering::Relaxed);
+    }
+    ctx.say(format!("VPN 출구 {id}: {host}:{port}"));
+    relay_and_log(client, upstream, ctx);
+}
+
+/// VPN 출구로 `host:port`를 연다. 출구 풀이 없으면 `None`과 같은 사유 문구를 돌려준다.
+fn vpn_dial(
+    dialer: Option<&dyn VpnDialer>,
+    host: &str,
+    port: u16,
+) -> Result<(Box<dyn VpnStream>, ExitId), String> {
+    let Some(dialer) = dialer else {
+        return Err("출구가 아직 준비되지 않음".into());
+    };
+    dialer.dial(host, port, VPN_DIAL_TIMEOUT).map_err(|e| e.to_string())
+}
+
+/// VPN 출구 연결 실패를 기록하고 502로 답한다. 실패해도 직접 연결로 넘어가지 않는다.
+fn vpn_fail(client: &mut TcpStream, ctx: &Ctx, host: &str, why: &str) {
+    ctx.fail(format!("VPN 연결 실패: {host} {why}"));
+    write_status(client, "502 Bad Gateway", &format!("VPN 출구 연결 실패: {why}"));
+}
+
 /// 평문 HTTP: absolute-form 요청을 origin-form으로 바꿔 업스트림에 보내고 중계한다.
-fn forward_http(mut client: TcpStream, head: &[u8], rest: Vec<u8>, ctx: &Ctx) {
+fn forward_http(mut client: TcpStream, head: &[u8], rest: Vec<u8>, ctx: &Ctx, route: Route) {
     let (host, port, new_head) = match to_origin_form(head) {
         Ok(v) => v,
         Err(e) => return reply(&mut client, ctx, "400 Bad Request", &e),
@@ -479,24 +569,55 @@ fn forward_http(mut client: TcpStream, head: &[u8], rest: Vec<u8>, ctx: &Ctx) {
     if ctx.ad_blocked(&host) {
         return deny(&mut client, ctx, &host);
     }
-    let (mut upstream, addr, src) = match open_upstream(&host, port, ctx) {
-        Ok(v) => v,
-        Err((_, e)) => return reply(&mut client, ctx, "502 Bad Gateway", &e),
-    };
-    if let Err(e) = upstream.write_all(&new_head) {
-        return reply(&mut client, ctx, "502 Bad Gateway", &format!("요청 전송 실패: {e}"));
+    match route {
+        Route::Vpn(dialer) => {
+            let (mut upstream, id) = match vpn_dial(dialer.as_deref(), &host, port) {
+                Ok(v) => v,
+                Err(why) => return vpn_fail(&mut client, ctx, &host, &why),
+            };
+            if !send_plain_request(&mut client, ctx, &mut upstream, &new_head, &rest) {
+                return;
+            }
+            ctx.say(format!("VPN 출구 {id}: {host}:{port}"));
+            relay_and_log(client, upstream, ctx);
+        }
+        Route::Direct => {
+            let (mut upstream, addr, src) = match open_upstream(&host, port, ctx) {
+                Ok(v) => v,
+                Err((_, e)) => return reply(&mut client, ctx, "502 Bad Gateway", &e),
+            };
+            if !send_plain_request(&mut client, ctx, &mut upstream, &new_head, &rest) {
+                return;
+            }
+            ctx.say(format!(
+                "{host}:{port} → {} ({}), 평문 HTTP라 분할 안 함",
+                ip_label(addr.ip()),
+                src.label()
+            ));
+            relay_and_log(client, upstream, ctx);
+        }
     }
-    BYTES_UP.fetch_add(new_head.len() as u64, Ordering::Relaxed);
-    if let Err(e) = upstream.write_all(&rest) {
-        return reply(&mut client, ctx, "502 Bad Gateway", &format!("요청 전송 실패: {e}"));
+}
+
+/// 평문 HTTP 요청 머리와 그 뒤에 받은 바이트를 업스트림에 쓴다. 쓰기가 실패하면 502로 답하고 `false`를 돌려준다.
+fn send_plain_request(
+    client: &mut TcpStream,
+    ctx: &Ctx,
+    upstream: &mut impl Write,
+    head: &[u8],
+    rest: &[u8],
+) -> bool {
+    if let Err(e) = upstream.write_all(head) {
+        reply(client, ctx, "502 Bad Gateway", &format!("요청 전송 실패: {e}"));
+        return false;
+    }
+    BYTES_UP.fetch_add(head.len() as u64, Ordering::Relaxed);
+    if let Err(e) = upstream.write_all(rest) {
+        reply(client, ctx, "502 Bad Gateway", &format!("요청 전송 실패: {e}"));
+        return false;
     }
     BYTES_UP.fetch_add(rest.len() as u64, Ordering::Relaxed);
-    ctx.say(format!(
-        "{host}:{port} → {} ({}), 평문 HTTP라 분할 안 함",
-        ip_label(addr.ip()),
-        src.label()
-    ));
-    relay_and_log(client, upstream, ctx);
+    true
 }
 
 /// `host:port`를 나눈다. IPv6 호스트는 대괄호를 그대로 둔다. 포트가 없거나 잘못되면 `None`이다.
@@ -844,7 +965,7 @@ fn write_pieces<W: Write>(up: &mut W, bytes: &[u8], ranges: &[Range<usize>]) -> 
 }
 
 /// 평문 HTTP 요청 머리를 origin-form으로 바꾸고 (호스트, 포트, 새 머리)를 돌려준다.
-/// Proxy-Connection과 Connection 헤더는 지우고 `Connection: close`를 붙인다.
+/// Proxy-Connection과 Connection, 직접 경로 표시 헤더는 지우고 `Connection: close`를 붙인다.
 /// 한 소켓은 한 업스트림에만 묶이므로, 응답 뒤 연결을 닫게 해야 다음 요청이 엉뚱한 호스트로 가지 않는다.
 fn to_origin_form(head: &[u8]) -> Result<(String, u16, Vec<u8>), String> {
     let text = String::from_utf8_lossy(head);
@@ -882,7 +1003,10 @@ fn to_origin_form(head: &[u8]) -> Result<(String, u16, Vec<u8>), String> {
             break;
         }
         let name = line.split_once(':').map(|(n, _)| n.trim()).unwrap_or("");
-        if name.eq_ignore_ascii_case("proxy-connection") || name.eq_ignore_ascii_case("connection") {
+        if name.eq_ignore_ascii_case("proxy-connection")
+            || name.eq_ignore_ascii_case("connection")
+            || name.eq_ignore_ascii_case(DIRECT_HEADER)
+        {
             continue;
         }
         out.push_str(line);
@@ -892,11 +1016,73 @@ fn to_origin_form(head: &[u8]) -> Result<(String, u16, Vec<u8>), String> {
     Ok((host.to_string(), port, out.into_bytes()))
 }
 
-/// 두 소켓을 양방향으로 중계하고 두 방향이 모두 끝날 때까지 기다린다.
+/// 중계 한쪽 끝. 클라이언트 `TcpStream`과 VPN 스트림(`Box<dyn VpnStream>`)을 같은 `relay`로 돌린다.
+trait RelayEnd: Read + Write + Send + Sized {
+    /// 같은 연결을 가리키는 두 번째 핸들. 읽기 방향과 쓰기 방향 스레드가 하나씩 쥔다.
+    fn dup_end(&self) -> io::Result<Self>;
+    /// 다음 읽기에 줄 제한 시간.
+    fn set_read_wait(&self, dur: Duration) -> io::Result<()>;
+    /// 다음 쓰기에 줄 제한 시간. VPN 스트림 계약에는 쓰기 제한 시간이 없어서 아무것도 하지 않는다.
+    fn set_write_wait(&self, dur: Duration) -> io::Result<()>;
+    /// 쓰기 쪽만 닫는다. 상대에게 EOF를 전한다.
+    fn close_write(&self);
+    /// 읽기와 쓰기를 모두 닫는다.
+    fn close_both(&self);
+}
+
+impl RelayEnd for TcpStream {
+    fn dup_end(&self) -> io::Result<Self> {
+        self.try_clone()
+    }
+
+    fn set_read_wait(&self, dur: Duration) -> io::Result<()> {
+        self.set_read_timeout(Some(dur))
+    }
+
+    fn set_write_wait(&self, dur: Duration) -> io::Result<()> {
+        self.set_write_timeout(Some(dur))
+    }
+
+    fn close_write(&self) {
+        let _ = self.shutdown(Shutdown::Write);
+    }
+
+    fn close_both(&self) {
+        let _ = self.shutdown(Shutdown::Both);
+    }
+}
+
+impl RelayEnd for Box<dyn VpnStream> {
+    fn dup_end(&self) -> io::Result<Self> {
+        self.try_clone_box()
+    }
+
+    fn set_read_wait(&self, dur: Duration) -> io::Result<()> {
+        self.set_read_timeout(Some(dur))
+    }
+
+    fn set_write_wait(&self, _dur: Duration) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn close_write(&self) {
+        let _ = self.shutdown(Shutdown::Write);
+    }
+
+    fn close_both(&self) {
+        let _ = self.shutdown(Shutdown::Both);
+    }
+}
+
+/// 두 끝을 양방향으로 중계하고 두 방향이 모두 끝날 때까지 기다린다.
 /// 한쪽이 정상으로 끝나면 반대쪽 쓰기만 닫고, 오류가 나면 양쪽을 모두 닫는다. 처음 난 오류 하나를 돌려준다.
 /// 두 방향 모두 `idle` 동안 데이터가 없으면 `TimedOut` 오류로 양쪽을 닫는다.
-fn relay(mut client: TcpStream, mut upstream: TcpStream, idle: Duration) -> Option<io::Error> {
-    let (Ok(mut c_in), Ok(mut u_in)) = (client.try_clone(), upstream.try_clone()) else {
+fn relay<C: RelayEnd + 'static, U: RelayEnd + 'static>(
+    mut client: C,
+    mut upstream: U,
+    idle: Duration,
+) -> Option<io::Error> {
+    let (Ok(mut c_in), Ok(mut u_in)) = (client.dup_end(), upstream.dup_end()) else {
         kill(&client, &upstream);
         return Some(io::Error::new(ErrorKind::Other, "소켓 복제 실패"));
     };
@@ -958,18 +1144,18 @@ impl Activity {
 
 /// `from`에서 읽어 `to`에 쓴다. `from`이 정상으로 끝나면(EOF) `to`의 쓰기 쪽만 닫는다.
 /// 읽기는 두 방향의 마지막 데이터 시각 기준으로 남은 시간만큼만 기다린다. 다 지나면 `TimedOut` 오류다.
-fn pipe(from: &mut TcpStream, to: &mut TcpStream, act: &Activity, sent: &AtomicU64) -> io::Result<()> {
+fn pipe<R: RelayEnd, W: RelayEnd>(from: &mut R, to: &mut W, act: &Activity, sent: &AtomicU64) -> io::Result<()> {
     let mut buf = vec![0u8; RELAY_BUF];
-    to.set_write_timeout(Some(act.limit))?;
+    to.set_write_wait(act.limit)?;
     loop {
         let left = act.left();
         if left.is_zero() {
             return Err(io::Error::new(ErrorKind::TimedOut, "유휴 제한 시간 초과"));
         }
-        from.set_read_timeout(Some(left))?;
+        from.set_read_wait(left)?;
         match from.read(&mut buf) {
             Ok(0) => {
-                let _ = to.shutdown(Shutdown::Write);
+                to.close_write();
                 return Ok(());
             }
             Ok(n) => {
@@ -992,14 +1178,14 @@ fn record(slot: &Mutex<Option<io::Error>>, e: io::Error) {
     }
 }
 
-/// 두 소켓을 모두 닫는다. 같은 OS 소켓을 가리키는 복제본도 함께 끝난다.
-fn kill(a: &TcpStream, b: &TcpStream) {
-    let _ = a.shutdown(Shutdown::Both);
-    let _ = b.shutdown(Shutdown::Both);
+/// 두 끝을 모두 닫는다. 같은 연결을 가리키는 복제본도 함께 끝난다.
+fn kill<A: RelayEnd, B: RelayEnd>(a: &A, b: &B) {
+    a.close_both();
+    b.close_both();
 }
 
 /// 중계를 시작하고 끝까지 기다린다. 정상 종료는 기록하지 않고, 상대가 끊은 것이 아닌 오류만 남긴다.
-fn relay_and_log(client: TcpStream, upstream: TcpStream, ctx: &Ctx) {
+fn relay_and_log<U: RelayEnd + 'static>(client: TcpStream, upstream: U, ctx: &Ctx) {
     if let Some(e) = relay(client, upstream, IDLE_TIMEOUT) {
         if e.kind() == ErrorKind::TimedOut {
             // 정책에 따른 정리이므로 오류 수는 세지 않는다.
@@ -1149,6 +1335,167 @@ fn normalize_user_domain(host: &str) -> Result<String, String> {
     Ok(rule)
 }
 
+/// VPN 목록처럼 출구 풀이 직접 받아야 하는 주소를 가져오는 함수를 만든다. 주소를 받아 200 응답 본문을 돌려준다.
+/// 요청은 이 프록시(127.0.0.1:`port`)를 거치되 직접 경로 표시 헤더를 붙이므로, VPN 모드가 켜져 있어도 직접 연결(SNI 분할·DoH)로 나간다.
+///
+/// 보안 메모(`X-Sni-Direct`): 프록시는 127.0.0.1에만 열려 있어 다른 기기는 이 헤더를 보낼 수 없다.
+/// 같은 PC의 다른 프로세스는 헤더 없이도 프록시를 건너뛰고 직접 연결할 수 있으므로, 이 헤더는 새 권한을 주지 않는다.
+/// 웹 페이지는 CONNECT에 헤더를 붙일 수 없고, 평문 http 요청에 붙이려면 교차 출처 CORS 허용이 필요하다.
+/// 값은 프로세스마다 무작위 토큰이라 페이지가 알아낼 수 없다. 헤더는 원격으로 보내기 전에 프록시가 지운다.
+#[allow(dead_code)] // R22 통합에서 연결
+pub fn vpn_list_fetcher(port: u16) -> impl Fn(&str) -> Result<String, String> {
+    move |url: &str| direct_get(port, url)
+}
+
+/// 직접 경로 표시 헤더의 값. 프로세스가 처음 필요할 때 OS 난수로 128비트를 만들어 16진수로 쓴다.
+fn direct_token() -> &'static str {
+    static TOKEN: OnceLock<String> = OnceLock::new();
+    TOKEN.get_or_init(|| {
+        let mut bytes = [0u8; 16];
+        SystemRandom::new().fill(&mut bytes).expect("난수 생성 실패");
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    })
+}
+
+/// 요청 머리에 직접 경로 표시 헤더가 맞는 값으로 있는지 본다. 값이 다르면 표시가 없는 것과 같다.
+fn direct_request(head: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(head);
+    text.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case(DIRECT_HEADER) && value.trim() == direct_token()
+        })
+    })
+}
+
+/// 프록시를 거쳐 `url`(http 또는 https)을 GET해 200 응답 본문을 돌려준다.
+/// https는 CONNECT 뒤 rustls로 감싸고, http는 절대 주소 요청으로 보낸다. 두 경우 모두 직접 경로 표시를 붙인다.
+#[allow(dead_code)] // R22 통합에서 연결
+fn direct_get(port: u16, url: &str) -> Result<String, String> {
+    let (https, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+        (Some(rest), _) => (true, rest),
+        (None, Some(rest)) => (false, rest),
+        _ => return Err(format!("지원하지 않는 주소입니다: {url}")),
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(i) => rest.split_at(i),
+        None => (rest, "/"),
+    };
+    let default_port = if https { 443 } else { 80 };
+    let (host, target_port) = parse_authority(authority).unwrap_or((authority, default_port));
+    let proxy = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut sock = TcpStream::connect_timeout(&proxy, LIST_GET_TIMEOUT)
+        .map_err(|e| format!("프록시 연결 실패: {e}"))?;
+    sock.set_read_timeout(Some(LIST_GET_TIMEOUT))
+        .map_err(|e| format!("소켓 설정 실패: {e}"))?;
+    sock.set_write_timeout(Some(LIST_GET_TIMEOUT))
+        .map_err(|e| format!("소켓 설정 실패: {e}"))?;
+    let token = direct_token();
+    let raw = if https {
+        sock.write_all(
+            format!(
+                "CONNECT {host}:{target_port} HTTP/1.1\r\nHost: {host}:{target_port}\r\n{DIRECT_HEADER}: {token}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .map_err(|e| format!("CONNECT 전송 실패: {e}"))?;
+        let reply = read_reply_head(&mut sock)?;
+        if !reply.starts_with("HTTP/1.1 200") && !reply.starts_with("HTTP/1.0 200") {
+            return Err(format!("프록시 터널 거부: {}", reply.lines().next().unwrap_or("")));
+        }
+        let name = ServerName::try_from(host.to_string()).map_err(|e| format!("호스트 이름 오류: {e}"))?;
+        let conn = ClientConnection::new(crate::tls::build_config(), name)
+            .map_err(|e| format!("TLS 준비 실패: {e}"))?;
+        let mut tls = rustls::StreamOwned::new(conn, sock);
+        tls.write_all(
+            format!(
+                "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: unicorn-https-browser\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .map_err(|e| format!("요청 전송 실패: {e}"))?;
+        read_until_close(&mut tls)?
+    } else {
+        sock.write_all(
+            format!(
+                "GET {url} HTTP/1.1\r\nHost: {host}\r\n{DIRECT_HEADER}: {token}\r\nUser-Agent: unicorn-https-browser\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .map_err(|e| format!("요청 전송 실패: {e}"))?;
+        read_until_close(&mut sock)?
+    };
+    list_body(&raw)
+}
+
+/// CONNECT 응답 머리를 한 바이트씩 읽는다. 터널 뒤의 TLS 바이트를 미리 가져가지 않으려고 줄 단위로 읽지 않는다.
+#[allow(dead_code)] // R22 통합에서 연결
+fn read_reply_head(sock: &mut TcpStream) -> Result<String, String> {
+    let mut raw = Vec::new();
+    let mut byte = [0u8; 1];
+    while !raw.ends_with(b"\r\n\r\n") {
+        match sock.read(&mut byte) {
+            Ok(0) => return Err("프록시가 응답 없이 연결을 닫음".into()),
+            Ok(_) => raw.push(byte[0]),
+            Err(e) => return Err(format!("프록시 응답 읽기 실패: {e}")),
+        }
+        if raw.len() > 8192 {
+            return Err("프록시 응답 헤더가 너무 깁니다".into());
+        }
+    }
+    Ok(String::from_utf8_lossy(&raw).into_owned())
+}
+
+/// 연결이 닫힐 때까지 읽는다. close_notify 없이 닫힌 TLS는 받은 만큼 돌려주고, 잘림은 `list_body`가 Content-Length로 본다.
+#[allow(dead_code)] // R22 통합에서 연결
+fn read_until_close<S: Read>(stream: &mut S) -> Result<Vec<u8>, String> {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if raw.len() > LIST_MAX_BYTES {
+                    return Err("응답이 너무 큽니다".into());
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(format!("응답 읽기 실패: {e}")),
+        }
+    }
+    Ok(raw)
+}
+
+/// 200 응답에서 본문을 꺼내 UTF-8 문자열로 돌려준다. 청크 인코딩은 풀고, Content-Length보다 짧으면 잘린 것으로 보고 오류를 낸다.
+#[allow(dead_code)] // R22 통합에서 연결
+fn list_body(raw: &[u8]) -> Result<String, String> {
+    let pos = find_sub(raw, b"\r\n\r\n").ok_or("응답에 헤더가 없습니다")?;
+    let head = String::from_utf8_lossy(&raw[..pos]);
+    let status = head.lines().next().unwrap_or("");
+    if status.split_whitespace().nth(1) != Some("200") {
+        return Err(format!("응답 상태: {status}"));
+    }
+    let (mut chunked, mut length) = (false, None);
+    for line in head.lines().skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            let (name, value) = (name.trim(), value.trim());
+            if name.eq_ignore_ascii_case("transfer-encoding") {
+                chunked = value.to_ascii_lowercase().contains("chunked");
+            } else if name.eq_ignore_ascii_case("content-length") {
+                length = value.parse::<usize>().ok();
+            }
+        }
+    }
+    let body = &raw[pos + 4..];
+    let body = if chunked { dechunk(body) } else { body.to_vec() };
+    if let Some(len) = length {
+        if !chunked && body.len() < len {
+            return Err(format!("응답 본문이 잘렸습니다 {}/{len}바이트", body.len()));
+        }
+    }
+    String::from_utf8(body).map_err(|_| "응답이 UTF-8이 아닙니다".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1233,6 +1580,8 @@ mod tests {
             use_doh: AtomicBool::new(false),
             tls_record_split: AtomicBool::new(record),
             block_ads: AtomicBool::new(false),
+            vpn_mode: AtomicBool::new(false),
+            vpn: Mutex::new(None),
         })
     }
 
@@ -1257,6 +1606,8 @@ mod tests {
             use_doh: AtomicBool::new(false),
             tls_record_split: AtomicBool::new(true),
             block_ads: AtomicBool::new(block),
+            vpn_mode: AtomicBool::new(false),
+            vpn: Mutex::new(None),
         })
     }
 
@@ -2251,6 +2602,8 @@ mod tests {
             use_doh: AtomicBool::new(true),
             tls_record_split: AtomicBool::new(true),
             block_ads: AtomicBool::new(false),
+            vpn_mode: AtomicBool::new(false),
+            vpn: Mutex::new(None),
         });
         let (tx, rx) = channel();
         let (port, _h) = start(low_port(), cfg.clone(), settings, tx).unwrap();
@@ -2266,6 +2619,448 @@ mod tests {
         let mut conn = ClientConnection::new(cfg, name).unwrap();
         conn.complete_io(&mut c).expect("TLS 핸드셰이크 실패");
         assert!(!conn.is_handshaking());
+        while let Ok(m) = rx.try_recv() {
+            println!("{m}");
+        }
+    }
+
+    use crate::vpn_api::VpnStatus;
+
+    /// 테스트용 VPN 출구. `dial`이 불릴 때마다 (호스트, 포트)를 기록한다.
+    /// `target`이 있으면 그 주소로 실제 TCP 연결을 열어 VPN 스트림으로 돌려주고, 없으면 `reason`으로 실패한다.
+    struct FakeDialer {
+        calls: Mutex<Vec<(String, u16)>>,
+        target: Option<SocketAddr>,
+        reason: &'static str,
+    }
+
+    impl FakeDialer {
+        fn new(target: Option<SocketAddr>, reason: &'static str) -> Arc<Self> {
+            Arc::new(FakeDialer {
+                calls: Mutex::new(Vec::new()),
+                target,
+                reason,
+            })
+        }
+
+        fn calls(&self) -> Vec<(String, u16)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl VpnDialer for FakeDialer {
+        fn dial(&self, host: &str, port: u16, _timeout: Duration) -> io::Result<(Box<dyn VpnStream>, ExitId)> {
+            self.calls.lock().unwrap().push((host.to_string(), port));
+            match self.target {
+                Some(addr) => Ok((Box::new(TcpVpnStream(TcpStream::connect(addr)?)), 7)),
+                None => Err(io::Error::new(ErrorKind::ConnectionRefused, self.reason)),
+            }
+        }
+
+        fn status(&self) -> VpnStatus {
+            VpnStatus::default()
+        }
+
+        fn shutdown(&self) {}
+    }
+
+    /// `TcpStream`을 VPN 스트림으로 감싼 테스트용 출구 연결.
+    struct TcpVpnStream(TcpStream);
+
+    impl Read for TcpVpnStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl Write for TcpVpnStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    impl VpnStream for TcpVpnStream {
+        fn try_clone_box(&self) -> io::Result<Box<dyn VpnStream>> {
+            Ok(Box::new(TcpVpnStream(self.0.try_clone()?)))
+        }
+
+        fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+            self.0.shutdown(how)
+        }
+
+        fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+            self.0.set_read_timeout(dur)
+        }
+    }
+
+    /// `Arc<FakeDialer>`를 설정이 받는 `Arc<dyn VpnDialer>`로 바꾼다. 테스트가 호출 기록을 따로 쥐려고 원본을 남긴다.
+    fn exit_of(d: &Arc<FakeDialer>) -> Arc<dyn VpnDialer> {
+        d.clone()
+    }
+
+    /// VPN 모드 설정. 분할·DoH 값은 테스트 기본(DoH 끔)과 같고, VPN 값만 바꾼다.
+    fn vpn_settings(vpn_on: bool, exit: Option<Arc<dyn VpnDialer>>, block_ads: bool) -> Arc<ProxyConfig> {
+        Arc::new(ProxyConfig {
+            split_sni: AtomicBool::new(true),
+            use_doh: AtomicBool::new(false),
+            tls_record_split: AtomicBool::new(true),
+            block_ads: AtomicBool::new(block_ads),
+            vpn_mode: AtomicBool::new(vpn_on),
+            vpn: Mutex::new(exit),
+        })
+    }
+
+    /// CONNECT를 보내고 응답 머리와 본문을 연결이 닫힐 때까지 읽는다. 오류 응답(403·502)에만 쓴다.
+    fn connect_raw(proxy: u16, target: &str) -> String {
+        let mut c = TcpStream::connect(("127.0.0.1", proxy)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        write!(c, "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").unwrap();
+        let mut resp = Vec::new();
+        c.read_to_end(&mut resp).unwrap();
+        String::from_utf8(resp).unwrap()
+    }
+
+    /// 연결 하나를 받아 요청 머리(\r\n\r\n까지)를 돌려주는 업스트림. 짧은 200 응답을 보내고 닫는다.
+    fn serve_head(listener: TcpListener) -> JoinHandle<String> {
+        thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                assert_eq!(s.read(&mut b).unwrap(), 1, "헤더 중간에 연결이 닫혔다");
+                head.push(b[0]);
+            }
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+            String::from_utf8(head).unwrap()
+        })
+    }
+
+    #[test]
+    fn vpn_mode_connect_dials_exit_without_resolving_and_relays_both_ways() {
+        let _g = serial();
+        let hello = client_hello("www.example.test");
+        let expect = hello.len();
+        let listener = low_listener();
+        let target = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut got = vec![0u8; expect];
+            s.read_exact(&mut got).unwrap();
+            s.write_all(b"PONG").unwrap();
+            got
+        });
+        let calls = Arc::new(AtomicU64::new(0));
+        let dialer = FakeDialer::new(Some(target), "");
+        let (tx, rx) = channel();
+        let (proxy_port, _h) = start_with_resolver(
+            low_port(),
+            counting_resolver(calls.clone(), true),
+            vpn_settings(true, Some(exit_of(&dialer)), false),
+            no_user_list(),
+            tx,
+        )
+        .unwrap();
+
+        let mut c = connect_via(proxy_port, "www.example.test:443");
+        c.write_all(&hello).unwrap();
+        let mut pong = [0u8; 4];
+        c.read_exact(&mut pong).unwrap();
+        assert_eq!(&pong, b"PONG", "출구에서 온 응답이 클라이언트로 중계되어야 한다");
+        assert_eq!(server.join().unwrap(), hello, "클라이언트 바이트는 나뉘지 않고 출구에 그대로 닿아야 한다");
+        assert_eq!(dialer.calls(), vec![("www.example.test".to_string(), 443)]);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "VPN 경로는 이름을 풀지 않는다");
+        let line = wait_log(&rx, "VPN 출구");
+        assert!(line.ends_with("VPN 출구 7: www.example.test:443"), "{line}");
+        drop(c);
+        assert!(wait_idle(), "연결 처리 스레드가 남아 있다");
+    }
+
+    #[test]
+    fn vpn_mode_plain_http_sends_origin_form_through_exit() {
+        let _g = serial();
+        let listener = low_listener();
+        let port = listener.local_addr().unwrap().port();
+        let target = listener.local_addr().unwrap();
+        let server = serve_head(listener);
+        let calls = Arc::new(AtomicU64::new(0));
+        let dialer = FakeDialer::new(Some(target), "");
+        let (tx, rx) = channel();
+        let (proxy_port, _h) = start_with_resolver(
+            low_port(),
+            counting_resolver(calls.clone(), true),
+            vpn_settings(true, Some(exit_of(&dialer)), false),
+            no_user_list(),
+            tx,
+        )
+        .unwrap();
+
+        let mut c = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        write!(
+            c,
+            "GET http://plain.example.test:{port}/doc?x=1 HTTP/1.1\r\nHost: plain.example.test:{port}\r\nProxy-Connection: keep-alive\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp = Vec::new();
+        c.read_to_end(&mut resp).unwrap();
+        assert!(String::from_utf8_lossy(&resp).ends_with("ok"), "출구 응답이 그대로 와야 한다");
+        let head = server.join().unwrap();
+        assert_eq!(
+            head,
+            format!("GET /doc?x=1 HTTP/1.1\r\nHost: plain.example.test:{port}\r\nConnection: close\r\n\r\n")
+        );
+        assert_eq!(dialer.calls(), vec![("plain.example.test".to_string(), port)]);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "VPN 경로는 이름을 풀지 않는다");
+        let line = wait_log(&rx, "VPN 출구");
+        assert!(line.ends_with(&format!("VPN 출구 7: plain.example.test:{port}")), "{line}");
+        drop(c);
+        assert!(wait_idle(), "연결 처리 스레드가 남아 있다");
+    }
+
+    #[test]
+    fn vpn_dial_failure_replies_502_and_never_connects_directly() {
+        let _g = serial();
+        let listener = low_listener();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let calls = Arc::new(AtomicU64::new(0));
+        let dialer = FakeDialer::new(None, "출구 응답 없음");
+        let (tx, rx) = channel();
+        let (proxy_port, _h) = start_with_resolver(
+            low_port(),
+            counting_resolver(calls.clone(), true),
+            vpn_settings(true, Some(exit_of(&dialer)), false),
+            no_user_list(),
+            tx,
+        )
+        .unwrap();
+
+        let text = connect_raw(proxy_port, &format!("vpn-fail.example.test:{port}"));
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
+        assert!(text.ends_with("VPN 출구 연결 실패: 출구 응답 없음"), "{text}");
+        assert_eq!(dialer.calls(), vec![("vpn-fail.example.test".to_string(), port)]);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "실패 뒤에도 직접 경로로 이름을 풀면 안 된다");
+        assert!(
+            matches!(listener.accept(), Err(ref e) if e.kind() == ErrorKind::WouldBlock),
+            "실패 뒤 직접 연결을 시도하면 안 된다"
+        );
+        let line = wait_log(&rx, "VPN 연결 실패");
+        assert!(line.ends_with("VPN 연결 실패: vpn-fail.example.test 출구 응답 없음"), "{line}");
+        assert!(wait_idle(), "연결 처리 스레드가 남아 있다");
+    }
+
+    #[test]
+    fn vpn_mode_without_exit_replies_502_and_never_goes_direct() {
+        let _g = serial();
+        let calls = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = channel();
+        let (proxy_port, _h) = start_with_resolver(
+            low_port(),
+            counting_resolver(calls.clone(), true),
+            vpn_settings(true, None, false),
+            no_user_list(),
+            tx,
+        )
+        .unwrap();
+
+        let text = connect_raw(proxy_port, "no-exit.example.test:443");
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
+        assert!(text.ends_with("VPN 출구 연결 실패: 출구가 아직 준비되지 않음"), "{text}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "출구 없이 직접 연결하면 안 된다");
+        let line = wait_log(&rx, "VPN 연결 실패");
+        assert!(line.ends_with("VPN 연결 실패: no-exit.example.test 출구가 아직 준비되지 않음"), "{line}");
+        assert!(wait_idle(), "연결 처리 스레드가 남아 있다");
+    }
+
+    #[test]
+    fn vpn_mode_applies_block_list_before_exit() {
+        let _g = serial();
+        let calls = Arc::new(AtomicU64::new(0));
+        let dialer = FakeDialer::new(None, "unused");
+        let (dir, file) = temp_user_file("vpn-block");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "myblock.example.org\n").unwrap();
+        let blocks = Arc::new(AdBlocklist::new(Some(file), Instant::now()));
+        let (tx, _rx) = channel();
+        let (proxy_port, _h) = start_with_resolver(
+            low_port(),
+            counting_resolver(calls.clone(), true),
+            vpn_settings(true, Some(exit_of(&dialer)), true),
+            blocks,
+            tx,
+        )
+        .unwrap();
+
+        for host in ["ad.doubleclick.net:443", "sub.myblock.example.org:443"] {
+            let text = connect_raw(proxy_port, host);
+            assert!(text.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{host}: {text}");
+        }
+        assert!(dialer.calls().is_empty(), "차단한 호스트는 출구로도 가면 안 된다");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "차단한 호스트는 해석하지 않아야 한다");
+        assert!(wait_idle(), "연결 처리 스레드가 남아 있다");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vpn_mode_off_keeps_direct_path_even_when_an_exit_is_ready() {
+        let _g = serial();
+        let (port, upstream) = fake_upstream("plain-bytes".len());
+        let dialer = FakeDialer::new(None, "unused");
+        let (tx, _rx) = channel();
+        let (proxy_port, _h) = start_with_resolver(
+            low_port(),
+            loopback_resolver(),
+            vpn_settings(false, Some(exit_of(&dialer)), false),
+            no_user_list(),
+            tx,
+        )
+        .unwrap();
+
+        let mut c = connect_via(proxy_port, &format!("direct.example.test:{port}"));
+        c.write_all(b"plain-bytes").unwrap();
+        let (_, got) = upstream.join().unwrap();
+        assert_eq!(got, b"plain-bytes");
+        assert!(dialer.calls().is_empty(), "VPN 모드가 꺼지면 출구를 쓰면 안 된다");
+        drop(c);
+        assert!(wait_idle(), "연결 처리 스레드가 남아 있다");
+    }
+
+    #[test]
+    fn direct_marker_connect_bypasses_vpn_mode() {
+        let _g = serial();
+        let (port, upstream) = fake_upstream("plain-bytes".len());
+        let dialer = FakeDialer::new(None, "unused");
+        let (tx, _rx) = channel();
+        let (proxy_port, _h) = start_with_resolver(
+            low_port(),
+            loopback_resolver(),
+            vpn_settings(true, Some(exit_of(&dialer)), false),
+            no_user_list(),
+            tx,
+        )
+        .unwrap();
+
+        let mut c = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        write!(
+            c,
+            "CONNECT direct.example.test:{port} HTTP/1.1\r\nHost: direct.example.test:{port}\r\n{DIRECT_HEADER}: {}\r\n\r\n",
+            direct_token()
+        )
+        .unwrap();
+        let head = read_head_text(&mut c);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        c.write_all(b"plain-bytes").unwrap();
+        let (_, got) = upstream.join().unwrap();
+        assert_eq!(got, b"plain-bytes", "직접 경로 표시가 맞으면 직접 연결해야 한다");
+        assert!(dialer.calls().is_empty(), "직접 경로 표시가 있으면 출구를 쓰면 안 된다");
+        drop(c);
+        assert!(wait_idle(), "연결 처리 스레드가 남아 있다");
+    }
+
+    #[test]
+    fn direct_marker_is_removed_before_plain_http_is_forwarded() {
+        let _g = serial();
+        let listener = low_listener();
+        let port = listener.local_addr().unwrap().port();
+        let server = serve_head(listener);
+        let dialer = FakeDialer::new(None, "unused");
+        let (tx, _rx) = channel();
+        let (proxy_port, _h) = start_with_resolver(
+            low_port(),
+            loopback_resolver(),
+            vpn_settings(true, Some(exit_of(&dialer)), false),
+            no_user_list(),
+            tx,
+        )
+        .unwrap();
+
+        let mut c = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        write!(
+            c,
+            "GET http://direct.example.test:{port}/list HTTP/1.1\r\nHost: direct.example.test:{port}\r\n{DIRECT_HEADER}: {}\r\n\r\n",
+            direct_token()
+        )
+        .unwrap();
+        let mut resp = Vec::new();
+        c.read_to_end(&mut resp).unwrap();
+        assert!(String::from_utf8_lossy(&resp).ends_with("ok"));
+        let head = server.join().unwrap();
+        assert!(!head.contains(DIRECT_HEADER), "표시 헤더는 원격으로 보내면 안 된다: {head}");
+        assert_eq!(
+            head,
+            format!("GET /list HTTP/1.1\r\nHost: direct.example.test:{port}\r\nConnection: close\r\n\r\n")
+        );
+        assert!(dialer.calls().is_empty(), "직접 경로 표시가 있으면 출구를 쓰면 안 된다");
+        drop(c);
+        assert!(wait_idle(), "연결 처리 스레드가 남아 있다");
+    }
+
+    #[test]
+    fn direct_request_needs_the_exact_token() {
+        let good = format!("CONNECT a.example:443 HTTP/1.1\r\n{DIRECT_HEADER}: {}\r\n\r\n", direct_token());
+        assert!(direct_request(good.as_bytes()));
+        assert_eq!(direct_token().len(), 32, "토큰은 128비트 16진수다");
+        let wrong = format!("CONNECT a.example:443 HTTP/1.1\r\n{DIRECT_HEADER}: 0\r\n\r\n");
+        assert!(!direct_request(wrong.as_bytes()));
+        let none = "CONNECT a.example:443 HTTP/1.1\r\nHost: a.example\r\n\r\n";
+        assert!(!direct_request(none.as_bytes()));
+    }
+
+    #[test]
+    fn list_body_reads_plain_and_chunked_and_rejects_truncated_or_failed() {
+        let plain = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+        assert_eq!(list_body(plain).unwrap(), "hello");
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        assert_eq!(list_body(chunked).unwrap(), "hello");
+        let short = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhello";
+        assert!(list_body(short).unwrap_err().contains("잘렸습니다"));
+        let failed = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+        assert!(list_body(failed).unwrap_err().contains("404"));
+    }
+
+    /// 직접 경로 표시로 실제 사이트를 받아 메커니즘을 확인하고, VPN Gate 목록은 실측 결과만 출력한다. VPN 모드는 켜 둔다.
+    /// VPN Gate 목록은 외부 서비스 상태에 따라 실패할 수 있어 단언하지 않는다.
+    /// 실행: cargo test live_vpngate_list -- --ignored --nocapture
+    #[test]
+    #[ignore = "실제 네트워크 필요: cargo test live_vpngate_list -- --ignored --nocapture"]
+    fn live_vpngate_list_through_proxy_direct_path() {
+        let _g = serial();
+        let cfg = crate::tls::build_config();
+        let resolver_cfg = cfg.clone();
+        let resolver: Arc<Resolver> = Arc::new(
+            move |host: &str, use_doh: bool, logs: &mut Vec<String>| -> Result<(Vec<IpAddr>, Source), String> {
+                dns::resolve_addrs_cached(&resolver_cfg, host, use_doh, logs)
+            },
+        );
+        let settings = Arc::new(ProxyConfig {
+            split_sni: AtomicBool::new(true),
+            use_doh: AtomicBool::new(true),
+            tls_record_split: AtomicBool::new(true),
+            block_ads: AtomicBool::new(false),
+            vpn_mode: AtomicBool::new(true),
+            vpn: Mutex::new(None),
+        });
+        let (tx, rx) = channel();
+        let (port, _h) = start_with_resolver(low_port(), resolver, settings, no_user_list(), tx).unwrap();
+        let fetch = vpn_list_fetcher(port);
+        let site = fetch("https://example.com/").expect("직접 경로로 example.com 받기");
+        assert!(site.contains("Example Domain"), "{}", &site[..site.len().min(200)]);
+        for url in ["https://www.vpngate.net/api/iphone/", "http://www.vpngate.net/api/iphone/"] {
+            match fetch(url) {
+                Ok(text) => println!("{url}: 본문 {}바이트, 서버 {}개", text.len(), crate::vpngate::parse_list(&text).len()),
+                Err(e) => println!("{url}: 실패 {e}"),
+            }
+        }
+        thread::sleep(Duration::from_millis(500));
         while let Ok(m) = rx.try_recv() {
             println!("{m}");
         }
