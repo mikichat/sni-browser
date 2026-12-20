@@ -1547,6 +1547,7 @@ mod tests {
             block_ads: AtomicBool::new(false),
             vpn_mode: std::sync::atomic::AtomicBool::new(false),
             vpn: std::sync::Mutex::new(None),
+            routes: std::sync::Arc::new(crate::site_route::RouteTable::new(crate::site_route::VpnScope::Auto)),
         });
         let (tx, _rx) = mpsc::channel();
         let (port, _h) = crate::proxy::start(0, tls::build_config(), settings, tx).unwrap();

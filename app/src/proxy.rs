@@ -17,6 +17,7 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection};
 
 use crate::dns::{self, AdBlocklist, Source};
+use crate::site_route::{self, Decision};
 use crate::strategy::{next_after_failure, Strategy, StrategyMemory};
 use crate::tls::{dechunk, find_sub, first_flight_plan, split_plan};
 use crate::vpn_api::{ExitId, VpnDialer, VpnStream};
@@ -47,6 +48,9 @@ const STRATEGY_SAVE_INTERVAL: Duration = Duration::from_secs(3);
 /// VPN 출구로 연결을 여는 제한 시간. `VpnDialer::dial`의 timeout 인자로 넘긴다.
 const VPN_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// 평문 HTTP 자동 전환 판정에서 읽어 보는 응답 앞부분의 최대 크기.
+const PLAIN_SNIFF_LIMIT: usize = 16 * 1024;
+
 /// 직접 경로 표시 헤더 이름. `vpn_list_fetcher`가 붙이고, 프록시가 이 헤더를 받으면 VPN 대신 직접 연결하며 원격으로는 보내지 않는다.
 const DIRECT_HEADER: &str = "X-Sni-Direct";
 
@@ -64,6 +68,11 @@ static STRATEGY_LAST_SAVE: Mutex<Option<Instant>> = Mutex::new(None);
 /// 전략 기억 파일 경로(`%APPDATA%\SNI Browser\strategy.json`).
 fn strategy_store_path() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("SNI Browser").join("strategy.json"))
+}
+
+/// 사이트별 자동 VPN 학습 파일 경로(%APPDATA%\SNI Browser\vpn_routes.json).
+fn vpn_routes_store_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("SNI Browser").join("vpn_routes.json"))
 }
 
 /// 체크박스로 정한 기본 전략. SNI 쪼개기와 TLS 레코드 분할의 켬·끔 조합에 맞춘다.
@@ -140,6 +149,8 @@ pub struct ProxyConfig {
     pub vpn_mode: AtomicBool,
     /// VPN 출구 풀. 아직 준비되지 않았으면 `None`이고, VPN 모드가 켜진 채 `None`이면 연결을 502로 끝낸다(직접 연결하지 않는다).
     pub vpn: Mutex<Option<Arc<dyn VpnDialer>>>,
+    /// 사이트별 경로 표. VPN 모드가 켜져 있을 때 호스트마다 직접·VPN·자동 전환을 정하고 학습 결과를 기억한다.
+    pub routes: Arc<site_route::RouteTable>,
 }
 
 /// 127.0.0.1의 `port`(0이면 자동)에서 프록시를 시작한다. 실제 포트와 수락 스레드 핸들을 돌려준다.
@@ -159,6 +170,13 @@ pub fn start(
     *ACTIVE_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()) = Some(blocks.clone());
     // 전략 기억 파일은 앱 프록시를 시작할 때만 정한다. 단위 테스트는 파일을 건드리지 않는다.
     *STRATEGY_FILE.lock().unwrap_or_else(|e| e.into_inner()) = strategy_store_path();
+    // 사이트별 자동 VPN 학습 파일도 앱 프록시를 시작할 때만 연결하고 읽는다. 단위 테스트는 파일을 건드리지 않는다.
+    if let Some(path) = vpn_routes_store_path() {
+        let loaded = settings.routes.attach_file(&path);
+        if loaded > 0 {
+            let _ = log.send(format!("자동 VPN 기억 불러옴: {loaded}개 사이트"));
+        }
+    }
     start_with_resolver(port, resolver, settings, blocks, log)
 }
 
@@ -324,19 +342,34 @@ impl Ctx<'_> {
         )
     }
 
-    /// 지금 설정에서 새 연결이 나갈 길. VPN 모드가 꺼져 있으면 직접 연결이다.
-    fn route(&self) -> Route {
+    /// 지금 설정에서 host로 가는 새 연결이 나갈 길. VPN 모드가 꺼져 있으면 직접 연결이다.
+    /// 켜져 있으면 경로 표가 호스트별로 직접·VPN·자동 전환을 정한다.
+    fn route(&self, host: &str) -> Route {
         if !self.settings.vpn_mode.load(Ordering::Relaxed) {
             return Route::Direct;
         }
         let dialer = self.settings.vpn.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Route::Vpn(dialer)
+        match self.settings.routes.decide(host) {
+            Decision::Direct => Route::Direct,
+            Decision::Vpn => Route::Vpn(dialer),
+            Decision::DirectThenVpn => Route::DirectThenVpn(dialer),
+        }
     }
 }
 
-/// 연결 하나가 나갈 길. 직접 연결이거나 VPN 출구 풀이다. 출구 풀이 아직 없으면 `Vpn(None)`이고, 그 연결은 502로 끝난다.
+/// 연결 하나가 나갈 길. 직접 연결이거나 VPN 출구 풀이다. 출구 풀이 아직 없으면 Vpn(None)이고, 그 연결은 502로 끝난다.
+/// DirectThenVpn은 직접 먼저 하고, 실패하면 같은 연결 안에서 VPN으로 넘긴다.
 enum Route {
     Direct,
+    Vpn(Option<Arc<dyn VpnDialer>>),
+    DirectThenVpn(Option<Arc<dyn VpnDialer>>),
+}
+
+/// 직접 경로가 실패했을 때 같은 연결에서 VPN으로 넘길 수 있는지.
+enum Fallback {
+    /// 넘기지 않는다(직접 지정이거나 VPN 모드 꺼짐, 직접 경로 표시).
+    None,
+    /// 넘긴다. 출구 풀이 아직 없으면 None이다.
     Vpn(Option<Arc<dyn VpnDialer>>),
 }
 
@@ -358,11 +391,11 @@ fn handle_client(mut client: TcpStream, ctx: &Ctx) {
         return reply(&mut client, ctx, "400 Bad Request", "요청 줄 형식이 잘못되었습니다");
     };
     // 직접 경로 표시가 맞으면 VPN 모드와 상관없이 직접 연결한다(목록 받기 전용).
-    let route = if direct_request(&head) { Route::Direct } else { ctx.route() };
+    let forced_direct = direct_request(&head);
     if method.eq_ignore_ascii_case("CONNECT") {
-        tunnel(client, target, rest, ctx, route);
+        tunnel(client, target, rest, ctx, forced_direct);
     } else {
-        forward_http(client, &head, rest, ctx, route);
+        forward_http(client, &head, rest, ctx, forced_direct);
     }
 }
 
@@ -394,22 +427,47 @@ fn probe_first_response(upstream: &mut TcpStream, client: &mut TcpStream) -> Pro
     }
 }
 
-/// CONNECT 터널: 주소 확인과 연결 → 200 응답 → 첫 TLS 레코드를 나눠 보냄 → 양방향 중계.
-/// 호스트별로 기억한 전략(없으면 체크박스 기본 전략)으로 보내고, 첫 서버 응답 전에 연결이 끊기거나
-/// 리셋되면 `next_after_failure`의 다음 전략으로 다시 시도하며 성공·실패를 기억에 보고한다.
-fn tunnel(mut client: TcpStream, target: &str, rest: Vec<u8>, ctx: &Ctx, route: Route) {
+/// CONNECT 터널 입구. 주소 확인과 차단 검사를 한 뒤 경로 표의 결정에 따라 VPN 전용이나 직접 경로로 보낸다.
+fn tunnel(mut client: TcpStream, target: &str, rest: Vec<u8>, ctx: &Ctx, forced_direct: bool) {
     let Some((host, port)) = parse_authority(target) else {
         return reply(&mut client, ctx, "400 Bad Request", "CONNECT 대상은 host:port 형식이어야 합니다");
     };
     if ctx.ad_blocked(host) {
         return deny(&mut client, ctx, host);
     }
-    if let Route::Vpn(dialer) = route {
-        return tunnel_vpn(client, host, port, rest, dialer, ctx);
-    }
+    let route = if forced_direct { Route::Direct } else { ctx.route(host) };
+    let fallback = match route {
+        Route::Vpn(dialer) => return tunnel_vpn(client, host, port, rest, dialer, ctx),
+        Route::Direct => Fallback::None,
+        Route::DirectThenVpn(dialer) => Fallback::Vpn(dialer),
+    };
+    tunnel_direct(client, host, port, rest, ctx, fallback);
+}
+
+/// 직접 경로 CONNECT 본체. 주소 확인과 연결 → 200 응답 → 첫 TLS 레코드를 나눠 보냄 → 양방향 중계.
+/// 호스트별로 기억한 전략(없으면 체크박스 기본 전략)으로 보내고, 첫 서버 응답 전에 연결이 끊기거나
+/// 리셋되면 next_after_failure의 다음 전략으로 다시 시도하며 성공·실패를 기억에 보고한다.
+/// fallback이 VPN이면 직접 연결 자체가 실패하거나 모든 우회 전략이 실패했을 때 같은 연결 안에서 VPN으로 넘긴다.
+fn tunnel_direct(mut client: TcpStream, host: &str, port: u16, rest: Vec<u8>, ctx: &Ctx, fallback: Fallback) {
     let (mut upstream, mut addr, mut src) = match open_upstream(host, port, ctx) {
         Ok(v) => v,
-        Err((_, e)) => return reply(&mut client, ctx, "502 Bad Gateway", &e),
+        Err((kind, e)) => {
+            return match fallback {
+                Fallback::None => reply(&mut client, ctx, "502 Bad Gateway", &e),
+                // 200 전이라 VPN 연결에 성공하면 200을 보내고, VPN 역시 실패하면 기존 502 경로로 끝난다.
+                Fallback::Vpn(dialer) => switch_to_vpn(
+                    client,
+                    host,
+                    port,
+                    false,
+                    None,
+                    rest,
+                    dialer,
+                    ctx,
+                    kind.label(),
+                ),
+            };
+        }
     };
     if client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -450,12 +508,50 @@ fn tunnel(mut client: TcpStream, target: &str, rest: Vec<u8>, ctx: &Ctx, route: 
         let (split_on, record_on) = strategy_flags(strategy);
         let (bytes, ranges, reason) = plan_first(&first, true, record_on, split_on);
         if let Err(e) = write_pieces(&mut upstream, &bytes, &ranges) {
-            return ctx.fail(format!("업스트림 쓰기 실패: {e}"));
+            match fallback {
+                Fallback::None => {
+                    ctx.fail(format!("업스트림 쓰기 실패: {e}"));
+                    return;
+                }
+                Fallback::Vpn(dialer) => {
+                    let _ = upstream.shutdown(Shutdown::Both);
+                    return switch_to_vpn(
+                        client,
+                        host,
+                        port,
+                        true,
+                        Some((first, extra)),
+                        Vec::new(),
+                        dialer,
+                        ctx,
+                        &e,
+                    );
+                }
+            }
         }
         BYTES_UP.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         if !extra.is_empty() {
             if let Err(e) = upstream.write_all(&extra) {
-                return ctx.fail(format!("업스트림 쓰기 실패: {e}"));
+                match fallback {
+                    Fallback::None => {
+                        ctx.fail(format!("업스트림 쓰기 실패: {e}"));
+                        return;
+                    }
+                    Fallback::Vpn(dialer) => {
+                        let _ = upstream.shutdown(Shutdown::Both);
+                        return switch_to_vpn(
+                            client,
+                            host,
+                            port,
+                            true,
+                            Some((first, extra)),
+                            Vec::new(),
+                            dialer,
+                            ctx,
+                            &format!("업스트림 쓰기 실패: {e}"),
+                        );
+                    }
+                }
             }
             BYTES_UP.fetch_add(extra.len() as u64, Ordering::Relaxed);
         }
@@ -476,18 +572,53 @@ fn tunnel(mut client: TcpStream, target: &str, rest: Vec<u8>, ctx: &Ctx, route: 
             Probe::Failed(why) => {
                 report_strategy(ctx.strategy, ctx.strategy_file, host, strategy, false);
                 let Some(next) = next_after_failure(strategy) else {
-                    ctx.fail(format!("{host} 모든 우회 전략 실패: {why}"));
-                    let _ = upstream.shutdown(Shutdown::Both);
-                    let _ = client.shutdown(Shutdown::Both);
-                    return;
+                    match fallback {
+                        Fallback::None => {
+                            ctx.fail(format!("{host} 모든 우회 전략 실패: {why}"));
+                            let _ = upstream.shutdown(Shutdown::Both);
+                            let _ = client.shutdown(Shutdown::Both);
+                            return;
+                        }
+                        // 클라이언트에는 200을 이미 보냈다. 받아 둔 첫 레코드를 그대로 VPN으로 보낸다.
+                        Fallback::Vpn(dialer) => {
+                            let _ = upstream.shutdown(Shutdown::Both);
+                            return switch_to_vpn(
+                                client,
+                                host,
+                                port,
+                                true,
+                                Some((first, extra)),
+                                Vec::new(),
+                                dialer,
+                                ctx,
+                                &why,
+                            );
+                        }
+                    }
                 };
                 let (new_upstream, new_addr, new_src) = match open_upstream(host, port, ctx) {
                     Ok(v) => v,
-                    Err((_, e)) => {
-                        ctx.fail(format!("전략 전환 뒤 업스트림 재연결 실패: {e}"));
-                        let _ = client.shutdown(Shutdown::Both);
-                        return;
-                    }
+                    Err((kind, e)) => match fallback {
+                        Fallback::None => {
+                            ctx.fail(format!("전략 전환 뒤 업스트림 재연결 실패: {e}"));
+                            let _ = client.shutdown(Shutdown::Both);
+                            return;
+                        }
+                        Fallback::Vpn(dialer) => {
+                            let _ = upstream.shutdown(Shutdown::Both);
+                            return switch_to_vpn(
+                                client,
+                                host,
+                                port,
+                                true,
+                                Some((first, extra)),
+                                Vec::new(),
+                                dialer,
+                                ctx,
+                                kind.label(),
+                            );
+                        }
+                    },
                 };
                 upstream = new_upstream;
                 addr = new_addr;
@@ -500,14 +631,107 @@ fn tunnel(mut client: TcpStream, target: &str, rest: Vec<u8>, ctx: &Ctx, route: 
                     strategy.label()
                 ));
                 if tries >= 8 {
-                    ctx.fail(format!("{host} 우회 전략 재시도 한도 초과: {why}"));
-                    let _ = upstream.shutdown(Shutdown::Both);
-                    let _ = client.shutdown(Shutdown::Both);
-                    return;
+                    match fallback {
+                        Fallback::None => {
+                            ctx.fail(format!("{host} 우회 전략 재시도 한도 초과: {why}"));
+                            let _ = upstream.shutdown(Shutdown::Both);
+                            let _ = client.shutdown(Shutdown::Both);
+                            return;
+                        }
+                        Fallback::Vpn(dialer) => {
+                            let _ = upstream.shutdown(Shutdown::Both);
+                            return switch_to_vpn(
+                                client,
+                                host,
+                                port,
+                                true,
+                                Some((first, extra)),
+                                Vec::new(),
+                                dialer,
+                                ctx,
+                                &why,
+                            );
+                        }
+                    }
                 }
             }
         }
     }
+    relay_and_log(client, upstream, ctx);
+}
+
+/// 직접 경로가 실패했을 때 같은 클라이언트 연결 안에서 VPN 출구로 넘긴다.
+/// sent_200이 참이면 200을 이미 보냈으므로 다시 보내지 않는다. 200 전이면 VPN 연결에 성공한 뒤 200을 보내고,
+/// VPN 연결마저 실패하면 기존 502 경로로 끝낸다. first는 이미 받아 둔 첫 TLS 레코드(ClientHello)와 그 뒤 바이트이고,
+/// None이면 200을 보낸 뒤 클라이언트에서 첫 레코드를 읽는다(pending은 CONNECT와 함께 먼저 받은 바이트).
+/// 성공하면 자동 VPN 전환 기록을 남기고 경로 표에 학습한다.
+fn switch_to_vpn(
+    mut client: TcpStream,
+    host: &str,
+    port: u16,
+    sent_200: bool,
+    first: Option<(Vec<u8>, Vec<u8>)>,
+    pending: Vec<u8>,
+    dialer: Option<Arc<dyn VpnDialer>>,
+    ctx: &Ctx,
+    reason: &str,
+) {
+    let (mut upstream, id) = match vpn_dial(dialer.as_deref(), host, port) {
+        Ok(v) => v,
+        Err(why) => {
+            if sent_200 {
+                // 200을 이미 보냈으면 502를 보낼 수 없다. 직접 경로처럼 실패로 남기고 닫는다.
+                ctx.fail(format!("{host} 자동 VPN 전환 실패({reason}): {why}"));
+                let _ = client.shutdown(Shutdown::Both);
+            } else {
+                // VPN 출구 풀이 없거나 VPN 연결에 실패하면 기존 502 경로다.
+                vpn_fail(&mut client, ctx, host, &why);
+            }
+            return;
+        }
+    };
+    if !sent_200
+        && client
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .is_err()
+    {
+        ctx.fail("200 응답 전송 실패");
+        return;
+    }
+    let (first, extra) = match first {
+        Some(v) => v,
+        None => {
+            let deadline = Instant::now() + FIRST_RECORD_WAIT;
+            match read_first_record(&mut client, pending, deadline) {
+                Ok((first, extra, _is_tls)) => (first, extra),
+                Err(e) => {
+                    ctx.fail(format!("첫 TLS 레코드 읽기 실패: {e}"));
+                    let _ = upstream.shutdown(Shutdown::Both);
+                    return;
+                }
+            }
+        }
+    };
+    // 직접 경로에서 받아 둔 첫 레코드를 나누지 않고 그대로 출구로 보낸다.
+    if let Err(e) = upstream.write_all(&first) {
+        ctx.fail(format!("VPN 출구 쓰기 실패: {e}"));
+        let _ = upstream.shutdown(Shutdown::Both);
+        let _ = client.shutdown(Shutdown::Both);
+        return;
+    }
+    BYTES_UP.fetch_add(first.len() as u64, Ordering::Relaxed);
+    if !extra.is_empty() {
+        if let Err(e) = upstream.write_all(&extra) {
+            ctx.fail(format!("VPN 출구 쓰기 실패: {e}"));
+            let _ = upstream.shutdown(Shutdown::Both);
+            let _ = client.shutdown(Shutdown::Both);
+            return;
+        }
+        BYTES_UP.fetch_add(extra.len() as u64, Ordering::Relaxed);
+    }
+    ctx.say(format!("자동 VPN 전환: {host} ({reason})"));
+    ctx.say(format!("VPN 출구 {id}: {host}:{port}"));
+    ctx.settings.routes.learn(host, reason);
     relay_and_log(client, upstream, ctx);
 }
 
@@ -561,7 +785,8 @@ fn vpn_fail(client: &mut TcpStream, ctx: &Ctx, host: &str, why: &str) {
 }
 
 /// 평문 HTTP: absolute-form 요청을 origin-form으로 바꿔 업스트림에 보내고 중계한다.
-fn forward_http(mut client: TcpStream, head: &[u8], rest: Vec<u8>, ctx: &Ctx, route: Route) {
+/// 경로 표가 직접 후 VPN을 고르면 직접 연결 실패나 국내 차단 안내일 때 같은 요청을 VPN으로 다시 보낸다.
+fn forward_http(mut client: TcpStream, head: &[u8], rest: Vec<u8>, ctx: &Ctx, forced_direct: bool) {
     let (host, port, new_head) = match to_origin_form(head) {
         Ok(v) => v,
         Err(e) => return reply(&mut client, ctx, "400 Bad Request", &e),
@@ -569,6 +794,7 @@ fn forward_http(mut client: TcpStream, head: &[u8], rest: Vec<u8>, ctx: &Ctx, ro
     if ctx.ad_blocked(&host) {
         return deny(&mut client, ctx, &host);
     }
+    let route = if forced_direct { Route::Direct } else { ctx.route(&host) };
     match route {
         Route::Vpn(dialer) => {
             let (mut upstream, id) = match vpn_dial(dialer.as_deref(), &host, port) {
@@ -596,7 +822,141 @@ fn forward_http(mut client: TcpStream, head: &[u8], rest: Vec<u8>, ctx: &Ctx, ro
             ));
             relay_and_log(client, upstream, ctx);
         }
+        Route::DirectThenVpn(dialer) => {
+            forward_http_auto(client, host, port, new_head, rest, ctx, dialer)
+        }
     }
+}
+
+/// 평문 HTTP의 직접 우선 경로. 직접 연결이 실패하거나 응답이 국내 차단 안내(warning.or.kr로 가는 302 Location,
+/// 또는 본문에 warning.or.kr)면 같은 요청을 VPN으로 다시 보내고, 성공하면 경로 표에 학습한다.
+fn forward_http_auto(
+    mut client: TcpStream,
+    host: String,
+    port: u16,
+    new_head: Vec<u8>,
+    rest: Vec<u8>,
+    ctx: &Ctx,
+    dialer: Option<Arc<dyn VpnDialer>>,
+) {
+    let reason: String;
+    match open_upstream(&host, port, ctx) {
+        Err((kind, _e)) => reason = kind.label().to_string(),
+        Ok((mut upstream, addr, src)) => {
+            if !send_plain_request(&mut client, ctx, &mut upstream, &new_head, &rest) {
+                return;
+            }
+            match sniff_plain_response(&mut upstream) {
+                Ok(PlainSniff::Forward(bytes)) => {
+                    if !bytes.is_empty() {
+                        if let Err(e) = client.write_all(&bytes) {
+                            return ctx.fail(format!("클라이언트 쓰기 실패: {e}"));
+                        }
+                        BYTES_DOWN.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    }
+                    ctx.say(format!(
+                        "{host}:{port} → {} ({}), 평문 HTTP라 분할 안 함",
+                        ip_label(addr.ip()),
+                        src.label()
+                    ));
+                    relay_and_log(client, upstream, ctx);
+                    return;
+                }
+                Ok(PlainSniff::Warning) => {
+                    let _ = upstream.shutdown(Shutdown::Both);
+                    reason = "차단 안내(warning.or.kr)".to_string();
+                }
+                Err(e) => {
+                    return reply(&mut client, ctx, "502 Bad Gateway", &format!("응답 읽기 실패: {e}"));
+                }
+            }
+        }
+    }
+    // 여기까지 왔으면 직접 경로가 막혔다. 같은 요청을 VPN으로 다시 보낸다.
+    let (mut upstream, id) = match vpn_dial(dialer.as_deref(), &host, port) {
+        Ok(v) => v,
+        Err(why) => return vpn_fail(&mut client, ctx, &host, &why),
+    };
+    if !send_plain_request(&mut client, ctx, &mut upstream, &new_head, &rest) {
+        return;
+    }
+    ctx.say(format!("자동 VPN 전환: {host} ({reason})"));
+    ctx.say(format!("VPN 출구 {id}: {host}:{port}"));
+    ctx.settings.routes.learn(&host, &reason);
+    relay_and_log(client, upstream, ctx);
+}
+
+/// 평문 HTTP 직접 응답의 앞부분을 살펴본 결과.
+enum PlainSniff {
+    /// 차단 안내가 아니다. 읽어 둔 바이트를 그대로 클라이언트에 보내고 중계로 넘긴다.
+    Forward(Vec<u8>),
+    /// 국내 차단 안내다. 버리고 VPN으로 다시 보낸다.
+    Warning,
+}
+
+/// 평문 HTTP 응답의 앞부분을 최대 PLAIN_SNIFF_LIMIT바이트까지 읽어 국내 차단 안내인지 본다.
+/// 차단 안내가 아니면 읽어 둔 바이트를 그대로 돌려준다. 응답이 느리면 FIRST_RESPONSE_WAIT까지만 기다리고 지금까지 읽은 바이트로 판단한다.
+fn sniff_plain_response(upstream: &mut TcpStream) -> io::Result<PlainSniff> {
+    let deadline = Instant::now() + FIRST_RESPONSE_WAIT;
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(sniff_result(buf));
+        }
+        upstream.set_read_timeout(Some(left))?;
+        match upstream.read(&mut tmp) {
+            Ok(0) => return Ok(sniff_result(buf)),
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if plain_is_warning(&buf) {
+                    return Ok(PlainSniff::Warning);
+                }
+                if buf.len() >= PLAIN_SNIFF_LIMIT {
+                    return Ok(PlainSniff::Forward(buf));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if is_idle(&e) || !buf.is_empty() => return Ok(sniff_result(buf)),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// 읽어 둔 응답 앞부분이 차단 안내면 Warning, 아니면 그대로 중계할 바이트로 돌려준다.
+fn sniff_result(buf: Vec<u8>) -> PlainSniff {
+    if plain_is_warning(&buf) {
+        PlainSniff::Warning
+    } else {
+        PlainSniff::Forward(buf)
+    }
+}
+
+/// 평문 HTTP 응답 앞부분이 국내 차단 안내인지 본다. 헤더가 끝나 있어야 판정한다.
+/// 302 응답의 Location이 warning.or.kr를 가리키거나 헤더 뒤 본문에 warning.or.kr가 있으면 참이다.
+fn plain_is_warning(buf: &[u8]) -> bool {
+    let Some(end) = find_sub(buf, b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&buf[..end]);
+    let mut lines = head.split("\r\n");
+    let status = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok());
+    let redirect_warning = status == Some(302)
+        && lines.any(|line| {
+            line.split_once(':').is_some_and(|(name, value)| {
+                name.trim().eq_ignore_ascii_case("location")
+                    && value.to_ascii_lowercase().contains("warning.or.kr")
+            })
+        });
+    if redirect_warning {
+        return true;
+    }
+    let body = &buf[end + 4..];
+    String::from_utf8_lossy(body).to_ascii_lowercase().contains("warning.or.kr")
 }
 
 /// 평문 HTTP 요청 머리와 그 뒤에 받은 바이트를 업스트림에 쓴다. 쓰기가 실패하면 502로 답하고 `false`를 돌려준다.
@@ -1582,6 +1942,7 @@ mod tests {
             block_ads: AtomicBool::new(false),
             vpn_mode: AtomicBool::new(false),
             vpn: Mutex::new(None),
+            routes: Arc::new(site_route::RouteTable::new(site_route::VpnScope::Auto)),
         })
     }
 
@@ -1608,6 +1969,7 @@ mod tests {
             block_ads: AtomicBool::new(block),
             vpn_mode: AtomicBool::new(false),
             vpn: Mutex::new(None),
+            routes: Arc::new(site_route::RouteTable::new(site_route::VpnScope::Auto)),
         })
     }
 
@@ -2604,6 +2966,7 @@ mod tests {
             block_ads: AtomicBool::new(false),
             vpn_mode: AtomicBool::new(false),
             vpn: Mutex::new(None),
+            routes: Arc::new(site_route::RouteTable::new(site_route::VpnScope::Auto)),
         });
         let (tx, rx) = channel();
         let (port, _h) = start(low_port(), cfg.clone(), settings, tx).unwrap();
@@ -2711,6 +3074,8 @@ mod tests {
             block_ads: AtomicBool::new(block_ads),
             vpn_mode: AtomicBool::new(vpn_on),
             vpn: Mutex::new(exit),
+            // 기존 VPN 모드 테스트는 모든 연결을 출구로 보내는 All 범위다.
+            routes: Arc::new(site_route::RouteTable::new(site_route::VpnScope::All)),
         })
     }
 
@@ -3048,6 +3413,7 @@ mod tests {
             block_ads: AtomicBool::new(false),
             vpn_mode: AtomicBool::new(true),
             vpn: Mutex::new(None),
+            routes: Arc::new(site_route::RouteTable::new(site_route::VpnScope::Auto)),
         });
         let (tx, rx) = channel();
         let (port, _h) = start_with_resolver(low_port(), resolver, settings, no_user_list(), tx).unwrap();
@@ -3064,5 +3430,477 @@ mod tests {
         while let Ok(m) = rx.try_recv() {
             println!("{m}");
         }
+    }
+
+    /// 자동 전환 테스트용 설정. VPN 모드를 켜고 범위는 Auto(직접 먼저, 막히면 VPN)다.
+    fn auto_settings(
+        exit: Option<Arc<dyn VpnDialer>>,
+        routes: Arc<site_route::RouteTable>,
+    ) -> Arc<ProxyConfig> {
+        Arc::new(ProxyConfig {
+            split_sni: AtomicBool::new(true),
+            use_doh: AtomicBool::new(false),
+            tls_record_split: AtomicBool::new(true),
+            block_ads: AtomicBool::new(false),
+            vpn_mode: AtomicBool::new(true),
+            vpn: Mutex::new(exit),
+            routes,
+        })
+    }
+
+    /// VPN 출구 서버 흉내. count개 연결에서 각각 expect바이트를 읽고 reply로 답한 뒤 닫는다. 받은 바이트 목록을 돌려준다.
+    fn vpn_server(
+        listener: TcpListener,
+        count: usize,
+        expect: usize,
+        reply: &'static [u8],
+    ) -> JoinHandle<Vec<Vec<u8>>> {
+        thread::spawn(move || {
+            let mut got_all = Vec::new();
+            for _ in 0..count {
+                let (mut s, _) = listener.accept().unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut got = vec![0u8; expect];
+                s.read_exact(&mut got).unwrap();
+                s.write_all(reply).unwrap();
+                let _ = s.flush();
+                got_all.push(got);
+            }
+            got_all
+        })
+    }
+
+    /// 파일을 건드리지 않는 경로 표를 만든다.
+    fn route_table(scope: site_route::VpnScope) -> Arc<site_route::RouteTable> {
+        Arc::new(site_route::RouteTable::new(scope))
+    }
+
+    #[test]
+    fn auto_route_direct_success_keeps_vpn_unused() {
+        let _g = serial();
+        let hello = client_hello("direct-ok.example.test");
+        let listener = low_listener();
+        let target_port = listener.local_addr().unwrap().port();
+        let expect = hello.len();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut got = vec![0u8; expect];
+            s.read_exact(&mut got).unwrap();
+            s.write_all(b"PONG").unwrap();
+            got
+        });
+        let calls = Arc::new(AtomicU64::new(0));
+        let dialer = FakeDialer::new(None, "unused");
+        let routes = route_table(site_route::VpnScope::Auto);
+        let (tx, _rx) = channel();
+        let (proxy_port, _h) = start_with_resolver(
+            low_port(),
+            counting_resolver(calls.clone(), true),
+            auto_settings(Some(exit_of(&dialer)), routes.clone()),
+            no_user_list(),
+            tx,
+        )
+        .unwrap();
+
+        let mut c = connect_via(proxy_port, &format!("direct-ok.example.test:{target_port}"));
+        c.write_all(&hello).unwrap();
+        let mut pong = [0u8; 4];
+        c.read_exact(&mut pong).unwrap();
+        assert_eq!(&pong, b"PONG");
+        server.join().unwrap();
+        assert!(dialer.calls().is_empty(), "직접 성공이면 VPN을 쓰면 안 된다");
+        assert!(calls.load(Ordering::SeqCst) >= 1, "직접 경로는 이름을 푼다");
+        assert!(routes.learned().is_empty(), "직접 성공은 학습하지 않는다");
+        assert_eq!(
+            routes.decide("direct-ok.example.test"),
+            site_route::Decision::DirectThenVpn
+        );
+        drop(c);
+        assert!(wait_idle(), "연결 처리 스레드가 남아 있다");
+    }
+
+    #[test]
+    fn auto_route_refused_direct_switches_learns_and_next_connects_vpn() {
+        let _g = serial();
+        let hello = client_hello("switch.example.test");
+        let closed_port = low_port();
+        let listener = low_listener();
+        let vpn_addr = listener.local_addr().unwrap();
+        let vpn = vpn_server(listener, 2, hello.len(), b"PONG");
+        let calls = Arc::new(AtomicU64::new(0));
+        let dialer = FakeDialer::new(Some(vpn_addr), "");
+        let routes = route_table(site_route::VpnScope::Auto);
+        let (tx, rx) = channel();
+        let (proxy_port, _h) = start_with_resolver(
+            low_port(),
+            counting_resolver(calls.clone(), true),
+            auto_settings(Some(exit_of(&dialer)), routes.clone()),
+            no_user_list(),
+            tx,
+        )
+        .unwrap();
+
+        let mut c = connect_via(proxy_port, &format!("switch.example.test:{closed_port}"));
+        c.write_all(&hello).unwrap();
+        let mut pong = [0u8; 4];
+        c.read_exact(&mut pong).unwrap();
+        assert_eq!(&pong, b"PONG");
+        let line = wait_log(&rx, "자동 VPN 전환");
+        assert!(
+            line.ends_with("자동 VPN 전환: switch.example.test (연결 거부)"),
+            "{line}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "첫 연결만 직접 연결을 시도한다");
+        assert_eq!(
+            dialer.calls(),
+            vec![("switch.example.test".to_string(), closed_port)]
+        );
+        assert_eq!(
+            routes.decide("switch.example.test"),
+            site_route::Decision::Vpn
+        );
+        assert_eq!(
+            routes.learned(),
+            vec![("example.test".to_string(), "연결 거부".to_string())]
+        );
+        drop(c);
+        assert!(wait_idle(), "연결 처리 스레드가 남아 있다");
+
+        // 두 번째 연결은 학습 덕분에 직접 연결을 시도하지 않고 바로 VPN으로 간다.
+        let mut c2 = connect_via(proxy_port, &format!("switch.example.test:{closed_port}"));
+        c2.write_all(&hello).unwrap();
+        let mut pong2 = [0u8; 4];
+        c2.read_exact(&mut pong2).unwrap();
+        assert_eq!(&pong2, b"PONG");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "학습된 사이트는 다시 이름을 풀지 않는다"
+        );
+        assert_eq!(dialer.calls().len(), 2);
+        let got = vpn.join().unwrap();
+        assert_eq!(got, vec![hello.clone(), hello]);
+        drop(c2);
+        assert!(wait_idle(), "연결 처리 스레드가 남아 있다");
+    }
+
+    #[test]
+    fn auto_route_all_strategies_failed_sends_first_record_verbatim_to_vpn() {
+        let _g = serial();
+        let hello = client_hello("rst.example.test");
+        // 직접 서버는 연결을 받은 뒤 응답 없이 닫는다. 전략 네 가지가 모두 실패한다.
+        let direct = low_listener();
+        let direct_port = direct.local_addr().unwrap().port();
+        let direct_server = thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut s, _) = direct.accept().unwrap();
+                s.set_read_timeout(Some(Duration::from_millis(120))).unwrap();
+                let mut buf = [0u8; 4096];
+                loop {
+                    match s.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        });
+        let listener = low_listener();
+        let vpn_addr = listener.local_addr().unwrap();
+        let vpn = vpn_server(listener, 1, hello.len(), b"PONG");
+        let calls = Arc::new(AtomicU64::new(0));
+        let dialer = FakeDialer::new(Some(vpn_addr), "");
+        let routes = route_table(site_route::VpnScope::Auto);
+        let (tx, rx) = channel();
+        let (proxy_port, _h) = start_with_resolver(
+            low_port(),
+            counting_resolver(calls.clone(), true),
+            auto_settings(Some(exit_of(&dialer)), routes.clone()),
+            no_user_list(),
+            tx,
+        )
+        .unwrap();
+
+        let mut c = connect_via(proxy_port, &format!("rst.example.test:{direct_port}"));
+        c.write_all(&hello).unwrap();
+        let mut pong = [0u8; 4];
+        c.read_exact(&mut pong).unwrap();
+        assert_eq!(&pong, b"PONG", "같은 클라이언트 연결에서 VPN 응답을 받아야 한다");
+        direct_server.join().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 4, "전략마다 직접 연결을 한 번씩 시도한다");
+        assert_eq!(
+            dialer.calls(),
+            vec![("rst.example.test".to_string(), direct_port)]
+        );
+        assert_eq!(
+            vpn.join().unwrap(),
+            vec![hello],
+            "첫 레코드는 나누지 않고 그대로 VPN에 도착해야 한다"
+        );
+        let line = wait_log(&rx, "자동 VPN 전환");
+        assert!(
+            line.ends_with("자동 VPN 전환: rst.example.test (첫 응답 전에 서버가 연결을 닫음)"),
+            "{line}"
+        );
+        assert_eq!(routes.decide("rst.example.test"), site_route::Decision::Vpn);
+        assert_eq!(
+            routes.learned(),
+            vec![(
+                "example.test".to_string(),
+                "첫 응답 전에 서버가 연결을 닫음".to_string()
+            )]
+        );
+        drop(c);
+        assert!(wait_idle(), "연결 처리 스레드가 남아 있다");
+    }
+
+    #[test]
+    fn auto_route_user_direct_failure_never_uses_vpn_or_learns() {
+        let _g = serial();
+        let closed_port = low_port();
+        let calls = Arc::new(AtomicU64::new(0));
+        let dialer = FakeDialer::new(None, "unused");
+        let routes = route_table(site_route::VpnScope::Auto);
+        routes.set_override("direct-only.example", site_route::SiteRoute::Direct);
+        let (tx, _rx) = channel();
+        let (proxy_port, _h) = start_with_resolver(
+            low_port(),
+            counting_resolver(calls.clone(), true),
+            auto_settings(Some(exit_of(&dialer)), routes.clone()),
+            no_user_list(),
+            tx,
+        )
+        .unwrap();
+
+        let text = connect_raw(proxy_port, &format!("www.direct-only.example:{closed_port}"));
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
+        assert!(dialer.calls().is_empty(), "직접 지정 사이트는 VPN을 쓰면 안 된다");
+        assert!(routes.learned().is_empty(), "직접 지정 사이트는 학습하지 않는다");
+        assert_eq!(
+            routes.decide("www.direct-only.example"),
+            site_route::Decision::Direct
+        );
+        assert!(wait_idle(), "연결 처리 스레드가 남아 있다");
+    }
+
+    #[test]
+    fn learned_site_failing_on_vpn_keeps_learning() {
+        let _g = serial();
+        let calls = Arc::new(AtomicU64::new(0));
+        let dialer = FakeDialer::new(None, "출구 응답 없음");
+        let routes = route_table(site_route::VpnScope::Auto);
+        routes.learn("www.keep-learning.example", "연결 거부");
+        let (tx, _rx) = channel();
+        let (proxy_port, _h) = start_with_resolver(
+            low_port(),
+            counting_resolver(calls.clone(), true),
+            auto_settings(Some(exit_of(&dialer)), routes.clone()),
+            no_user_list(),
+            tx,
+        )
+        .unwrap();
+
+        let text = connect_raw(proxy_port, "www.keep-learning.example:443");
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
+        assert_eq!(
+            dialer.calls(),
+            vec![("www.keep-learning.example".to_string(), 443)],
+            "학습된 사이트는 바로 VPN으로 간다"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "학습된 사이트는 직접 연결을 시도하지 않는다");
+        assert_eq!(
+            routes.learned(),
+            vec![("keep-learning.example".to_string(), "연결 거부".to_string())],
+            "VPN에서도 실패해도 학습은 유지한다"
+        );
+        assert_eq!(
+            routes.decide("www.keep-learning.example"),
+            site_route::Decision::Vpn
+        );
+        assert!(wait_idle(), "연결 처리 스레드가 남아 있다");
+    }
+
+    #[test]
+    fn auto_route_without_exit_pool_fails_with_502_when_direct_fails() {
+        let _g = serial();
+        let closed_port = low_port();
+        let calls = Arc::new(AtomicU64::new(0));
+        let routes = route_table(site_route::VpnScope::Auto);
+        let (tx, rx) = channel();
+        let (proxy_port, _h) = start_with_resolver(
+            low_port(),
+            counting_resolver(calls.clone(), true),
+            auto_settings(None, routes.clone()),
+            no_user_list(),
+            tx,
+        )
+        .unwrap();
+
+        let text = connect_raw(proxy_port, &format!("no-pool.example.test:{closed_port}"));
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
+        assert!(
+            text.ends_with("VPN 출구 연결 실패: 출구가 아직 준비되지 않음"),
+            "{text}"
+        );
+        let line = wait_log(&rx, "VPN 연결 실패");
+        assert!(
+            line.ends_with("VPN 연결 실패: no-pool.example.test 출구가 아직 준비되지 않음"),
+            "{line}"
+        );
+        assert!(routes.learned().is_empty(), "전환하지 못하면 학습하지 않는다");
+        assert!(wait_idle(), "연결 처리 스레드가 남아 있다");
+    }
+
+    #[test]
+    fn auto_route_plain_http_warning_redirect_retries_via_vpn_and_learns() {
+        let _g = serial();
+        let direct = low_listener();
+        let direct_port = direct.local_addr().unwrap().port();
+        let direct_server = thread::spawn(move || {
+            let (mut s, _) = direct.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            while find_sub(&buf, b"\r\n\r\n").is_none() {
+                let n = s.read(&mut tmp).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            s.write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: http://warning.or.kr/?url=x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        let listener = low_listener();
+        let vpn_addr = listener.local_addr().unwrap();
+        let vpn = serve_head(listener);
+        let calls = Arc::new(AtomicU64::new(0));
+        let dialer = FakeDialer::new(Some(vpn_addr), "");
+        let routes = route_table(site_route::VpnScope::Auto);
+        let (tx, rx) = channel();
+        let (proxy_port, _h) = start_with_resolver(
+            low_port(),
+            counting_resolver(calls.clone(), true),
+            auto_settings(Some(exit_of(&dialer)), routes.clone()),
+            no_user_list(),
+            tx,
+        )
+        .unwrap();
+
+        let mut c = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        write!(
+            c,
+            "GET http://warn.example.test:{direct_port}/check HTTP/1.1\r\nHost: warn.example.test:{direct_port}\r\nProxy-Connection: keep-alive\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp = Vec::new();
+        c.read_to_end(&mut resp).unwrap();
+        let text = String::from_utf8_lossy(&resp).into_owned();
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK"),
+            "차단 안내를 버리고 VPN 응답을 보내야 한다: {text}"
+        );
+        assert!(text.ends_with("ok"), "{text}");
+        let direct_head = direct_server.join().unwrap();
+        assert!(direct_head.contains("GET /check HTTP/1.1"), "{direct_head}");
+        let vpn_head = vpn.join().unwrap();
+        assert_eq!(vpn_head, direct_head, "두 경로에 같은 origin-form 요청이 가야 한다");
+        let line = wait_log(&rx, "자동 VPN 전환");
+        assert!(
+            line.ends_with("자동 VPN 전환: warn.example.test (차단 안내(warning.or.kr))"),
+            "{line}"
+        );
+        assert_eq!(
+            dialer.calls(),
+            vec![("warn.example.test".to_string(), direct_port)]
+        );
+        assert_eq!(
+            routes.learned(),
+            vec![(
+                "example.test".to_string(),
+                "차단 안내(warning.or.kr)".to_string()
+            )]
+        );
+        assert_eq!(routes.decide("warn.example.test"), site_route::Decision::Vpn);
+        drop(c);
+        assert!(wait_idle(), "연결 처리 스레드가 남아 있다");
+    }
+
+    #[test]
+    fn auto_route_plain_http_direct_failure_retries_via_vpn() {
+        let _g = serial();
+        let closed_port = low_port();
+        let listener = low_listener();
+        let vpn_addr = listener.local_addr().unwrap();
+        let vpn = serve_head(listener);
+        let calls = Arc::new(AtomicU64::new(0));
+        let dialer = FakeDialer::new(Some(vpn_addr), "");
+        let routes = route_table(site_route::VpnScope::Auto);
+        let (tx, rx) = channel();
+        let (proxy_port, _h) = start_with_resolver(
+            low_port(),
+            counting_resolver(calls.clone(), true),
+            auto_settings(Some(exit_of(&dialer)), routes.clone()),
+            no_user_list(),
+            tx,
+        )
+        .unwrap();
+
+        let mut c = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        write!(
+            c,
+            "GET http://plainfall.example.test:{closed_port}/doc HTTP/1.1\r\nHost: plainfall.example.test\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp = Vec::new();
+        c.read_to_end(&mut resp).unwrap();
+        assert!(String::from_utf8_lossy(&resp).ends_with("ok"));
+        let head = vpn.join().unwrap();
+        assert!(head.starts_with("GET /doc HTTP/1.1"), "{head}");
+        let line = wait_log(&rx, "자동 VPN 전환");
+        assert!(
+            line.ends_with("자동 VPN 전환: plainfall.example.test (연결 거부)"),
+            "{line}"
+        );
+        assert_eq!(
+            dialer.calls(),
+            vec![("plainfall.example.test".to_string(), closed_port)]
+        );
+        assert_eq!(
+            routes.learned(),
+            vec![("example.test".to_string(), "연결 거부".to_string())]
+        );
+        drop(c);
+        assert!(wait_idle(), "연결 처리 스레드가 남아 있다");
+    }
+
+    #[test]
+    fn plain_warning_detection_checks_302_location_and_body() {
+        assert!(plain_is_warning(
+            b"HTTP/1.1 302 Found\r\nLocation: http://warning.or.kr/\r\nContent-Length: 0\r\n\r\n"
+        ));
+        assert!(plain_is_warning(
+            b"HTTP/1.1 302 Moved\r\nLocation: https://www.warning.or.kr/?url=x\r\n\r\n"
+        ));
+        assert!(plain_is_warning(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 26\r\n\r\n<html>warning.or.kr</html>"
+        ));
+        assert!(!plain_is_warning(
+            b"HTTP/1.1 302 Found\r\nLocation: http://example.com/\r\n\r\n"
+        ));
+        assert!(!plain_is_warning(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        ));
+        assert!(!plain_is_warning(
+            b"HTTP/1.1 200 OK\r\nLocation: http://warning.or.kr/\r\n\r\n"
+        ));
+        assert!(!plain_is_warning(b"HTTP/1.1 302 Found\r\nLocation: http://warning"));
     }
 }
