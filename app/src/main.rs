@@ -56,6 +56,7 @@ use rustls::ClientConfig;
 use omnibox::{Interpretation, SearchEngine};
 use proxy::ProxyConfig;
 use vpn_api::{ExitId, ExitStatus, VpnDialer, VpnStatus};
+use site_route::{Decision, RouteTable, SiteRoute, VpnScope};
 use tabstrip::{TabAction, TabView};
 use tabs::{TabId, Tabs};
 use theme::color;
@@ -86,6 +87,8 @@ const VPN_PIN_LIST_MAX: usize = 10;
 const VPN_STATUS_INTERVAL: Duration = Duration::from_secs(1);
 /// VPN 첫 켬 때 기록에 한 번 남기고, VPN 모드가 켜져 있는 동안 패널에 보여 주는 안내.
 const VPN_NOTICE: &str = "무료 공개 VPN(VPN Gate) 운영자는 평문 트래픽을 볼 수 있습니다. HTTPS 인증서 검증은 그대로 유지됩니다. 로그인·결제는 주의하세요.";
+/// VPN 첫 켬 안내 뒤에 남기는 범위 설명 한 줄. 자동과 전체의 차이를 적는다.
+const VPN_SCOPE_NOTICE: &str = "범위: 자동은 막힌 사이트만 VPN으로 보내고, 전체는 모든 연결을 VPN으로 보냅니다. 사이트별 경로는 우회 패널에서 정합니다.";
 
 /// 명령줄에 주소가 없을 때 여는 주소.
 const HOME_URL: &str = "https://www.youtube.com/";
@@ -371,6 +374,8 @@ struct Settings {
     vpn_countries: String,
     /// VPN 첫 켬 안내를 이미 기록했는지. 기본은 아직 아님이다.
     vpn_notice_seen: bool,
+    /// VPN 범위(`auto`는 막힌 사이트만, `all`은 모든 연결). 키가 없으면 `vpn_mode`가 켜져 있던 설정만 `all`이다.
+    vpn_scope: VpnScope,
 }
 
 impl Default for Settings {
@@ -392,6 +397,7 @@ impl Default for Settings {
             vpn_exits: VPN_EXITS_DEFAULT,
             vpn_countries: String::new(),
             vpn_notice_seen: false,
+            vpn_scope: VpnScope::Auto,
         }
     }
 }
@@ -805,7 +811,7 @@ fn save_settings(s: &Settings) -> Result<(), String> {
 /// 설정 값을 JSON 텍스트로 만든다. 값이 bool, 숫자, 문자열뿐이라 직접 쓴다.
 fn format_settings(s: &Settings) -> String {
     format!(
-        "{{\n  \"split_sni\": {},\n  \"use_doh\": {},\n  \"tls_record_split\": {},\n  \"popup_policy\": \"{}\",\n  \"block_ads\": {},\n  \"remove_overlays\": {},\n  \"restore_session\": {},\n  \"log_panel_open\": {},\n  \"check_updates\": {},\n  \"last_update_check\": {},\n  \"vpn_mode\": {},\n  \"vpn_exits\": {},\n  \"vpn_countries\": \"{}\",\n  \"vpn_notice_seen\": {},\n  \"search_engine\": \"{}\",\n  \"window_width\": {},\n  \"window_height\": {}\n}}\n",
+        "{{\n  \"split_sni\": {},\n  \"use_doh\": {},\n  \"tls_record_split\": {},\n  \"popup_policy\": \"{}\",\n  \"block_ads\": {},\n  \"remove_overlays\": {},\n  \"restore_session\": {},\n  \"log_panel_open\": {},\n  \"check_updates\": {},\n  \"last_update_check\": {},\n  \"vpn_mode\": {},\n  \"vpn_exits\": {},\n  \"vpn_countries\": \"{}\",\n  \"vpn_notice_seen\": {},\n  \"vpn_scope\": \"{}\",\n  \"search_engine\": \"{}\",\n  \"window_width\": {},\n  \"window_height\": {}\n}}\n",
         s.split_sni,
         s.use_doh,
         s.tls_record_split,
@@ -821,6 +827,7 @@ fn format_settings(s: &Settings) -> String {
         // 정규화한 값은 영문자와 쉼표뿐이라 따옴표 안에 그대로 써도 JSON이 깨지지 않는다.
         normalize_vpn_countries(&s.vpn_countries),
         s.vpn_notice_seen,
+        s.vpn_scope.as_str(),
         s.search_engine.key(),
         s.window[0],
         s.window[1]
@@ -865,6 +872,12 @@ fn parse_settings(text: &str) -> Settings {
     let engine = json_raw(text, "search_engine")
         .map(|v| SearchEngine::from_key(v.trim().trim_matches('"')))
         .unwrap_or(d.search_engine);
+    let vpn_mode = flag("vpn_mode", d.vpn_mode);
+    // 범위는 vpn_scope 문자열을 읽는다. 키가 없거나 모르는 값이면 예전 설정을 옮긴다: vpn_mode가 켜져 있었으면 all(전체), 아니면 auto다.
+    let vpn_scope = json_str(text, "vpn_scope")
+        .as_deref()
+        .and_then(VpnScope::parse)
+        .unwrap_or(if vpn_mode { VpnScope::All } else { VpnScope::Auto });
     Settings {
         split_sni: flag("split_sni", d.split_sni),
         use_doh: flag("use_doh", d.use_doh),
@@ -880,7 +893,8 @@ fn parse_settings(text: &str) -> Settings {
         last_update_check: json_raw(text, "last_update_check")
             .and_then(|v| v.trim().trim_matches('"').parse::<u64>().ok())
             .unwrap_or(d.last_update_check),
-        vpn_mode: flag("vpn_mode", d.vpn_mode),
+        vpn_mode,
+        vpn_scope,
         // 출구 수는 숫자로 읽고 1~6으로 자른다. 숫자가 아니면 기본값이다.
         vpn_exits: json_raw(text, "vpn_exits")
             .and_then(|v| v.parse::<i64>().ok())
@@ -924,6 +938,24 @@ fn vpn_status_line(mode_on: bool, status: &VpnStatus) -> String {
         "출구 풀 미연결".to_owned()
     } else {
         summary.to_owned()
+    }
+}
+
+/// 사이트 경로의 화면 글: 자동·직접·VPN.
+fn site_route_label(route: SiteRoute) -> &'static str {
+    match route {
+        SiteRoute::Auto => "자동",
+        SiteRoute::Direct => "직접",
+        SiteRoute::Vpn => "VPN",
+    }
+}
+
+/// 주소창 칩 글(VPN 모드 켬). VPN만 쓰면 "VPN", 직접 먼저 뒤 VPN이면 "자동", 직접만 쓰면 "직접"이다.
+fn vpn_chip_label(decision: Decision) -> &'static str {
+    match decision {
+        Decision::Vpn => "VPN",
+        Decision::DirectThenVpn => "자동",
+        Decision::Direct => "직접",
     }
 }
 
@@ -1921,6 +1953,8 @@ struct App {
     bookmarks: bookmarks::Bookmarks,
     history: history::History,
     sites: site_settings::SiteSettings,
+    // VPN 사이트 경로 표(범위와 사이트별 자동·직접·VPN). 프록시와 같은 표를 보는 것은 통합 때 묶는다.
+    routes: Arc<RouteTable>,
     // 기록 파일. 열지 못하면 None이다.
     logfile: Option<logfile::LogFile>,
     // 주소창 검색 엔진.
@@ -2001,6 +2035,10 @@ impl App {
             Some(path) => site_settings::SiteSettings::load(&path),
             None => site_settings::SiteSettings::load(std::path::Path::new("sites.json")),
         };
+        // 저장된 범위와 사이트 경로를 표에 넣는다. 이후 범위·경로 변경은 이 표를 바꾼다.
+        // R24 통합: settings.routes와 같은 Arc
+        let routes = Arc::new(RouteTable::new(saved.vpn_scope));
+        site_settings::apply_site_routes(&sites, &routes);
         let settings = Arc::new(ProxyConfig {
             split_sni: AtomicBool::new(saved.split_sni),
             use_doh: AtomicBool::new(saved.use_doh),
@@ -2123,6 +2161,7 @@ impl App {
             bookmarks,
             history,
             sites,
+            routes,
             logfile,
             search_engine: saved.search_engine,
             restore_session: saved.restore_session,
@@ -2688,7 +2727,7 @@ impl App {
             view.set_site_autoplay(autoplay);
         }
         if let Some(h) = host.as_deref() {
-            if self.sites.rule_for_host(h).is_some() {
+            if self.sites.rule_for_host(h).is_some_and(|rule| rule.has_site_settings()) {
                 let autoplay_label = match autoplay {
                     1 => "허용",
                     2 => "차단",
@@ -3796,7 +3835,12 @@ impl App {
         let doh = self.settings.use_doh.load(Ordering::Relaxed);
         let record = self.settings.tls_record_split.load(Ordering::Relaxed);
         let recent_failure = ui.input(|i| i.time) < self.failure_flash_until;
-        let chip = widgets::bypass_chip(ui, sni, doh, record, recent_failure, self.vpn_mode)
+        // VPN 모드가 켜져 있으면 이 페이지 호스트의 경로(VPN·자동·직접)를 칩 글자로 보인다.
+        let vpn_label = self.vpn_mode.then(|| {
+            let host = self.current_host().unwrap_or_default();
+            vpn_chip_label(self.routes.decide(&host))
+        });
+        let chip = widgets::bypass_chip(ui, sni, doh, record, recent_failure, vpn_label)
             .on_hover_text("우회 설정 열기");
         self.chip_rect = chip.rect;
         if chip.clicked() {
@@ -4226,9 +4270,12 @@ impl App {
             .as_deref()
             .map(dns::registrable_domain)
             .filter(|d| !d.is_empty());
+        // 경로만 있는 규칙은 사이트 설정이 아니므로 "이 사이트에만 적용"을 켜지 않는다.
         let has_rule = host
             .as_deref()
-            .is_some_and(|h| self.sites.rule_for_host(h).is_some());
+            .is_some_and(|h| self.sites.rule_for_host(h).is_some_and(|rule| rule.has_site_settings()));
+        let site_route = domain.as_deref().map(|d| self.routes.override_for(d));
+        let scope_now = self.routes.scope();
         let stats = proxy::stats();
         let sni = self.settings.split_sni.load(Ordering::Relaxed);
         let doh = self.settings.use_doh.load(Ordering::Relaxed);
@@ -4266,6 +4313,8 @@ impl App {
         let mut block_host: Option<String> = None;
         let mut block_this_site = false;
         let mut new_vpn: Option<bool> = None;
+        let mut new_scope: Option<VpnScope> = None;
+        let mut new_site_route: Option<SiteRoute> = None;
 
         // 맨 위: VPN 모드 스위치, 상태 한 줄, 첫 켬 뒤의 안내. 켜고 끄는 일은 아래에서 start_vpn·stop_vpn이 한다.
         let vpn_on = self.vpn_mode;
@@ -4276,6 +4325,45 @@ impl App {
         }
         if vpn_on {
             ui.label(egui::RichText::new(VPN_NOTICE).size(11.0).color(color::ALERT));
+        }
+        // 범위: 자동은 막힌 사이트만 VPN, 전체는 모든 연결을 VPN. 꺼져 있어도 고르고 저장한다.
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("범위").size(13.0).color(color::TEXT));
+            if let Some(scope) = widgets::choice_cells(
+                ui,
+                &[(VpnScope::Auto, "자동"), (VpnScope::All, "전체")],
+                scope_now,
+            ) {
+                new_scope = Some(scope);
+            }
+        });
+        let scope_hint = match scope_now {
+            VpnScope::Auto => "막힌 사이트만 VPN으로 보냅니다",
+            VpnScope::All => "모든 연결을 VPN으로 보냅니다",
+        };
+        ui.label(egui::RichText::new(scope_hint).size(11.0).color(color::DIM));
+        // 이 사이트: 현재 탭 호스트의 등록 도메인 기준 세 칸. 꺼져 있으면 저장만 하고 지금은 직접 연결이다.
+        if let (Some(domain), Some(current)) = (&domain, site_route) {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("이 사이트").size(13.0).color(color::TEXT));
+                if let Some(route) = widgets::choice_cells(
+                    ui,
+                    &[
+                        (SiteRoute::Auto, "자동"),
+                        (SiteRoute::Direct, "직접"),
+                        (SiteRoute::Vpn, "VPN"),
+                    ],
+                    current,
+                ) {
+                    new_site_route = Some(route);
+                }
+            });
+            let site_hint = if vpn_on {
+                format!("{domain}에 적용합니다")
+            } else {
+                "VPN 모드가 꺼져 있어 지금은 직접 연결".to_owned()
+            };
+            ui.label(egui::RichText::new(site_hint).size(11.0).color(color::DIM));
         }
         ui.separator();
 
@@ -4507,6 +4595,14 @@ impl App {
                 self.stop_vpn();
             }
         }
+        if let Some(scope) = new_scope {
+            self.set_vpn_scope(scope);
+        }
+        if let Some(route) = new_site_route {
+            if let Some(domain) = &domain {
+                self.set_site_route(domain, route);
+            }
+        }
         if let Some(on) = new_sni {
             self.settings.split_sni.store(on, Ordering::Relaxed);
             self.on_setting_changed("SNI 쪼개기", on);
@@ -4563,7 +4659,8 @@ impl App {
         }
         if clear_rule {
             if let Some(domain) = &domain {
-                self.sites.remove(domain);
+                // 사이트 경로(VPN·직접)는 따로 고르는 값이므로 남긴다.
+                site_settings::clear_site_settings(&mut self.sites, domain);
                 let note = format!("사이트별 설정 지움: {domain}");
                 self.commit_site_settings(note);
             }
@@ -4584,7 +4681,7 @@ impl App {
                     );
                     self.commit_site_settings(note);
                 } else {
-                    self.sites.remove(domain);
+                    site_settings::clear_site_settings(&mut self.sites, domain);
                     let note = format!("사이트별 설정 지움: {domain}");
                     self.commit_site_settings(note);
                 }
@@ -5007,6 +5104,53 @@ impl App {
             vpn_info_row(ui, &format!("외 {rest}개"));
         }
         ui.separator();
+        // VPN을 쓰는 사이트: sites.json에서 사용자가 지정한 사이트(route)와 자동으로 배운 사이트.
+        // "해제"는 지정을 자동으로 되돌린다.
+        let pinned_sites: Vec<(String, SiteRoute)> = self
+            .sites
+            .list()
+            .into_iter()
+            .filter_map(|rule| {
+                let route = rule.route.as_deref().and_then(SiteRoute::parse)?;
+                Some((rule.domain.clone(), route))
+            })
+            .collect();
+        // R24 통합: routes.learned()로 배운 사이트 목록을 채운다. 지금은 비어 있다.
+        let learned: Vec<String> = Vec::new();
+        let mut release_site: Option<String> = None;
+        if pinned_sites.is_empty() && learned.is_empty() {
+            menu_empty_row(ui, "VPN을 쓰는 사이트가 없습니다");
+        }
+        for (domain, route) in &pinned_sites {
+            ui.horizontal(|ui| {
+                ui.add_space(18.0);
+                ui.label(
+                    egui::RichText::new(format!("{domain} → {}", site_route_label(*route)))
+                        .size(12.0)
+                        .color(color::TEXT),
+                );
+                if ui.small_button("해제").clicked() {
+                    release_site = Some(domain.clone());
+                }
+            });
+        }
+        for domain in &learned {
+            ui.horizontal(|ui| {
+                ui.add_space(18.0);
+                ui.label(
+                    egui::RichText::new(format!("{domain} → VPN (배움)"))
+                        .size(12.0)
+                        .color(color::TEXT),
+                );
+                if ui.small_button("해제").clicked() {
+                    // R24 통합: routes.forget(domain)을 부른다.
+                }
+            });
+        }
+        if let Some(domain) = release_site {
+            self.set_site_route(&domain, SiteRoute::Auto);
+        }
+        ui.separator();
         let mut exits_request: Option<usize> = None;
         ui.horizontal(|ui| {
             ui.add_space(18.0);
@@ -5332,6 +5476,7 @@ impl App {
         if !self.vpn_notice_seen {
             self.vpn_notice_seen = true;
             self.push_log(VPN_NOTICE);
+            self.push_log(VPN_SCOPE_NOTICE);
         }
         self.vpn_dialer = self.make_vpn_dialer();
         self.vpn_status = VpnStatus::default();
@@ -5389,6 +5534,27 @@ impl App {
         self.vpn_exits = next;
         self.push_log(format!("VPN 출구 수: {next}개. 다음 VPN 켬부터 적용됩니다."));
         self.save_current_settings();
+    }
+
+    /// VPN 범위를 바꾼다. 표에 바로 넣고 저장한다. VPN 모드가 꺼져 있어도 저장한다. 다음 연결부터 적용된다.
+    fn set_vpn_scope(&mut self, scope: VpnScope) {
+        if scope == self.routes.scope() {
+            return;
+        }
+        self.routes.set_scope(scope);
+        let shown = match scope {
+            VpnScope::Auto => "자동(막힌 사이트만)",
+            VpnScope::All => "전체(모든 연결)",
+        };
+        self.push_log(format!("VPN 범위: {shown}. 새 연결부터 적용됩니다."));
+        self.save_current_settings();
+    }
+
+    /// 이 사이트(등록 도메인)의 경로를 바꾼다. 규칙과 표를 함께 갱신하고 저장한다. VPN 모드가 꺼져 있어도 저장한다.
+    fn set_site_route(&mut self, domain: &str, route: SiteRoute) {
+        site_settings::set_site_route(&mut self.sites, &self.routes, domain, route);
+        let note = format!("사이트 경로: {domain} → {}", site_route_label(route));
+        self.commit_site_settings(note);
     }
 
     /// 국가 입력을 정규화해 저장한다. 값이 그대로면 기록을 남기지 않는다.
@@ -5497,6 +5663,7 @@ impl App {
             vpn_exits: self.vpn_exits,
             vpn_countries: self.vpn_countries.clone(),
             vpn_notice_seen: self.vpn_notice_seen,
+            vpn_scope: self.routes.scope(),
         }
     }
 }
@@ -6011,9 +6178,11 @@ mod tests {
             vpn_exits: 2,
             vpn_countries: "KR,JP".to_owned(),
             vpn_notice_seen: true,
+            vpn_scope: VpnScope::All,
         };
         let text = format_settings(&s);
         assert!(text.contains("\"vpn_mode\": true"));
+        assert!(text.contains("\"vpn_scope\": \"all\""));
         assert!(text.contains("\"popup_policy\": \"block\""));
         assert!(text.contains("\"block_ads\": true"));
         assert!(text.contains("\"remove_overlays\": false"));
@@ -7198,6 +7367,38 @@ mod tests {
         );
         assert!(!release.tag.is_empty());
         assert!(!update::is_newer(env!("CARGO_PKG_VERSION"), release.version));
+    }
+
+    #[test]
+    fn vpn_scope_defaults_to_auto_and_migrates_from_vpn_mode() {
+        // 새 설치는 auto다. 키가 없는 예전 설정은 vpn_mode가 켜져 있었을 때만 all이다.
+        assert_eq!(Settings::default().vpn_scope, VpnScope::Auto);
+        assert_eq!(parse_settings("").vpn_scope, VpnScope::Auto);
+        assert_eq!(parse_settings("{\"vpn_mode\": false}").vpn_scope, VpnScope::Auto);
+        assert_eq!(parse_settings("{\"vpn_mode\": true}").vpn_scope, VpnScope::All);
+        // 키가 있으면 키 값이 이긴다.
+        assert_eq!(parse_settings("{\"vpn_mode\": true, \"vpn_scope\": \"auto\"}").vpn_scope, VpnScope::Auto);
+        assert_eq!(parse_settings("{\"vpn_mode\": false, \"vpn_scope\": \"all\"}").vpn_scope, VpnScope::All);
+        // 모르는 값은 키가 없는 것과 같다.
+        assert_eq!(parse_settings("{\"vpn_mode\": true, \"vpn_scope\": \"many\"}").vpn_scope, VpnScope::All);
+        assert_eq!(parse_settings("{\"vpn_scope\": 3}").vpn_scope, VpnScope::Auto);
+        // 저장한 범위는 그대로 돌아온다.
+        for scope in [VpnScope::Auto, VpnScope::All] {
+            let s = Settings { vpn_scope: scope, ..Settings::default() };
+            let text = format_settings(&s);
+            assert!(text.contains(&format!("\"vpn_scope\": \"{}\"", scope.as_str())));
+            assert_eq!(parse_settings(&text), s);
+        }
+    }
+
+    #[test]
+    fn site_route_and_chip_words_match_panel() {
+        assert_eq!(site_route_label(SiteRoute::Auto), "자동");
+        assert_eq!(site_route_label(SiteRoute::Direct), "직접");
+        assert_eq!(site_route_label(SiteRoute::Vpn), "VPN");
+        assert_eq!(vpn_chip_label(Decision::Vpn), "VPN");
+        assert_eq!(vpn_chip_label(Decision::DirectThenVpn), "자동");
+        assert_eq!(vpn_chip_label(Decision::Direct), "직접");
     }
 
     #[test]

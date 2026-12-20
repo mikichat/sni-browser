@@ -254,3 +254,15 @@
 
 - VPN 범위를 `auto`와 `all`로 나눴다. `auto`는 VPN 모드가 켜져 있어도 일반 사이트를 직접 보내므로 0.13.0의 "VPN 모드면 직접으로 새지 않음"과 의미가 다르다. 그래서 0.13.0에서 VPN 모드를 켜 둔 설정(`vpn_scope` 키 없음 + `vpn_mode` 켬)은 `all`로 옮겨 기존 동작을 지킨다.
 - 자동 전환은 같은 CONNECT 안에서 한다. 직접 경로의 모든 전략이 실패하면 이미 받은 첫 TLS 레코드를 VPN 출구로 다시 보낸다. 브라우저는 재시도 없이 그 연결을 그대로 쓴다.
+
+## 2026-12-21 라운드 24 — 사이트별 VPN 경로 UI·설정 워커 결정
+
+- 범위 값의 원천은 `RouteTable`이다. `Settings.vpn_scope`와 App은 따로 들지 않고 `routes.scope()`에서 읽어 저장한다. 표와 설정이 어긋나지 않게 하려는 것이다.
+- `vpn_scope` 마이그레이션: 키가 없거나 모르는 값이면 `vpn_mode`를 본다(켜져 있었으면 all, 아니면 auto). 모르는 값을 키 없음과 같이 다룬 것은 다른 설정 키의 잘못된 값 처리와 맞추기 위해서다.
+- `SiteRule.route`는 명세대로 `Option<String>`이다. `direct`·`vpn`만 통과하고 `auto`는 `None`으로 둔다. 변환은 `SiteRoute::parse`로 한다.
+- 경로만 있는 규칙은 사이트 설정이 아니다(`has_site_settings`). 우회 패널의 "이 사이트에만 적용"과 "이 사이트 설정 지우기"가 이 값으로 판단하므로, 경로를 고른 것만으로 스위치가 켜지지 않는다.
+- "이 사이트에만 적용"을 끄거나 "이 사이트 설정 지우기"를 누르면 `clear_site_settings`로 가림막·팝업·자동재생만 지우고 경로는 남긴다. 경로는 VPN 영역에서 따로 고르는 값이어서 함께 지우면 사용자가 고른 경로가 사라진다.
+- 칩 글자: 명세의 VPN·자동 외에 `Direct`를 "직접"으로 보인다. 명세의 "정도"에 맞춘 최소 확장이다. `bypass_chip`의 `vpn_on: bool`을 `vpn_label: Option<&str>`로 바꿨다. 라벨 결정을 칩 밖에서 하려고 widgets.rs의 기존 함수 시그니처를 한 군데 고쳤다.
+- 학습 목록은 빈 `Vec`과 `// R24 통합` 자리로 둔다. `routes.learned()`가 생기면 그 Vec을 채우고, "해제"의 `routes.forget`을 연결한다.
+- App의 `routes`는 아직 `ProxyConfig`와 다른 Arc다. 생성식은 이 Task 범위 밖이라 건드리지 않았고, 통합 때 `// R24 통합` 주석 자리에서 묶는다.
+- git: 이 브랜치(`mikichat/r24-ui`)에는 upstream이 없어 `git pull`을 할 수 없었다. 지휘자 지시에 따라 push하지 않았다.
