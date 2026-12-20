@@ -22,6 +22,8 @@ pub struct SiteRule {
     pub autoplay: Option<bool>,
     /// 사이트 경로(`direct` 또는 `vpn`). 자동(`auto`)은 저장하지 않으므로 None이다.
     pub route: Option<String>,
+    /// VPN 출구 나라 약자(대문자 두 글자). 경로가 VPN으로 갈 때만 쓴다. 직접·자동으로 바꿔도 남긴다.
+    pub country: Option<String>,
 }
 
 /// 사이트별 설정 모음과 저장 위치다. 저장은 `save`를 명시적으로 불러야 한다.
@@ -39,10 +41,10 @@ impl SiteRule {
 
     /// 설정 값이 하나도 없으면 true다. 이런 규칙은 저장하지 않는다.
     fn is_empty(&self) -> bool {
-        !self.has_site_settings() && self.route.is_none()
+        !self.has_site_settings() && self.route.is_none() && self.country.is_none()
     }
 
-    /// 허용되지 않은 팝업 정책과 경로 문자열을 지운다.
+    /// 허용되지 않은 팝업 정책과 경로 문자열, 잘못된 나라 약자를 지운다.
     fn sanitize(&mut self) {
         if self.popup_policy.as_deref().is_some_and(|p| !is_valid_popup_policy(p)) {
             self.popup_policy = None;
@@ -50,7 +52,14 @@ impl SiteRule {
         if self.route.as_deref().is_some_and(|r| !is_valid_route(r)) {
             self.route = None;
         }
+        self.country = self.country.take().and_then(|c| normalize_country(&c));
     }
+}
+
+/// VPN 출구 나라 약자를 정규화한다. 앞뒤 공백을 떼고 대문자로 바꾼 뒤 영문 두 글자일 때만 남긴다. 아니면 None이다.
+pub fn normalize_country(raw: &str) -> Option<String> {
+    let code = raw.trim().to_ascii_uppercase();
+    (code.len() == 2 && code.bytes().all(|b| b.is_ascii_uppercase())).then_some(code)
 }
 
 /// 팝업 정책 문자열이 허용된 값(`background`, `tab`, `fake`, `block`, `same`)인지 본다.
@@ -88,11 +97,26 @@ pub fn clear_site_settings(sites: &mut SiteSettings, domain: &str) {
     });
 }
 
-/// 저장된 모든 사이트 경로를 경로 표에 넣는다. 시작할 때 한 번 부른다.
+/// 사이트의 VPN 출구 나라를 바꾼다. `None`이면 지운다(아무 나라). 잘못된 약자도 `None`으로 본다.
+/// 규칙과 표를 함께 갱신한다. 파일에는 `save`를 불러야 쓴다. 빈 도메인이면 아무 일도 하지 않는다.
+pub fn set_site_country(sites: &mut SiteSettings, routes: &RouteTable, domain: &str, country: Option<&str>) {
+    let key = normalize_domain(domain);
+    if key.is_empty() {
+        return;
+    }
+    let country = country.and_then(normalize_country);
+    sites.set(&key, |rule| rule.country = country.clone());
+    routes.set_country(&key, country.as_deref());
+}
+
+/// 저장된 모든 사이트 경로와 출구 나라를 경로 표에 넣는다. 시작할 때 한 번 부른다.
 pub fn apply_site_routes(sites: &SiteSettings, routes: &RouteTable) {
     for rule in sites.list() {
         if let Some(route) = rule.route.as_deref().and_then(SiteRoute::parse) {
             routes.set_override(&rule.domain, route);
+        }
+        if let Some(country) = rule.country.as_deref() {
+            routes.set_country(&rule.domain, Some(country));
         }
     }
 }
@@ -214,6 +238,9 @@ fn rule_to_json(rule: &SiteRule) -> String {
     if let Some(r) = &rule.route {
         out.push_str(&format!(", \"route\": {}", json_str(r)));
     }
+    if let Some(c) = &rule.country {
+        out.push_str(&format!(", \"country\": {}", json_str(c)));
+    }
     out.push('}');
     out
 }
@@ -252,6 +279,7 @@ fn rule_from_json(item: &Json) -> Option<SiteRule> {
         popup_policy: get(fields, "popup_policy").and_then(Json::as_str).map(str::to_string),
         autoplay: get(fields, "autoplay").and_then(Json::as_bool),
         route: get(fields, "route").and_then(Json::as_str).map(str::to_string),
+        country: get(fields, "country").and_then(Json::as_str).map(str::to_string),
     };
     rule.sanitize();
     (!rule.is_empty()).then_some(rule)
@@ -944,5 +972,122 @@ mod tests {
         assert_eq!(routes.override_for("direct.com"), SiteRoute::Direct);
         assert_eq!(routes.decide("www.direct.com"), Decision::Direct);
         assert_eq!(routes.decide("other.org"), Decision::Vpn, "전체 범위의 기본 경로");
+    }
+
+    #[test]
+    fn normalize_country_keeps_only_two_ascii_letters_uppercased() {
+        assert_eq!(normalize_country(" jp "), Some("JP".to_string()));
+        assert_eq!(normalize_country("Us"), Some("US".to_string()));
+        for bad in ["", " ", "J", "JPN", "J1", "K-", "한국"] {
+            assert_eq!(normalize_country(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn country_round_trips_through_save_and_load() {
+        let dir = TempDir::new("country");
+        let mut s = SiteSettings::load(&dir.file());
+        s.set("vpn.com", |r| {
+            r.route = Some("vpn".to_string());
+            r.country = Some("jp".to_string());
+        });
+        s.set("only-country.com", |r| r.country = Some("KR".to_string()));
+        s.save().expect("저장");
+        let text = fs::read_to_string(dir.file()).expect("읽기");
+        assert!(text.contains("\"country\": \"JP\""));
+
+        let loaded = SiteSettings::load(&dir.file());
+        let before: Vec<SiteRule> = s.list().into_iter().cloned().collect();
+        let after: Vec<SiteRule> = loaded.list().into_iter().cloned().collect();
+        assert_eq!(before, after);
+        assert_eq!(loaded.rule_for_host("only-country.com").unwrap().country.as_deref(), Some("KR"));
+    }
+
+    #[test]
+    fn invalid_country_is_ignored_on_set_and_on_load() {
+        let mut s = SiteSettings::default();
+        s.set("bad.com", |r| r.country = Some("JPN".to_string()));
+        assert!(s.list().is_empty(), "잘못된 나라만 있으면 규칙도 남지 않는다");
+
+        let dir = TempDir::new("country-bad");
+        write_text(
+            &dir.file(),
+            r#"{"sites": [
+                {"domain": "a.com", "country": "jp"},
+                {"domain": "b.com", "country": "JPN", "autoplay": true},
+                {"domain": "c.com", "country": 7, "route": "vpn"},
+                {"domain": "d.com", "country": "  "}
+            ]}"#,
+        );
+        let s = SiteSettings::load(&dir.file());
+        assert_eq!(s.rule_for_host("a.com").unwrap().country.as_deref(), Some("JP"));
+        let b = s.rule_for_host("b.com").unwrap();
+        assert_eq!(b.country, None);
+        assert_eq!(b.autoplay, Some(true));
+        let c = s.rule_for_host("c.com").unwrap();
+        assert_eq!(c.country, None);
+        assert_eq!(c.route.as_deref(), Some("vpn"));
+        assert!(s.rule_for_host("d.com").is_none());
+    }
+
+    #[test]
+    fn set_site_country_updates_rule_and_table_together() {
+        let routes = RouteTable::new(VpnScope::Auto);
+        let mut s = SiteSettings::default();
+        set_site_route(&mut s, &routes, "example.com", SiteRoute::Vpn);
+        set_site_country(&mut s, &routes, "example.com", Some(" jp "));
+        assert_eq!(s.rule_for_host("example.com").unwrap().country.as_deref(), Some("JP"));
+        assert_eq!(routes.country_for("www.example.com").as_deref(), Some("JP"));
+
+        // 경로를 직접으로 바꿔도 나라 지정은 남고, 다시 VPN으로 바꾸면 그대로 복원된다.
+        set_site_route(&mut s, &routes, "example.com", SiteRoute::Direct);
+        assert_eq!(s.rule_for_host("example.com").unwrap().country.as_deref(), Some("JP"));
+        assert_eq!(routes.country_for("example.com").as_deref(), Some("JP"));
+        set_site_route(&mut s, &routes, "example.com", SiteRoute::Vpn);
+        assert_eq!(routes.country_for("example.com").as_deref(), Some("JP"));
+
+        // 아무 나라는 규칙과 표 둘 다에서 지운다. 경로는 남는다.
+        set_site_country(&mut s, &routes, "example.com", None);
+        assert_eq!(s.rule_for_host("example.com").unwrap().country, None);
+        assert_eq!(routes.country_for("example.com"), None);
+        assert_eq!(s.rule_for_host("example.com").unwrap().route.as_deref(), Some("vpn"));
+
+        // 잘못된 약자는 아무 나라와 같다. 빈 도메인은 아무 일도 하지 않는다.
+        set_site_country(&mut s, &routes, "example.com", Some("XYZ"));
+        assert_eq!(routes.country_for("example.com"), None);
+        set_site_country(&mut s, &routes, "  .  ", Some("US"));
+        assert_eq!(domains(&s), ["example.com"]);
+    }
+
+    #[test]
+    fn apply_site_routes_also_loads_countries() {
+        let dir = TempDir::new("apply-country");
+        write_text(
+            &dir.file(),
+            r#"{"sites": [
+                {"domain": "vpn.com", "route": "vpn", "country": "jp"},
+                {"domain": "kr.com", "country": "KR"}
+            ]}"#,
+        );
+        let s = SiteSettings::load(&dir.file());
+        let routes = RouteTable::new(VpnScope::Auto);
+        apply_site_routes(&s, &routes);
+        assert_eq!(routes.country_for("www.vpn.com").as_deref(), Some("JP"));
+        assert_eq!(routes.country_for("kr.com").as_deref(), Some("KR"));
+        assert_eq!(routes.country_for("other.org"), None);
+        assert_eq!(routes.override_for("kr.com"), SiteRoute::Auto, "나라만 있는 규칙은 경로를 정하지 않는다");
+    }
+
+    #[test]
+    fn clear_site_settings_keeps_country() {
+        let mut s = SiteSettings::default();
+        s.set("example.com", |r| {
+            r.autoplay = Some(true);
+            r.country = Some("JP".to_string());
+        });
+        clear_site_settings(&mut s, "example.com");
+        let rule = s.rule_for_host("example.com").unwrap();
+        assert!(!rule.has_site_settings());
+        assert_eq!(rule.country.as_deref(), Some("JP"));
     }
 }
