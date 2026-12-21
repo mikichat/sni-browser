@@ -52,9 +52,10 @@ const NAME_TTL: Duration = Duration::from_secs(60);
 /// 출구 하나의 이름 풀이 캐시 항목 상한. 넘으면 비운다.
 const NAME_CACHE_MAX: usize = 256;
 /// 출구 안 DNS 첫 질의 제한 시간. 시간 초과면 새 id로 한 번 더 묻는다.
-const DNS_FIRST_TIMEOUT: Duration = if cfg!(test) { Duration::from_millis(150) } else { Duration::from_secs(1) };
+/// 테스트 빌드에서도 줄이지 않는다. 실제 망 라이브 테스트가 제품과 같은 이름 풀이 예산을 써야 한다.
+const DNS_FIRST_TIMEOUT: Duration = Duration::from_secs(1);
 /// 출구 안 DNS 재질의 제한 시간. 첫 질의와 합쳐 3초를 넘지 않는다.
-const DNS_RETRY_TIMEOUT: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(2) };
+const DNS_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
 /// PUSH_REPLY에 DNS가 없을 때 쓰는 출구 안 DNS 서버.
 const DEFAULT_DNS: Ipv4Addr = Ipv4Addr::new(8, 8, 8, 8);
 const DNS_PORT: u16 = 53;
