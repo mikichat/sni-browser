@@ -186,12 +186,36 @@ struct State {
     latency: HashMap<String, f64>,
     /// 국가별 출구 묶음. 키는 대문자 국가 약자다.
     countries: HashMap<String, CountryPool>,
+    /// 기본 출구 후보의 국가 필터(시작할 때 받은 값). 큐가 바닥나면 이 필터로 목록 전체에서 큐를 다시 만든다.
+    pool_countries: Vec<String>,
 }
 
 impl State {
     /// 지금 시도할 수 있는 후보의 위치다. 최근에 실패해 막힌 서버는 건너뛴다.
     fn candidate_at(&self, now: Instant) -> Option<usize> {
         self.queue.iter().position(|s| !self.failed.blocked(&server_key(s), now))
+    }
+
+    /// 시도할 후보가 없고 기본 출구가 `target`보다 적으며 접속 중인 시도도 없으면 목록 전체에서 큐를 다시 만든다.
+    /// 국가 필터를 걸어 가까운 순으로 두고, 지금 붙어 있는 서버(기본·국가 출구)는 뺀다.
+    /// 최근 실패한 서버도 큐에는 들어가지만 `FAIL_MEMORY`가 지날 때까지 `candidate_at`이 건너뛴다.
+    /// 긴 세션에서 큐가 소모되어 출구가 0까지 줄고 회복하지 않던 문제를 막는다.
+    fn rebuild_queue(&mut self, now: Instant, target: usize) {
+        if self.stopped
+            || self.exits.len() >= target
+            || self.reserved > 0
+            || self.servers.is_empty()
+            || self.candidate_at(now).is_some()
+        {
+            return;
+        }
+        // 출구의 addr는 server_key와 같은 `ip:port`다.
+        let connected: Vec<String> = self.all_exits().iter().map(|e| e.addr.clone()).collect();
+        let candidates: Vec<VpnServer> = pool_candidates(&self.servers, &self.pool_countries)
+            .into_iter()
+            .filter(|s| !connected.contains(&server_key(s)))
+            .collect();
+        self.queue = VecDeque::from(latency_order(candidates, &self.latency));
     }
 
     /// 기본 출구와 국가 출구를 모두 합친 지금 연결된 출구 수다.
@@ -427,6 +451,8 @@ impl Core {
                 servers: Vec::new(),
                 latency: HashMap::new(),
                 countries: HashMap::new(),
+                // 시작할 때 국가 필터로 채운다. 비어 있으면 전체다.
+                pool_countries: Vec::new(),
             }),
             ready: Condvar::new(),
             clock,
@@ -485,12 +511,21 @@ impl Core {
             let mut st = self.lock();
             st.servers = servers;
             st.latency = latency;
+            st.pool_countries = countries;
         }
         self.set_queue(VecDeque::from(candidates.clone()));
         let measurer = Arc::clone(&self);
         thread::spawn(move || measurer.measure_and_rank(candidates, appdata_dir));
-        self.fill(SPARE_ATTEMPTS);
-        self.finish_boot();
+        // 첫 연결 시도는 기다리지 않고 돌아와 상태 점검 루프가 바로 돈다.
+        // 시작 단계는 이 시도들이 모두 끝난 뒤 한 번만 끝낸다.
+        let attempts = self.fill(SPARE_ATTEMPTS);
+        let booter = Arc::clone(&self);
+        thread::spawn(move || {
+            for attempt in attempts {
+                let _ = attempt.join();
+            }
+            booter.finish_boot();
+        });
     }
 
     /// 빠른 시작 순서에 쓸 서버별 지연(ms). 측정 캐시가 후보 절반 이상을 덮으면 캐시만 쓰고,
@@ -677,10 +712,20 @@ impl Core {
                 COUNTRY_IDLE.as_secs() / 60
             ));
         }
-        // NetStack을 내리는 일은 상태 락 밖에서 한다.
-        drop(dead);
-        drop(idle);
-        self.fill(0);
+        // 빠진 출구의 서버는 실패로 기억해 `FAIL_MEMORY` 동안 다시 고르지 않는다. addr는 server_key와 같은 `ip:port`다.
+        if !dead.is_empty() {
+            let mut st = self.lock();
+            for (exit, _) in &dead {
+                st.failed.mark(&exit.addr, now);
+            }
+        }
+        // NetStack을 내리는 일(종료 신호와 join)은 상태 락 밖, 따로 띄운 스레드에서 한다.
+        // 멈춘 터널 스레드가 있어도 점검 루프는 막히지 않는다.
+        if !dead.is_empty() || !idle.is_empty() {
+            thread::spawn(move || drop((dead, idle)));
+        }
+        // 교체 시도는 기다리지 않는다. 핸드셰이크가 길어도 다음 점검이 제때 돈다.
+        drop(self.fill(0));
         for code in refill {
             self.start_country_attempts(&code);
         }
@@ -733,27 +778,35 @@ impl Core {
     /// 목표 수에 `spare`를 더한 자리에서 지금 있는 출구와 접속 중인 자리를 뺀 수다.
     /// 출구가 목표 수에 찼거나 시도할 후보가 없으면 0이다.
     fn missing(&self, spare: usize) -> usize {
+        let now = self.now();
         let st = self.lock();
-        if st.exits.len() >= self.target || st.candidate_at(Instant::now()).is_none() {
+        if st.exits.len() >= self.target || st.candidate_at(now).is_none() {
             return 0;
         }
         (self.target + spare).saturating_sub(st.exits.len() + st.reserved)
     }
 
-    /// 빈 자리마다 워커 하나를 띄워 후보를 순위대로 시도한다. 워커들이 끝날 때까지 기다린다.
-    fn fill(&self, spare: usize) {
+    /// 빈 자리마다 자리를 잡고 워커 스레드 하나를 띄워 후보를 순위대로 시도한다.
+    /// 핸드셰이크를 기다리지 않고 워커 핸들을 돌려준다. 상태 점검은 핸들을 버리고, 시작 단계는 핸들로 끝을 기다린다.
+    /// 시도할 후보가 없으면 먼저 목록 전체에서 큐를 다시 만든다.
+    fn fill(self: &Arc<Self>, spare: usize) -> Vec<thread::JoinHandle<()>> {
+        let now = self.now();
+        self.lock().rebuild_queue(now, self.target);
         let need = self.missing(spare);
-        thread::scope(|scope| {
-            for _ in 0..need {
-                scope.spawn(|| self.fill_one(spare));
+        let mut workers = Vec::with_capacity(need);
+        for _ in 0..need {
+            if !self.reserve(spare) {
+                break;
             }
-        });
+            let worker = Arc::clone(self);
+            workers.push(thread::spawn(move || worker.fill_one()));
+        }
+        workers
     }
 
-    fn fill_one(&self, spare: usize) {
-        if !self.reserve(spare) {
-            return;
-        }
+    /// 잡아 둔 자리 하나로 후보를 순위대로 시도한다. 성공하면 출구로 넣고 끝낸다.
+    /// 출구가 목표 수에 차면 다음 후보를 꺼내지 않고 자리를 푼다.
+    fn fill_one(&self) {
         while let Some(server) = self.next_candidate() {
             match self.connector.connect(&server, HANDSHAKE_TIMEOUT) {
                 Ok(link) => {
@@ -761,13 +814,15 @@ impl Core {
                     return;
                 }
                 Err(e) => {
-                    self.lock().failed.mark(&server_key(&server), Instant::now());
+                    let now = self.now();
+                    self.lock().failed.mark(&server_key(&server), now);
                     self.log(format!("출구 건너뜀: {} ({}:{}) — {e}", server.host, server.ip, server.config.remote_port));
                 }
             }
         }
-        self.release();
-        self.log("VPN 후보 서버를 모두 시도했습니다");
+        if self.release() {
+            self.log("VPN 후보 서버를 모두 시도했습니다");
+        }
     }
 
     /// 출구가 목표 수보다 적고 목표 수에 `spare`를 더한 자리가 남았으면 자리 하나를 잡는다.
@@ -780,17 +835,21 @@ impl Core {
         true
     }
 
-    fn release(&self) {
+    /// 잡아 둔 자리를 푼다. 풀이 켜져 있고 출구가 아직 목표 수보다 적으면(후보가 바닥난 경우) true다.
+    fn release(&self) -> bool {
         let mut st = self.lock();
         st.reserved = st.reserved.saturating_sub(1);
+        !st.stopped && st.exits.len() < self.target
     }
 
+    /// 다음에 시도할 후보를 큐에서 꺼낸다. 풀이 꺼졌거나 출구가 목표 수에 찼으면 None이다.
     fn next_candidate(&self) -> Option<VpnServer> {
+        let now = self.now();
         let mut st = self.lock();
-        if st.stopped {
+        if st.stopped || st.exits.len() >= self.target {
             return None;
         }
-        let at = st.candidate_at(Instant::now())?;
+        let at = st.candidate_at(now)?;
         st.queue.remove(at)
     }
 
@@ -803,6 +862,10 @@ impl Core {
             st.reserved = st.reserved.saturating_sub(1);
             let total = st.total_exits();
             if st.stopped || st.exits.len() >= self.target || total >= TOTAL_EXITS_MAX {
+                // 연결은 버리되, 여분 시도로 넘치게 붙은 가까운 서버는 다음 교체 후보로 큐 앞에 되돌린다.
+                if !st.stopped {
+                    st.queue.push_front(server.clone());
+                }
                 return;
             }
             st.exits.push(Arc::clone(&exit));
@@ -2171,7 +2234,7 @@ mod tests {
         );
         let kr_server = server("kr-1", "KR", [10, 0, 0, 2]);
         core.set_queue(VecDeque::from(vec![kr_server.clone()]));
-        core.fill(0);
+        fill_wait(&core, 0);
         assert_eq!(exit_hosts(&core), vec!["kr-1"]);
         set_servers(&core, vec![server("jp-1", "JP", [10, 0, 0, 1]), kr_server]);
         attempts.lock().unwrap().clear();
@@ -2369,7 +2432,7 @@ mod tests {
             .map(|(i, h)| server(h, "ZZ", [10, 1, 0, i as u8 + 1]))
             .collect();
         core.set_queue(VecDeque::from(default_servers.clone()));
-        core.fill(0);
+        fill_wait(&core, 0);
         assert_eq!(exit_hosts(&core).len(), 6);
 
         let mut servers = default_servers;
@@ -2445,7 +2508,7 @@ mod tests {
         let router = TestRouter::new(first_healthy());
         let core = core_with(1, Arc::clone(&router), vec![("jp-1", Plan::Up(up.clone()))]);
         core.set_queue(VecDeque::from(vec![server("jp-1", "JP", [203, 0, 113, 1])]));
-        core.fill(0);
+        fill_wait(&core, 0);
         let pool = ExitPool { core: Arc::clone(&core) };
 
         let (first, _) = pool.dial("Example.com", 80, Duration::from_secs(5)).unwrap();
@@ -2467,7 +2530,7 @@ mod tests {
             vec![("aa", Plan::Up(broken.clone())), ("bb", Plan::Up(good.clone()))],
         );
         core.set_queue(VecDeque::from(vec![server("aa", "AA", [10, 0, 0, 1]), server("bb", "BB", [10, 0, 0, 2])]));
-        core.fill(0);
+        fill_wait(&core, 0);
         let aa = exit_id(&core, "aa");
         let bb = exit_id(&core, "bb");
         *broken.dead.lock().unwrap() = Some("세션 끊김".to_string());
@@ -2491,7 +2554,7 @@ mod tests {
             vec![("fast", Plan::Up(fast.clone())), ("slow", Plan::Up(slow.clone()))],
         );
         core.set_queue(VecDeque::from(vec![server("fast", "AA", [10, 0, 0, 1]), server("slow", "BB", [10, 0, 0, 2])]));
-        core.fill(0);
+        fill_wait(&core, 0);
         let fast_id = exit_id(&core, "fast");
         let pool = ExitPool { core: Arc::clone(&core) };
 
@@ -2520,7 +2583,7 @@ mod tests {
         let router = TestRouter::new(first_healthy());
         let core = core_with(1, router, vec![("jp-1", Plan::Up(Up::new(0)))]);
         core.set_queue(VecDeque::from(vec![server("jp-1", "JP", [203, 0, 113, 1])]));
-        core.fill(0);
+        fill_wait(&core, 0);
         let pool = ExitPool { core: Arc::clone(&core) };
         assert!(pool.dial("2001:db8::1", 80, Duration::from_secs(1)).is_err());
         assert_eq!(core.lock().exits[0].fails.load(Ordering::Relaxed), 0);
@@ -2547,7 +2610,7 @@ mod tests {
             server("ok-2", "JP", [10, 0, 0, 4]),
             server("ok-3", "JP", [10, 0, 0, 5]),
         ]));
-        core.fill(0);
+        fill_wait(&core, 0);
         assert_eq!(exit_hosts(&core), vec!["ok-1", "ok-2", "ok-3"]);
     }
 
@@ -2569,13 +2632,18 @@ mod tests {
             server("b", "JP", [10, 0, 0, 2]),
             server("c", "JP", [10, 0, 0, 3]),
         ]));
-        core.fill(0);
+        fill_wait(&core, 0);
         assert_eq!(exit_hosts(&core), vec!["a", "b"]);
         let a_id = exit_id(&core, "a");
 
         *a.dead.lock().unwrap() = Some("ping-restart 동안 응답 없음".to_string());
         core.health_check();
-        assert_eq!(exit_hosts(&core), vec!["b", "c"], "끊긴 출구 자리에 다음 순위 서버가 들어간다");
+        // 교체는 health_check가 기다리지 않으므로 붙을 때까지 본다.
+        assert!(
+            wait_until(|| exit_hosts(&core) == ["b", "c"], Duration::from_secs(3)),
+            "끊긴 출구 자리에 다음 순위 서버가 들어간다: {:?}",
+            exit_hosts(&core)
+        );
         assert_eq!(*router.forgotten.lock().unwrap(), vec![a_id]);
     }
 
@@ -2584,7 +2652,7 @@ mod tests {
         let router = TestRouter::new(first_healthy());
         let core = core_with(1, Arc::clone(&router), vec![("jp-1", Plan::Up(Up::new(0)))]);
         core.set_queue(VecDeque::from(vec![server("jp-1", "JP", [10, 0, 0, 1])]));
-        core.fill(0);
+        fill_wait(&core, 0);
         let exit = Arc::clone(&core.lock().exits[0]);
         exit.record_failure();
         exit.record_failure();
@@ -2612,7 +2680,7 @@ mod tests {
         let pool = ExitPool { core: Arc::clone(&core) };
         assert_eq!(pool.status().summary, "목록 받는 중");
         core.set_queue(VecDeque::from(vec![server("a", "JP", [10, 0, 0, 1]), server("b", "KR", [10, 0, 0, 2])]));
-        core.fill(0);
+        fill_wait(&core, 0);
         let status = pool.status();
         assert!(status.running);
         assert_eq!(status.summary, "출구 2/2 연결됨");
@@ -2625,7 +2693,7 @@ mod tests {
         let router = TestRouter::new(first_healthy());
         let core = core_with(1, Arc::clone(&router), vec![("jp-1", Plan::Up(Up::new(0)))]);
         core.set_queue(VecDeque::from(vec![server("jp-1", "JP", [10, 0, 0, 1])]));
-        core.fill(0);
+        fill_wait(&core, 0);
         let id = exit_id(&core, "jp-1");
         let pool = ExitPool { core: Arc::clone(&core) };
 
@@ -2690,6 +2758,7 @@ mod tests {
             servers: Vec::new(),
             latency: HashMap::new(),
             countries: HashMap::new(),
+            pool_countries: Vec::new(),
         };
         state.failed.mark(&key_a, t0);
         assert_eq!(state.candidate_at(t0 + Duration::from_secs(29 * 60)), Some(1), "30분 안에는 건너뛴다");
@@ -2701,12 +2770,12 @@ mod tests {
         let router = TestRouter::new(first_healthy());
         let core = core_with(1, router, vec![("bad", Plan::Down("AUTH_FAILED"))]);
         core.set_queue(VecDeque::from(vec![server("bad", "JP", [10, 0, 0, 1])]));
-        core.fill(0);
+        fill_wait(&core, 0);
         assert!(core.lock().exits.is_empty());
         assert!(core.lock().queue.is_empty(), "실패한 서버는 큐에서 한 번 뽑힌다");
 
         core.set_queue(VecDeque::from(vec![server("bad", "JP", [10, 0, 0, 1])]));
-        core.fill(0);
+        fill_wait(&core, 0);
         assert_eq!(core.lock().queue.len(), 1, "기억 안의 서버는 다시 시도하지 않고 큐에 남는다");
         assert_eq!(core.missing(0), 0, "시도할 후보가 없으면 빈 자리를 채우지 않는다");
     }
@@ -2730,7 +2799,7 @@ mod tests {
             server("c", "JP", [10, 0, 0, 3]),
             server("d", "JP", [10, 0, 0, 4]),
         ]));
-        core.fill(SPARE_ATTEMPTS);
+        fill_wait(&core, SPARE_ATTEMPTS);
         assert_eq!(exit_hosts(&core).len(), 2, "목표 수만 남기고 여분으로 붙은 연결은 닫는다");
         assert_eq!(core.lock().reserved, 0);
     }
@@ -2938,5 +3007,211 @@ mod tests {
         eprintln!("출구 {id} 응답: {head:?}");
         assert!(response.starts_with(b"HTTP/1.1 200"), "{head:?}");
         pool.shutdown();
+    }
+
+    // ---- r26-fill ----
+
+    /// 빈 자리를 채우고, 띄운 워커가 모두 끝날 때까지(최대 5초) 기다린다. fill은 핸드셰이크를 기다리지 않는다.
+    fn fill_wait(core: &Arc<Core>, spare: usize) {
+        let workers = core.fill(spare);
+        assert!(
+            wait_until(|| workers.iter().all(|w| w.is_finished()), Duration::from_secs(5)),
+            "채우기 워커가 5초 안에 끝나야 한다"
+        );
+    }
+
+    fn queue_hosts(core: &Core) -> Vec<String> {
+        core.lock().queue.iter().map(|s| s.host.clone()).collect()
+    }
+
+    #[test]
+    fn health_check_does_not_wait_for_slow_replacement_handshakes() {
+        let a = Up::new(0);
+        let b = Up::new(0);
+        let slow = Duration::from_millis(800);
+        let router = TestRouter::new(first_healthy());
+        let core = core_with(
+            2,
+            router,
+            vec![
+                ("a", Plan::Up(a.clone())),
+                ("b", Plan::Up(b.clone())),
+                ("slow-1", Plan::SlowDown(slow, "핸드셰이크 시간 초과")),
+                ("slow-2", Plan::SlowDown(slow, "핸드셰이크 시간 초과")),
+                ("slow-3", Plan::SlowDown(slow, "핸드셰이크 시간 초과")),
+                ("c", Plan::Up(Up::new(0))),
+            ],
+        );
+        core.set_queue(VecDeque::from(vec![
+            server("a", "JP", [10, 0, 0, 1]),
+            server("b", "JP", [10, 0, 0, 2]),
+            server("slow-1", "JP", [10, 0, 0, 3]),
+            server("slow-2", "JP", [10, 0, 0, 4]),
+            server("slow-3", "JP", [10, 0, 0, 5]),
+            server("c", "JP", [10, 0, 0, 6]),
+        ]));
+        fill_wait(&core, 0);
+        assert_eq!(exit_hosts(&core), vec!["a", "b"]);
+
+        *a.dead.lock().unwrap() = Some("세션 끊김".to_string());
+        let started = Instant::now();
+        core.health_check();
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(200), "교체 핸드셰이크를 기다리지 않는다: {took:?}");
+        assert_eq!(exit_hosts(&core), vec!["b"]);
+
+        // 첫 교체가 아직 느린 후보를 시도하는 중에도 다음 점검은 바로 돌아 끊긴 출구를 뺀다.
+        *b.dead.lock().unwrap() = Some("세션 끊김".to_string());
+        let started = Instant::now();
+        core.health_check();
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(200), "두 번째 점검도 기다리지 않는다: {took:?}");
+        assert!(exit_hosts(&core).is_empty(), "끊긴 출구는 다음 점검에서 바로 빠진다");
+        assert_eq!(core.lock().reserved, 2, "빈 자리 2개를 모두 교체 시도 중이다");
+        core.stop();
+    }
+
+    #[test]
+    fn spare_handshakes_over_target_go_back_to_the_front_of_the_queue() {
+        // 네 자리가 모두 후보를 꺼낸 뒤 a, b가 먼저 붙고 c, d는 목표가 찬 뒤에 붙는다.
+        let a = Up::new(100);
+        let router = TestRouter::new(first_healthy());
+        let (core, attempts) = core_with_attempts(
+            2,
+            router,
+            vec![
+                ("a", Plan::Up(a.clone())),
+                ("b", Plan::Up(Up::new(100))),
+                ("c", Plan::Up(Up::new(400))),
+                ("d", Plan::Up(Up::new(400))),
+                ("e", Plan::Up(Up::new(0))),
+            ],
+        );
+        core.set_queue(VecDeque::from(vec![
+            server("a", "JP", [10, 0, 0, 1]),
+            server("b", "JP", [10, 0, 0, 2]),
+            server("c", "JP", [10, 0, 0, 3]),
+            server("d", "JP", [10, 0, 0, 4]),
+            server("e", "JP", [10, 0, 0, 5]),
+        ]));
+        fill_wait(&core, SPARE_ATTEMPTS);
+        assert_eq!(exit_hosts(&core), vec!["a", "b"]);
+        assert_eq!(core.lock().reserved, 0);
+        assert_eq!(attempts.lock().unwrap().len(), 4, "목표 + 여분 2자리만 시도한다");
+        let queue = queue_hosts(&core);
+        let mut front = queue[..2].to_vec();
+        front.sort();
+        assert_eq!(front, vec!["c", "d"], "넘치게 붙은 가까운 서버는 큐 앞으로 되돌아간다: {queue:?}");
+        assert_eq!(queue[2..], ["e"]);
+
+        // 출구 하나가 끊기면 되돌려 둔 가까운 서버가 다음 출구가 된다.
+        let next = queue[0].clone();
+        *a.dead.lock().unwrap() = Some("세션 끊김".to_string());
+        core.health_check();
+        let mut want = vec!["b".to_string(), next];
+        want.sort();
+        assert!(
+            wait_until(|| exit_hosts(&core) == want, Duration::from_secs(3)),
+            "되돌려 둔 서버로 교체한다: {:?}",
+            exit_hosts(&core)
+        );
+    }
+
+    #[test]
+    fn fill_worker_stops_taking_candidates_once_target_is_full() {
+        let router = TestRouter::new(first_healthy());
+        let (core, attempts) = core_with_attempts(
+            2,
+            router,
+            vec![
+                ("a", Plan::Up(Up::new(100))),
+                ("b", Plan::Up(Up::new(100))),
+                ("x", Plan::SlowDown(Duration::from_millis(400), "핸드셰이크 시간 초과")),
+                ("y", Plan::SlowDown(Duration::from_millis(400), "핸드셰이크 시간 초과")),
+                ("e", Plan::Up(Up::new(0))),
+            ],
+        );
+        core.set_queue(VecDeque::from(vec![
+            server("a", "JP", [10, 0, 0, 1]),
+            server("b", "JP", [10, 0, 0, 2]),
+            server("x", "JP", [10, 0, 0, 3]),
+            server("y", "JP", [10, 0, 0, 4]),
+            server("e", "JP", [10, 0, 0, 5]),
+        ]));
+        fill_wait(&core, SPARE_ATTEMPTS);
+        assert_eq!(exit_hosts(&core), vec!["a", "b"]);
+        let tried = attempts.lock().unwrap().clone();
+        assert_eq!(tried.len(), 4, "목표 + 여분 2자리가 a, b, x, y를 시도한다: {tried:?}");
+        assert!(!tried.iter().any(|t| t.starts_with("e:")), "목표가 찬 뒤에는 다음 후보를 꺼내지 않는다: {tried:?}");
+        assert_eq!(queue_hosts(&core), vec!["e"]);
+        assert_eq!(core.lock().reserved, 0);
+    }
+
+    #[test]
+    fn rebuilt_queue_uses_country_filter_and_skips_connected_servers() {
+        let router = TestRouter::new(first_healthy());
+        let (core, attempts) = core_with_attempts(
+            2,
+            router,
+            vec![
+                ("a", Plan::Up(Up::new(0))),
+                ("b", Plan::Up(Up::new(0))),
+                ("kr", Plan::Up(Up::new(0))),
+            ],
+        );
+        let a = server("a", "JP", [10, 0, 0, 1]);
+        set_servers(&core, vec![a.clone(), server("b", "JP", [10, 0, 0, 2]), server("kr", "KR", [10, 0, 0, 3])]);
+        core.lock().pool_countries = vec!["JP".to_string()];
+        core.set_queue(VecDeque::from(vec![a]));
+        fill_wait(&core, 0);
+        assert_eq!(exit_hosts(&core), vec!["a"]);
+        assert!(core.lock().queue.is_empty());
+
+        fill_wait(&core, 0);
+        assert_eq!(exit_hosts(&core), vec!["a", "b"], "큐가 바닥나면 목록에서 다시 만든다");
+        let tried = attempts.lock().unwrap().clone();
+        assert_eq!(tried, vec!["a:Tcp", "b:Tcp"], "붙어 있는 서버와 필터 밖 나라는 고르지 않는다");
+    }
+
+    #[test]
+    fn failed_servers_are_retried_from_the_rebuilt_queue_after_fail_memory() {
+        let clock = Arc::new(Mutex::new(Instant::now()));
+        let reader = Arc::clone(&clock);
+        let b = Up::new(0);
+        let router = TestRouter::new(first_healthy());
+        let (core, attempts) = build_core(
+            1,
+            router,
+            vec![("a", Plan::Down("AUTH_FAILED")), ("b", Plan::Up(b.clone()))],
+            Box::new(move || *reader.lock().unwrap()),
+        );
+        let servers = vec![server("a", "JP", [10, 0, 0, 1]), server("b", "JP", [10, 0, 0, 2])];
+        set_servers(&core, servers.clone());
+        core.set_queue(VecDeque::from(servers));
+        fill_wait(&core, 0);
+        assert_eq!(exit_hosts(&core), vec!["b"]);
+        assert_eq!(*attempts.lock().unwrap(), vec!["a:Tcp", "b:Tcp"]);
+
+        *b.dead.lock().unwrap() = Some("세션 끊김".to_string());
+        core.health_check();
+        assert!(exit_hosts(&core).is_empty());
+        assert_eq!(queue_hosts(&core), vec!["a", "b"], "후보가 바닥나면 목록에서 큐를 다시 만든다");
+        assert_eq!(core.lock().reserved, 0, "실패한 서버와 끊겨 빠진 서버는 기억 안에서 시도하지 않는다");
+
+        *clock.lock().unwrap() += Duration::from_secs(29 * 60);
+        core.health_check();
+        assert_eq!(attempts.lock().unwrap().len(), 2, "30분 전에는 다시 시도하지 않는다");
+
+        *clock.lock().unwrap() += Duration::from_secs(2 * 60);
+        core.health_check();
+        assert!(
+            wait_until(
+                || attempts.lock().unwrap().iter().filter(|t| *t == "a:Tcp").count() == 2,
+                Duration::from_secs(2)
+            ),
+            "기억이 끝나면 a를 다시 시도한다: {:?}",
+            attempts.lock().unwrap()
+        );
+        core.stop();
     }
 }
