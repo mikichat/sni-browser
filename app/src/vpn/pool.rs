@@ -30,6 +30,9 @@ const COUNTRY_EXITS_MAX: usize = 2;
 /// 나라 출구를 채울 때 동시에 시도하는 후보 수. 자원봉사 서버는 죽은 곳이 많아 출구 상한보다 넓게 시도하고,
 /// 상한을 넘겨 붙은 연결은 `commit_country`가 버린다.
 const COUNTRY_PARALLEL: usize = 4;
+/// 목록 받기에 실패했을 때 처음 다시 받기까지 기다리는 시간과 그 상한.
+const LIST_RETRY_FIRST: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(30) };
+const LIST_RETRY_MAX: Duration = Duration::from_secs(300);
 /// 전체 출구 수 상한(기본 출구 + 국가 출구).
 const TOTAL_EXITS_MAX: usize = 10;
 /// 국가 출구를 쓰는 연결이 이 시간 동안 없으면 닫는다.
@@ -435,20 +438,29 @@ impl Core {
     /// 목록을 받고, score·ping 순 상위 후보에 목표 수 + 2개를 바로 동시에 연결한다. 전체 측정은 뒤에서 따로 돈다.
     fn bootstrap(self: Arc<Self>, opts: PoolOptions) {
         let PoolOptions { countries, appdata_dir, list_fetch, .. } = opts;
-        let servers = match acquire_servers(&appdata_dir, list_fetch.as_ref(), &self.log_tx) {
-            Ok((servers, source)) => {
-                self.log(match source {
-                    ListSource::Cache => "VPN 목록: 캐시 사용".to_string(),
-                    ListSource::Fetched => "VPN 목록: 새로 받음".to_string(),
-                    ListSource::Stale => "VPN 목록 받기 실패, 만료된 캐시 사용".to_string(),
-                });
-                servers
-            }
-            Err(e) => {
-                self.log(format!("VPN 목록을 받지 못했습니다: {e}"));
-                self.set_queue(VecDeque::new());
-                self.finish_boot();
-                return;
+        // 목록 서버가 가끔 30초 넘게 응답하지 않는다. 실패하면 기다리던 연결은 풀어 주고,
+        // 30초부터 두 배씩(최대 5분) 늘려 다시 받는다. 예전에는 한 번 실패하면 앱을 다시 켤 때까지 VPN이 멈췄다.
+        let mut retry = LIST_RETRY_FIRST;
+        let servers = loop {
+            match acquire_servers(&appdata_dir, list_fetch.as_ref(), &self.log_tx) {
+                Ok((servers, source)) => {
+                    self.log(match source {
+                        ListSource::Cache => "VPN 목록: 캐시 사용".to_string(),
+                        ListSource::Fetched => "VPN 목록: 새로 받음".to_string(),
+                        ListSource::Stale => "VPN 목록 받기 실패, 만료된 캐시 사용".to_string(),
+                    });
+                    break servers;
+                }
+                Err(e) => {
+                    self.log(format!("VPN 목록을 받지 못했습니다: {e} ({}초 뒤 다시 받습니다)", retry.as_secs()));
+                    self.set_queue(VecDeque::new());
+                    self.finish_boot();
+                    if !self.sleep_unless_stopped(retry) {
+                        return;
+                    }
+                    retry = (retry * 2).min(LIST_RETRY_MAX);
+                    self.lock().booting = true;
+                }
             }
         };
         let candidates = pool_candidates(&servers, &countries);
@@ -564,6 +576,20 @@ impl Core {
     }
 
     /// 시작 단계가 끝났음을 알린다. 첫 출구를 기다리던 dial은 깨어나 결과를 본다.
+    /// `dur` 동안 기다린다. 그사이 풀이 꺼지면 false다(1초마다 확인).
+    fn sleep_unless_stopped(&self, dur: Duration) -> bool {
+        let end = Instant::now() + dur;
+        loop {
+            if self.lock().stopped {
+                return false;
+            }
+            let Some(left) = end.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+                return true;
+            };
+            thread::sleep(left.min(Duration::from_secs(1)));
+        }
+    }
+
     fn finish_boot(&self) {
         self.lock().booting = false;
         self.ready.notify_all();
@@ -2681,6 +2707,40 @@ mod tests {
         assert!(!cache.contains_key(&format!("127.0.0.1:{closed_port}")), "잰 적 없는 서버는 캐시에 없다");
         let _ = std::fs::remove_dir_all(&dir);
         drop(open);
+    }
+
+    #[test]
+    fn list_fetch_failure_is_retried_until_it_succeeds() {
+        // 국가 필터 ZZ로 후보를 비워 실제 서버에는 연결하지 않는다.
+        let text = include_str!("../../tests/fixtures/vpngate_sample.csv").to_string();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let opts = PoolOptions {
+            exits: 1,
+            countries: vec!["ZZ".to_string()],
+            appdata_dir: std::env::temp_dir().join(format!("sni-vpn-retry-{}-{}", std::process::id(), line!())),
+            list_fetch: Box::new(move |_| {
+                // 첫 시도(https·http 두 주소)는 실패, 다음 시도는 성공.
+                if seen.fetch_add(1, Ordering::SeqCst) < 2 {
+                    Err("일시 실패".to_string())
+                } else {
+                    Ok(text.clone())
+                }
+            }),
+        };
+        let (log_tx, log_rx) = mpsc::channel();
+        let router: Arc<dyn Router> = TestRouter::new(first_healthy());
+        let pool = ExitPool::start(opts, router, log_tx);
+        let started = Instant::now();
+        let mut lines = Vec::new();
+        while started.elapsed() < Duration::from_secs(5) && !lines.iter().any(|l: &String| l.contains("VPN 목록: 새로 받음")) {
+            lines.extend(log_rx.try_iter());
+            thread::sleep(Duration::from_millis(20));
+        }
+        pool.shutdown();
+        assert!(lines.iter().any(|l| l.contains("다시 받습니다")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("VPN 목록: 새로 받음")), "실패 뒤 다시 받아야 한다: {lines:?}");
+        assert!(calls.load(Ordering::SeqCst) >= 3);
     }
 
     /// 실제 VPN Gate 출구 2개에 붙은 뒤 한 출구의 서버 TCP를 끊어, 15초 안에 다른 서버로 바뀌고 그 출구의 사이트 고정이 풀리는지 본다.
