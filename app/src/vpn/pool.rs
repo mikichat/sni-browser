@@ -1190,7 +1190,8 @@ impl Core {
 
     /// 헤지 다이얼. 처음 leg들을 한꺼번에 띄우고 먼저 성공한 연결을 쓴다.
     /// 마지막으로 띄운 leg부터 H 안에 성공이 없거나 돌던 leg가 모두 출구 탓으로 실패하면, `exits`에서 아직 안 쓴
-    /// 가장 좋은 건강한 출구로 백업 leg를 하나 더 띄운다(dial마다 최대 `MAX_BACKUPS`개). 이름 오류는 출구를 바꿔도 같으니 바로 돌려준다.
+    /// 가장 좋은 건강한 출구로 백업 leg를 하나 더 띄운다(dial마다 최대 `MAX_BACKUPS`개). 목적지가 거절한 연결(`ConnectionRefused`)도
+    /// H를 기다리지 않고 백업을 바로 띄운다. 이름 오류는 출구를 바꿔도 같으니 바로 돌려준다.
     /// 진 leg는 뒤에서 계속 돈다. 늦게 성공한 연결은 받는 쪽이 없어 버려지며 닫히고, 늦은 실패도 leg 스레드가 라우터에 알린다.
     fn race(
         &self,
@@ -1219,8 +1220,10 @@ impl Core {
                     if is_name_error(&e) {
                         return Err(e);
                     }
+                    let refused = e.kind() == io::ErrorKind::ConnectionRefused;
                     errors.push((id, e));
-                    running == 0
+                    // 돌던 leg가 모두 실패했거나 목적지가 거절한 연결이면 H를 기다리지 않고 바로 백업을 띄운다.
+                    refused || running == 0
                 }
                 Err(_) => hedge_at.is_some_and(|at| Instant::now() >= at),
             };
@@ -3192,7 +3195,11 @@ mod tests {
             .dial("203.0.113.50", 443, Duration::from_millis(1500))
             .expect("백업 출구 C로 열려야 한다");
         assert_eq!(id, c_id);
-        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < HEDGE_MIN,
+            "거절은 모든 leg가 끝나기를 기다리지 않고 백업을 바로 띄운다: {:?}",
+            started.elapsed()
+        );
         assert_eq!(c.dialed.lock().unwrap().len(), 1);
         let reports = router.reports.lock().unwrap().clone();
         assert!(reports.contains(&format!("fail {b_id} 203.0.113.50")), "목적지 거절은 라우터에 알린다: {reports:?}");
@@ -3300,6 +3307,20 @@ mod tests {
         let before = short;
         core.wait_for_exit(&mut short).unwrap();
         assert_eq!(short, before);
+    }
+
+    #[test]
+    fn waiting_for_a_country_exit_leaves_post_wait_budget() {
+        let router = TestRouter::new(first_healthy());
+        // 출구가 80ms 뒤에 붙으므로 wait_country가 실제로 기다린다.
+        let core = core_with(1, router, vec![("jp-1", Plan::Up(Up::new(80)))]);
+        core.set_queue(VecDeque::new());
+        set_servers(&core, vec![server("jp-1", "JP", [10, 0, 0, 1])]);
+        let mut deadline = Instant::now() + Duration::from_secs(1);
+        let exits = core.wait_country("JP", &mut deadline).expect("JP 출구가 붙는다");
+        assert_eq!(exits.len(), 1);
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(left > Duration::from_secs(2), "출구가 생긴 뒤 POST_WAIT_BUDGET을 남긴다: {left:?}");
     }
 
     #[test]
