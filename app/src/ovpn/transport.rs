@@ -200,12 +200,15 @@ impl Transport {
     }
 }
 
+/// Windows `ERROR_IO_PENDING`. 읽기 제한 시간이 끝난 소켓 읽기가 가끔 이 값으로 돌아온다(실사용 기록에서 출구 하나를 잃었다).
+const ERROR_IO_PENDING: i32 = 997;
+
 /// 읽기 제한 시간(또는 논블로킹 읽기에서 데이터 없음)을 나타내는 오류인지.
 pub fn is_timeout(e: &io::Error) -> bool {
     matches!(
         e.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
-    )
+    ) || (cfg!(windows) && e.raw_os_error() == Some(ERROR_IO_PENDING))
 }
 
 #[cfg(test)]
@@ -224,6 +227,14 @@ mod tests {
 
     fn sid(seed: u8) -> [u8; 8] {
         [seed, seed + 1, seed + 2, seed + 3, seed + 4, seed + 5, seed + 6, seed + 7]
+    }
+
+    #[test]
+    fn io_pending_read_error_counts_as_timeout_on_windows() {
+        let pending = io::Error::from_raw_os_error(ERROR_IO_PENDING);
+        assert_eq!(is_timeout(&pending), cfg!(windows), "Windows의 997은 읽기 제한 시간으로 본다");
+        assert!(!is_timeout(&io::Error::from(io::ErrorKind::ConnectionReset)));
+        assert!(is_timeout(&io::Error::from(io::ErrorKind::TimedOut)));
     }
 
     #[test]

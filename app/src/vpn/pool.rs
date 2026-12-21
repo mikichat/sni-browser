@@ -313,6 +313,8 @@ struct Exit {
     open: Arc<AtomicU32>,
     latency_ms: Mutex<Option<f64>>,
     fails: AtomicU32,
+    /// 출구 자체의 왕복 시간(ms). `ExitView::rtt_ms`로 나간다.
+    rtt_ms: Mutex<Option<f64>>,
 }
 
 impl Exit {
@@ -327,7 +329,13 @@ impl Exit {
             open: Arc::new(AtomicU32::new(0)),
             latency_ms: Mutex::new(None),
             fails: AtomicU32::new(0),
+            rtt_ms: Mutex::new(None),
         }
+    }
+
+    /// 부하로 치는 연결 수. 지금은 열린 연결 수와 같다.
+    fn busy_streams(&self) -> u32 {
+        self.open.load(Ordering::Relaxed)
     }
 
     /// 실패 사유. 세션이 끊겼거나 연속 dial 실패가 한계에 닿았으면 Some이다.
@@ -346,6 +354,8 @@ impl Exit {
             latency_ms: *lock_recover(&self.latency_ms),
             open_streams: self.open.load(Ordering::Relaxed),
             healthy: self.failure_reason().is_none(),
+            rtt_ms: *lock_recover(&self.rtt_ms),
+            busy_streams: self.busy_streams(),
         }
     }
 
@@ -2319,6 +2329,8 @@ mod tests {
             latency_ms,
             open_streams,
             healthy,
+            rtt_ms: None,
+            busy_streams: open_streams,
         };
         let views = vec![
             view(1, 2, Some(10.0), true),

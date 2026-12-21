@@ -440,3 +440,17 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 - [x] `vpn_bench --country JP` 옵션 추가(example.com:80 GET, 2MB 다운로드 처리량)
 - [x] 실측(2026-12-21, 최신 목록 1,333,709바이트, `--country JP`): JP 출구 1(vpn615046637) 연결 1.01초(다른 JP 후보 1곳 AUTH_FAILED 건너뜀), example.com 200 OK 928바이트, 2MB 다운로드 0.61초 3.26 MB/s
 - [x] 검증: `cargo build` 경고 0, `cargo test` 899 통과·0 실패·16 무시(기준 889 + 신규 10)
+
+## 라운드 26 — 병렬 VPN 경로 개선 (워크플로 구현 5 + 검토)
+
+배경: 분석 4관점 결과는 `chat-scratch/.../r26-findings.md`(저장소 밖). 계획은 `docs/vpn-mode-plan.md` "병렬 경로 개선 (R26)".
+
+- [x] 사용자 기록 확인: 유휴 뒤 조용히 죽은 출구 2곳(연속 실패 7·8회 뒤 제외), `os error 997`로 출구 1곳 잃음, SOFT_RESET 0건
+- [x] 계약: `ExitView.rtt_ms`·`busy_streams`, `Exit.rtt_ms`·`busy_streams()` 자리, Windows 997을 읽기 시간 초과로(테스트 1개), `cargo test` 918 통과
+- [ ] r26-dial: 헤지 다이얼·오류 분류·최소 예산·fallback 점수·같은 사이트 동시 첫 연결
+- [ ] r26-busy: 바쁜 연결 수·DNS 재전송
+- [ ] r26-probe: 출구 탐침·rtt_ms·탐침 무응답 제외·실패 한계 확인
+- [ ] r26-fill: 비동기 교체·남는 서버 되돌림·큐 다시 만들기·내리기 분리·TCP 쓰기 제한
+- [ ] r26-route: 점수(rtt·busy)·CDN 점수·vpn_bench 라우터 모드와 연결 꼬리 측정
+- [ ] 병합·`cargo test`·경고 0
+- [ ] 실측: vpn_bench 꼬리·처리량 전후, 격리 앱에서 VPN 사이트 열기

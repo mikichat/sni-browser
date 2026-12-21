@@ -276,3 +276,12 @@
 - `Session::connect_udp`는 이 브랜치(a3946fe)에서 아직 미지원 오류를 돌려주므로 UDP 후보는 시도하면 실패로 기억된다. r25-udp 병합 뒤 그대로 동작한다.
 - `SiteRouter`는 고정 출구 id가 이번 route 호출의 출구 목록에 없으면(다른 묶음의 출구) 그 고정을 지우고 새 묶음에서 경쟁한다. 같은 사이트가 기본 출구에 고정된 뒤 국가 출구로 바뀌어도 다시 고정된다.
 - 실측 `vpn_bench --country JP`: JP 출구 1(vpn615046637) 1.01초 연결, example.com:80 200 OK, speed.cloudflare.com 2MB 0.61초 3.26 MB/s. 기본 출구 후보는 `countries: ["__none__"]`로 비워 국가 경로만 쓴다.
+
+## 2026-12-21 라운드 26 — 병렬 VPN 경로 개선 (지휘자 결정)
+
+- 사용자 요청 "병렬 vpn 부분 좀더 개선". 세션에 ultracode가 켜져 있어 Orca 워커 대신 Workflow 에이전트로 분석·구현·검토를 돌린다. 구현 에이전트는 지휘자가 만든 워크트리(`orca/workspaces/unicornhttps/r26-*`)에서 커밋만 하고, 병합·푸시는 지휘자가 한다.
+- 디스크가 97%(남은 37 GB)라 새 target 폴더를 만들지 않고 끝난 워커의 `%TEMP%\sni-targets\mikichat-r2x-*`를 재사용한다(의존성 빌드가 이미 있다).
+- 분석에서 나온 항목 중 대역폭 기반 느린 출구 교체는 넣지 않는다. bytes_in 증분은 수요와 용량을 나누기 어려워 추정이 되고, 실측(vpn_bench) 없이 교체 규칙을 정하면 멀쩡한 출구를 버릴 수 있다.
+- SOFT_RESET 재협상은 사용자 기록 1.1 MB에 0건이라 미룬다.
+- 997(ERROR_IO_PENDING): MSDN상 SO_RCVTIMEO 시간 초과 뒤 소켓 상태는 정의되지 않는다고 되어 있지만, 실제로는 읽을 데이터가 아직 없다는 뜻으로 돌아온 것이라 시간 초과로 보고 다음 읽기를 계속한다. 이 값 때문에 출구가 진짜로 죽었다면 ping-restart와 새 탐침이 잡는다.
+- `ExitView`에 필드를 더하는 방식으로 계약을 바꿨다. `open_streams`는 UI·기존 의미 그대로 두고, 라우터 부하 계산만 `busy_streams`로 옮긴다.

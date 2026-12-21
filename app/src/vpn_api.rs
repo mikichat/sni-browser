@@ -26,6 +26,12 @@ pub struct ExitView {
     /// 지금 열려 있는 연결 수.
     pub open_streams: u32,
     pub healthy: bool,
+    /// 출구 자체의 왕복 시간(ms). 부팅 때 잰 서버 지연으로 시작하고 터널 탐침으로 갱신한다.
+    /// 목적지 거리가 섞이지 않아 출구끼리 비교하는 데 쓴다. 모르면 None.
+    pub rtt_ms: Option<f64>,
+    /// 부하로 치는 연결 수: 최근 데이터가 오간 연결과 진행 중인 연결 시도의 합.
+    /// 유휴 keep-alive 연결은 세지 않는다.
+    pub busy_streams: u32,
 }
 
 /// 라우터가 한 연결에 대해 내리는 결정.

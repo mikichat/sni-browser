@@ -251,6 +251,8 @@ mod tests {
             latency_ms,
             open_streams,
             healthy: true,
+            rtt_ms: None,
+            busy_streams: open_streams,
         }
     }
 
