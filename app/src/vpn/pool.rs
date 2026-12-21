@@ -1647,7 +1647,7 @@ fn country_error(code: &str, reason: &str) -> io::Error {
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
     /// 가짜 출구 하나의 동작. 지연, 끊김 상태, 받은 접속 목적지, DNS 질의 수를 테스트가 들여다본다.
     #[derive(Clone)]
@@ -1658,6 +1658,18 @@ mod tests {
         dialed: Arc<Mutex<Vec<SocketAddrV4>>>,
         dns_queries: Arc<AtomicUsize>,
         dns_answer: Option<Ipv4Addr>,
+        /// 켜면 connect_tcp가 제한 시간만큼 잔 뒤 TimedOut을 낸다(조용히 멈춘 출구).
+        hang: Arc<AtomicBool>,
+        /// Some이면 connect_tcp가 이 종류의 오류를 낸다(예: 목적지 RST는 ConnectionRefused).
+        connect_error: Arc<Mutex<Option<io::ErrorKind>>>,
+        /// 0보다 크면 udp_query가 하나 줄이고 제한 시간만큼 잔 뒤 TimedOut을 낸다(DNS 손실).
+        dns_drop: Arc<AtomicUsize>,
+        /// 켜면 udp_query가 바로 TimedOut을 낸다(출구 안 DNS가 응답하지 않음, 실행 중 바꿀 수 있다).
+        dns_down: Arc<AtomicBool>,
+        /// 켜면 DNS 응답이 NXDOMAIN(rcode 3)이다.
+        dns_nx: Arc<AtomicBool>,
+        /// stats().bytes_in으로 나가는 값. 테스트가 늘려 데이터 경로가 살아 있음을 흉내 낸다.
+        bytes_in: Arc<AtomicU64>,
     }
 
     impl Up {
@@ -1669,6 +1681,12 @@ mod tests {
                 dialed: Arc::new(Mutex::new(Vec::new())),
                 dns_queries: Arc::new(AtomicUsize::new(0)),
                 dns_answer: Some(Ipv4Addr::new(198, 51, 100, 9)),
+                hang: Arc::new(AtomicBool::new(false)),
+                connect_error: Arc::new(Mutex::new(None)),
+                dns_drop: Arc::new(AtomicUsize::new(0)),
+                dns_down: Arc::new(AtomicBool::new(false)),
+                dns_nx: Arc::new(AtomicBool::new(false)),
+                bytes_in: Arc::new(AtomicU64::new(0)),
             }
         }
     }
@@ -1676,6 +1694,9 @@ mod tests {
     enum Plan {
         Up(Up),
         Down(&'static str),
+        /// 지연 뒤 실패한다(죽은 후보가 TCP·핸드셰이크 제한 시간을 쓰는 경우).
+        #[allow(dead_code)] // R26 워커 테스트가 쓴다
+        SlowDown(Duration, &'static str),
     }
 
     struct FakeConnector {
@@ -1693,6 +1714,10 @@ mod tests {
                     Ok(Box::new(FakeLink { up: up.clone() }))
                 }
                 Some(Plan::Down(msg)) => Err(msg.to_string()),
+                Some(Plan::SlowDown(delay, msg)) => {
+                    thread::sleep(*delay);
+                    Err(msg.to_string())
+                }
                 None => Err("계획 없음".to_string()),
             }
         }
@@ -1711,17 +1736,46 @@ mod tests {
             Ipv4Addr::new(10, 8, 0, 1)
         }
 
-        fn connect_tcp(&self, dst: SocketAddrV4, _timeout: Duration) -> io::Result<Box<dyn VpnStream>> {
+        fn connect_tcp(&self, dst: SocketAddrV4, timeout: Duration) -> io::Result<Box<dyn VpnStream>> {
+            if self.up.hang.load(Ordering::Relaxed) {
+                thread::sleep(timeout);
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "가짜 출구가 멈췄습니다"));
+            }
             thread::sleep(self.up.delay);
             if self.up.dead.lock().unwrap().is_some() {
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, "가짜 세션이 끊겼습니다"));
+            }
+            if let Some(kind) = *self.up.connect_error.lock().unwrap() {
+                return Err(io::Error::new(kind, "가짜 목적지 오류"));
             }
             self.up.dialed.lock().unwrap().push(dst);
             Ok(Box::new(FakeStream { drops: Arc::clone(&self.up.drops) }))
         }
 
-        fn udp_query(&self, _dst: SocketAddrV4, payload: &[u8], _timeout: Duration) -> io::Result<Vec<u8>> {
+        fn udp_query(&self, _dst: SocketAddrV4, payload: &[u8], timeout: Duration) -> io::Result<Vec<u8>> {
             self.up.dns_queries.fetch_add(1, Ordering::Relaxed);
+            let mut left = self.up.dns_drop.load(Ordering::Relaxed);
+            let dropped = loop {
+                if left == 0 {
+                    break false;
+                }
+                match self.up.dns_drop.compare_exchange(left, left - 1, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => break true,
+                    Err(now) => left = now,
+                }
+            };
+            if dropped {
+                thread::sleep(timeout);
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "UDP 응답 시간 초과"));
+            }
+            if self.up.dns_down.load(Ordering::Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "UDP 응답 시간 초과"));
+            }
+            if self.up.dns_nx.load(Ordering::Relaxed) {
+                let mut r = dns_reply(payload, Ipv4Addr::UNSPECIFIED);
+                r[3] = (r[3] & 0xF0) | 3;
+                return Ok(r);
+            }
             match self.up.dns_answer {
                 Some(ip) => Ok(dns_reply(payload, ip)),
                 None => Err(io::Error::new(io::ErrorKind::TimedOut, "DNS 응답 없음")),
@@ -1729,12 +1783,55 @@ mod tests {
         }
 
         fn stats(&self) -> NetStats {
-            NetStats::default()
+            NetStats {
+                bytes_in: self.up.bytes_in.load(Ordering::Relaxed),
+                ..NetStats::default()
+            }
         }
 
         fn failure(&self) -> Option<String> {
             self.up.dead.lock().unwrap().clone()
         }
+    }
+
+    #[test]
+    fn fake_link_knobs_simulate_hang_refusal_and_dns_faults() {
+        let up = Up::new(0);
+        let link = FakeLink { up: up.clone() };
+        let dst = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 9), 443);
+        let dns = SocketAddrV4::new(link.dns_server(), DNS_PORT);
+        let query = doh::build_query(7, "example.com");
+
+        up.hang.store(true, Ordering::Relaxed);
+        let started = Instant::now();
+        let err = link.connect_tcp(dst, Duration::from_millis(30)).err().expect("멈춘 출구는 실패");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= Duration::from_millis(30), "제한 시간만큼 기다린다");
+        up.hang.store(false, Ordering::Relaxed);
+
+        *up.connect_error.lock().unwrap() = Some(io::ErrorKind::ConnectionRefused);
+        let err = link.connect_tcp(dst, Duration::from_secs(1)).err().expect("목적지 RST");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+        *up.connect_error.lock().unwrap() = None;
+        assert!(link.connect_tcp(dst, Duration::from_secs(1)).is_ok());
+
+        up.dns_drop.store(1, Ordering::Relaxed);
+        let err = link.udp_query(dns, &query, Duration::from_millis(20)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "첫 질의는 손실");
+        let reply = link.udp_query(dns, &query, Duration::from_millis(20)).expect("두 번째는 응답");
+        assert_eq!(doh::parse_answers(&reply, 7).unwrap(), vec![Ipv4Addr::new(198, 51, 100, 9)]);
+
+        up.dns_nx.store(true, Ordering::Relaxed);
+        let reply = link.udp_query(dns, &query, Duration::from_millis(20)).unwrap();
+        assert!(doh::parse_answers(&reply, 7).is_err(), "NXDOMAIN은 해석 오류");
+        up.dns_nx.store(false, Ordering::Relaxed);
+
+        up.dns_down.store(true, Ordering::Relaxed);
+        assert!(link.udp_query(dns, &query, Duration::from_millis(20)).is_err());
+        assert_eq!(up.dns_queries.load(Ordering::Relaxed), 4);
+
+        up.bytes_in.store(1234, Ordering::Relaxed);
+        assert_eq!(link.stats().bytes_in, 1234);
     }
 
     /// 질의 섹션을 그대로 붙이고 A 레코드 하나를 답하는 DNS 응답을 만든다.
