@@ -454,4 +454,4 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 - [x] r26-route(MiniMax 마무리 b4e2ef8): 점수(rtt·busy)·CDN 점수·vpn_bench 라우터 모드와 연결 꼬리 측정
 - [x] 병합(3fc0fca, pool.rs 필드·테스트 블록 충돌은 양쪽 유지, 비동기 fill에 맞춰 다른 브랜치 테스트를 `fill_wait`로): `cargo test` 951 통과·경고 0, 전체 4회·VPN 12회 반복 통과. 병합 직후 첫 전체 실행 1회가 10분 넘게 멈춰 강제 종료(재현 안 됨, 원인 미확인)
 - [x] 실측: vpn_bench 꼬리(실패 0, p99 93~122 ms)·처리량(출구 3 동시 6 10.18 → 10.74) 전후, 표는 docs/vpn-mode-plan.md
-- [ ] 격리 앱에서 VPN 사이트 열기
+- [x] 격리 앱(release, 범위 전체): api.ipify.org가 KR 출구 IP 125.141.46.116, 출구 3/3 즉시 연결, 70초 동안 탐침이 건강한 출구를 빼지 않음. 앱 종료·임시 폴더 삭제
