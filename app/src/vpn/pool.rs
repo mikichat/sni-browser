@@ -4,9 +4,9 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -51,8 +51,11 @@ const FAIL_LIMIT: u32 = 3;
 const NAME_TTL: Duration = Duration::from_secs(60);
 /// 출구 하나의 이름 풀이 캐시 항목 상한. 넘으면 비운다.
 const NAME_CACHE_MAX: usize = 256;
-/// 출구 안 DNS 질의 제한 시간.
-const DNS_TIMEOUT: Duration = Duration::from_secs(3);
+/// 출구 안 DNS 첫 질의 제한 시간. 시간 초과면 새 id로 한 번 더 묻는다.
+/// 테스트 빌드에서도 줄이지 않는다. 실제 망 라이브 테스트가 제품과 같은 이름 풀이 예산을 써야 한다.
+const DNS_FIRST_TIMEOUT: Duration = Duration::from_secs(1);
+/// 출구 안 DNS 재질의 제한 시간. 첫 질의와 합쳐 3초를 넘지 않는다.
+const DNS_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
 /// PUSH_REPLY에 DNS가 없을 때 쓰는 출구 안 DNS 서버.
 const DEFAULT_DNS: Ipv4Addr = Ipv4Addr::new(8, 8, 8, 8);
 const DNS_PORT: u16 = 53;
@@ -67,6 +70,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const QUICK_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 /// 연결 수립 시간 이동 평균에서 새 표본의 가중치.
 const LATENCY_ALPHA: f64 = 0.3;
+/// 이 시간 안에 바이트가 오간 열린 연결만 바쁜 연결로 센다.
+const BUSY_WINDOW: Duration = if cfg!(test) { Duration::from_millis(250) } else { Duration::from_secs(3) };
 
 /// 출구 풀 설정.
 pub struct PoolOptions {
@@ -315,6 +320,12 @@ struct Exit {
     fails: AtomicU32,
     /// 출구 자체의 왕복 시간(ms). `ExitView::rtt_ms`로 나간다.
     rtt_ms: Mutex<Option<f64>>,
+    /// 출구를 만든 시각. 연결 표식의 마지막 I/O 시각(ms)을 이 시각부터 잰다.
+    born: Instant,
+    /// 열린 연결들의 표식. 바쁜 연결 수를 셀 때 버려진 것을 정리한다.
+    marks: Mutex<Vec<Weak<OpenMark>>>,
+    /// 진행 중인 연결 시도(이름 풀이와 TCP 연결) 수.
+    pending: AtomicU32,
 }
 
 impl Exit {
@@ -330,12 +341,25 @@ impl Exit {
             latency_ms: Mutex::new(None),
             fails: AtomicU32::new(0),
             rtt_ms: Mutex::new(None),
+            born: Instant::now(),
+            marks: Mutex::new(Vec::new()),
+            pending: AtomicU32::new(0),
         }
     }
 
-    /// 부하로 치는 연결 수. 지금은 열린 연결 수와 같다.
+    /// 부하로 치는 연결 수. 최근 `BUSY_WINDOW` 안에 바이트가 오간 열린 연결과 진행 중인 연결 시도를 더한다.
+    /// 오래 조용한 keep-alive 연결은 열려 있어도 세지 않는다.
     fn busy_streams(&self) -> u32 {
-        self.open.load(Ordering::Relaxed)
+        let now = ms_since(self.born);
+        let window = BUSY_WINDOW.as_millis() as u64;
+        let mut marks = lock_recover(&self.marks);
+        marks.retain(|m| m.strong_count() > 0);
+        let active = marks
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|m| now.saturating_sub(m.last_io_ms.load(Ordering::Relaxed)) < window)
+            .count() as u32;
+        active + self.pending.load(Ordering::Relaxed)
     }
 
     /// 실패 사유. 세션이 끊겼거나 연속 dial 실패가 한계에 닿았으면 Some이다.
@@ -1279,14 +1303,17 @@ fn run_leg(exit: &Exit, host: &str, port: u16, timeout: Duration) -> io::Result<
     }
 }
 
+/// 연결 시도 하나. 끝날 때까지(이름 풀이와 TCP 연결) 출구의 진행 중 시도 수에 든다.
 fn attempt(exit: &Exit, host: &str, port: u16, timeout: Duration) -> io::Result<Box<dyn VpnStream>> {
+    let _pending = PendingMark::new(&exit.pending);
     let deadline = Instant::now() + timeout;
     let ip = resolve_on(exit, host, deadline)?;
     let stream = exit.link.connect_tcp(SocketAddrV4::new(ip, port), time_left(deadline)?)?;
-    Ok(Box::new(CountedStream::new(stream, &exit.open)))
+    Ok(Box::new(CountedStream::new(stream, exit)))
 }
 
 /// 출구 안에서 이름을 A 레코드로 풀고, 결과를 출구별 캐시에 TTL 동안 둔다. IP 리터럴은 그대로 쓴다.
+/// 첫 질의가 시간 초과면 새 id로 한 번 더 묻는다. NXDOMAIN 같은 응답 오류는 다시 묻지 않는다.
 fn resolve_on(exit: &Exit, host: &str, deadline: Instant) -> io::Result<Ipv4Addr> {
     if let Ok(ip) = host.parse::<Ipv4Addr>() {
         return Ok(ip);
@@ -1298,16 +1325,24 @@ fn resolve_on(exit: &Exit, host: &str, deadline: Instant) -> io::Result<Ipv4Addr
     if let Some(ip) = lock_recover(&exit.names).get(&key, Instant::now()) {
         return Ok(ip);
     }
-    let id = next_query_id();
-    let query = doh::build_query(id, &key);
-    let timeout = time_left(deadline)?.min(DNS_TIMEOUT);
-    let reply = exit.link.udp_query(SocketAddrV4::new(exit.link.dns_server(), DNS_PORT), &query, timeout)?;
-    let ips = doh::parse_answers(&reply, id).map_err(|e| io::Error::new(io::ErrorKind::NotFound, e))?;
+    let ips = match query_a(exit, &key, DNS_FIRST_TIMEOUT, deadline) {
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => query_a(exit, &key, DNS_RETRY_TIMEOUT, deadline),
+        first => first,
+    }?;
     let ip = *ips
         .first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("A 레코드가 없습니다: {key}")))?;
     lock_recover(&exit.names).put(&key, ip, Instant::now());
     Ok(ip)
+}
+
+/// 출구 안 DNS로 A 질의 하나를 보내고 답의 주소들을 돌려준다. 제한 시간은 `limit`과 남은 시간 중 짧은 쪽이다.
+fn query_a(exit: &Exit, name: &str, limit: Duration, deadline: Instant) -> io::Result<Vec<Ipv4Addr>> {
+    let id = next_query_id();
+    let query = doh::build_query(id, name);
+    let timeout = time_left(deadline)?.min(limit);
+    let reply = exit.link.udp_query(SocketAddrV4::new(exit.link.dns_server(), DNS_PORT), &query, timeout)?;
+    doh::parse_answers(&reply, id).map_err(|e| io::Error::new(io::ErrorKind::NotFound, e))
 }
 
 fn next_query_id() -> u16 {
@@ -1362,40 +1397,88 @@ impl NameCache {
     }
 }
 
-/// 열린 연결 수를 세는 표식. 연결의 모든 핸들이 버려질 때 줄어든다.
-struct OpenMark(Arc<AtomicU32>);
+/// 열린 연결 하나의 표식. 연결의 모든 핸들이 버려질 때 열린 연결 수를 줄인다. 마지막 I/O 시각도 적는다.
+struct OpenMark {
+    open: Arc<AtomicU32>,
+    /// 출구를 만든 시각. `last_io_ms`의 기준이다.
+    born: Instant,
+    /// 마지막으로 바이트를 읽거나 쓴 시각(`born`부터 ms). 연 순간으로 시작한다.
+    last_io_ms: AtomicU64,
+}
+
+impl OpenMark {
+    fn touch(&self) {
+        self.last_io_ms.store(ms_since(self.born), Ordering::Relaxed);
+    }
+}
 
 impl Drop for OpenMark {
+    fn drop(&mut self) {
+        self.open.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// `born`부터 지금까지 지난 ms.
+fn ms_since(born: Instant) -> u64 {
+    born.elapsed().as_millis() as u64
+}
+
+/// 진행 중인 연결 시도 표식. 만들 때 출구의 시도 수를 올리고 버릴 때 내린다.
+struct PendingMark<'a>(&'a AtomicU32);
+
+impl<'a> PendingMark<'a> {
+    fn new(pending: &'a AtomicU32) -> Self {
+        pending.fetch_add(1, Ordering::Relaxed);
+        Self(pending)
+    }
+}
+
+impl Drop for PendingMark<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
-/// 출구가 준 연결을 감싸 열린 연결 수를 맞춘다. 복제한 핸들은 같은 표식을 공유한다.
+/// 출구가 준 연결을 감싸 열린 연결 수와 마지막 I/O 시각을 맞춘다. 복제한 핸들은 같은 표식을 공유한다.
 struct CountedStream {
     inner: Box<dyn VpnStream>,
     mark: Arc<OpenMark>,
 }
 
 impl CountedStream {
-    fn new(inner: Box<dyn VpnStream>, open: &Arc<AtomicU32>) -> Self {
-        open.fetch_add(1, Ordering::Relaxed);
-        Self {
-            inner,
-            mark: Arc::new(OpenMark(Arc::clone(open))),
-        }
+    /// 열린 연결 수를 올리고 출구에 표식을 등록한다. 새 연결은 연 순간 바쁜 연결로 친다.
+    fn new(inner: Box<dyn VpnStream>, exit: &Exit) -> Self {
+        exit.open.fetch_add(1, Ordering::Relaxed);
+        let mark = Arc::new(OpenMark {
+            open: Arc::clone(&exit.open),
+            born: exit.born,
+            last_io_ms: AtomicU64::new(ms_since(exit.born)),
+        });
+        let mut marks = lock_recover(&exit.marks);
+        marks.retain(|m| m.strong_count() > 0);
+        marks.push(Arc::downgrade(&mark));
+        drop(marks);
+        Self { inner, mark }
     }
 }
 
 impl Read for CountedStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.inner.read(buf)
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.mark.touch();
+        }
+        Ok(n)
     }
 }
 
 impl Write for CountedStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.inner.write(buf)
+        let n = self.inner.write(buf)?;
+        if n > 0 {
+            self.mark.touch();
+        }
+        Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -2938,5 +3021,97 @@ mod tests {
         eprintln!("출구 {id} 응답: {head:?}");
         assert!(response.starts_with(b"HTTP/1.1 200"), "{head:?}");
         pool.shutdown();
+    }
+
+    // ---- r26-busy ----
+
+    /// 출구 하나(jp-1)를 붙인 풀과 그 출구. 라우터는 첫 건강한 출구를 고른다.
+    fn one_exit_core(up: &Up) -> (Arc<Core>, Arc<Exit>) {
+        let core = core_with(1, TestRouter::new(first_healthy()), vec![("jp-1", Plan::Up(up.clone()))]);
+        core.set_queue(VecDeque::from(vec![server("jp-1", "JP", [203, 0, 113, 1])]));
+        core.fill(0);
+        let exit = Arc::clone(&core.lock().exits[0]);
+        (core, exit)
+    }
+
+    #[test]
+    fn busy_streams_count_only_recent_io_while_open_streams_count_all() {
+        let (core, exit) = one_exit_core(&Up::new(0));
+        let (mut stream, _) = core.dial("203.0.113.50", 80, Duration::from_secs(1)).unwrap();
+        assert_eq!(exit.view().busy_streams, 1, "새 연결은 연 순간 바쁜 연결이다");
+
+        thread::sleep(BUSY_WINDOW + Duration::from_millis(100));
+        let v = exit.view();
+        assert_eq!((v.busy_streams, v.open_streams), (0, 1), "조용한 연결은 열려 있어도 바쁘지 않다");
+
+        stream.write_all(b"ping").unwrap();
+        assert_eq!(exit.view().busy_streams, 1, "바이트를 쓰면 다시 바쁜 연결이다");
+
+        thread::sleep(BUSY_WINDOW + Duration::from_millis(100));
+        let v = exit.view();
+        assert_eq!((v.busy_streams, v.open_streams), (0, 1), "창이 지나면 다시 한가하다");
+        assert_eq!(exit.status().open_streams, 1, "UI의 열린 연결 수는 그대로다");
+
+        drop(stream);
+        let v = exit.view();
+        assert_eq!((v.busy_streams, v.open_streams), (0, 0));
+    }
+
+    #[test]
+    fn busy_streams_include_dials_in_progress() {
+        let up = Up::new(300);
+        let (core, exit) = one_exit_core(&up);
+
+        let dialer = Arc::clone(&core);
+        let handle = thread::spawn(move || dialer.dial("203.0.113.50", 80, Duration::from_secs(2)));
+        assert!(
+            wait_until(
+                || {
+                    let v = exit.view();
+                    v.busy_streams >= 1 && v.open_streams == 0
+                },
+                Duration::from_secs(1),
+            ),
+            "연결 중인 시도도 바쁜 연결로 센다"
+        );
+        let (stream, _) = handle.join().unwrap().expect("느린 연결도 성공한다");
+        drop(stream);
+        let v = exit.view();
+        assert_eq!((v.busy_streams, v.open_streams), (0, 0), "연결을 버리면 빠진다");
+
+        *up.connect_error.lock().unwrap() = Some(io::ErrorKind::ConnectionRefused);
+        let dialer = Arc::clone(&core);
+        let handle = thread::spawn(move || dialer.dial("203.0.113.50", 80, Duration::from_secs(2)));
+        assert!(wait_until(|| exit.view().busy_streams >= 1, Duration::from_secs(1)), "실패할 시도도 도는 동안은 센다");
+        assert!(handle.join().unwrap().is_err());
+        assert_eq!(exit.view().busy_streams, 0, "실패한 시도는 빠진다");
+    }
+
+    #[test]
+    fn lost_dns_query_is_asked_again_after_the_first_short_timeout() {
+        let up = Up::new(0);
+        let (core, exit) = one_exit_core(&up);
+        up.dns_drop.store(1, Ordering::Relaxed);
+
+        let started = Instant::now();
+        let (stream, _) = core.dial("example.com", 80, Duration::from_secs(2)).expect("두 번째 질의로 풀린다");
+        let elapsed = started.elapsed();
+        assert_eq!(up.dns_queries.load(Ordering::Relaxed), 2);
+        assert_eq!(exit.fails.load(Ordering::Relaxed), 0, "질의 손실 한 번은 출구 실패가 아니다");
+        assert!(
+            elapsed >= DNS_FIRST_TIMEOUT && elapsed < DNS_FIRST_TIMEOUT + DNS_RETRY_TIMEOUT,
+            "첫 질의 제한 시간만큼만 늦는다: {elapsed:?}"
+        );
+        drop(stream);
+    }
+
+    #[test]
+    fn nxdomain_is_not_asked_again() {
+        let up = Up::new(0);
+        let (core, _exit) = one_exit_core(&up);
+        up.dns_nx.store(true, Ordering::Relaxed);
+
+        assert!(core.dial("nx.example", 80, Duration::from_secs(2)).is_err());
+        assert_eq!(up.dns_queries.load(Ordering::Relaxed), 1, "NXDOMAIN은 다시 묻지 않는다");
     }
 }
