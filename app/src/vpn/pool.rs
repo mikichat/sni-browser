@@ -57,6 +57,9 @@ const EXIT_PROBE_FAIL_LIMIT: u32 = 2;
 const EXIT_PROBE_NAME: &str = "www.google.com";
 /// 탐침 성공으로 연속 dial 실패를 지운 뒤 이 시간 안에 다시 한계에 닿으면 반쯤 죽은 출구(DNS만 되고 TCP가 안 됨)로 보고 뺀다.
 const SUSPECT_WINDOW: Duration = Duration::from_secs(5 * 60);
+/// 탐침 성공으로 dial 실패를 지운 뒤 이 시간 안에 다시 한계에 닿으면 빼지 않고 다시 탐침한다. 지우기 전에 시작한 dial이
+/// 늦게 실패한 것일 수 있기 때문이다. VPN dial 제한 시간(10초)에 상태 점검 주기를 더한 값이다.
+const SUSPECT_GRACE: Duration = Duration::from_secs(15);
 /// 이름 풀이 캐시 TTL.
 const NAME_TTL: Duration = Duration::from_secs(60);
 /// 출구 하나의 이름 풀이 캐시 항목 상한. 넘으면 비운다.
@@ -373,13 +376,18 @@ impl Exit {
     }
 
     /// 출구를 풀에서 뺄 사유. 죽은 출구(`dead_reason`)만 뺀다. 연속 dial 실패는 목적지 탓(차단, RST)일 수 있어
-    /// 라우팅에서만 빼고 탐침으로 확인한다. 다만 탐침 성공으로 dial 실패를 지운 뒤 `SUSPECT_WINDOW` 안에 다시 한계에 닿으면
-    /// DNS만 되고 TCP가 안 되는 반쯤 죽은 출구로 보고 뺀다.
+    /// 라우팅에서만 빼고 탐침으로 확인한다. 다만 탐침 성공으로 dial 실패를 지운 뒤 `SUSPECT_GRACE`가 지나고
+    /// `SUSPECT_WINDOW` 안에 다시 한계에 닿으면 DNS만 되고 TCP가 안 되는 반쯤 죽은 출구로 보고 뺀다.
     fn removal_reason(&self, now: Instant) -> Option<String> {
         self.dead_reason().or_else(|| {
+            // 탐침 스레드가 probe 락 안에서 dial 실패를 지우고 cleared_at을 남기므로 두 값을 같은 락 안에서 읽는다.
+            let probe = lock_recover(&self.probe);
             let fails = self.fails.load(Ordering::Relaxed);
-            let cleared = lock_recover(&self.probe).cleared_at;
-            let again = fails >= FAIL_LIMIT && cleared.is_some_and(|t| now.saturating_duration_since(t) < SUSPECT_WINDOW);
+            let again = fails >= FAIL_LIMIT
+                && probe.cleared_at.is_some_and(|t| {
+                    let since = now.saturating_duration_since(t);
+                    SUSPECT_GRACE <= since && since < SUSPECT_WINDOW
+                });
             again.then(|| {
                 format!("연속 연결 실패 {fails}회, 탐침 정상 확인 뒤 {}분 안에 다시 실패", SUSPECT_WINDOW.as_secs() / 60)
             })
@@ -440,7 +448,7 @@ struct ProbeState {
     last: Option<Instant>,
     /// 직전 상태 점검에서 본 수신 바이트(`NetStats::bytes_in`).
     bytes_in: u64,
-    /// 탐침 성공으로 연속 dial 실패를 지운 시각.
+    /// 탐침 성공으로 연속 dial 실패를 지운 시각. `SUSPECT_GRACE` 안에 다시 지우면 처음 시각을 그대로 둔다.
     cleared_at: Option<Instant>,
 }
 
@@ -808,21 +816,30 @@ impl Core {
                 });
             }
             exit.probe_fails.store(0, Ordering::Relaxed);
-            if suspect {
-                cleared = exit.fails.swap(0, Ordering::Relaxed);
-            }
         } else {
             exit.probe_fails.fetch_add(1, Ordering::Relaxed);
         }
+        let bytes_in = exit.link.stats().bytes_in;
         {
             let mut probe = lock_recover(&exit.probe);
-            if suspect && answered {
-                probe.cleared_at = Some(at);
+            if answered {
+                // 탐침 자신의 응답 바이트를 다음 점검이 데이터 경로 증거로 세지 않게 다시 찍는다.
+                probe.bytes_in = bytes_in;
+                if suspect {
+                    // removal_reason이 지운 실패 수와 새 cleared_at을 함께 보도록 같은 락 안에서 바꾼다.
+                    cleared = exit.fails.swap(0, Ordering::Relaxed);
+                    if !probe.cleared_at.is_some_and(|t| at.saturating_duration_since(t) < SUSPECT_GRACE) {
+                        probe.cleared_at = Some(at);
+                    }
+                }
             }
             probe.in_flight = false;
         }
         if cleared > 0 {
             self.log(format!("출구 유지: {} ({}) — 연속 연결 실패 {cleared}회지만 탐침 응답 정상", exit.host, exit.addr));
+            // 다시 건강해진 출구를 국가 dial이 바로 쓰도록 상태 락을 잡은 채 깨운다.
+            let _st = self.lock();
+            self.ready.notify_all();
         }
     }
 
@@ -1257,8 +1274,15 @@ impl Core {
                     return Ok(healthy);
                 }
                 if pool.reserved == 0 {
-                    let reason = pool.last_error.clone().unwrap_or_else(|| format!("{code} 후보가 없습니다"));
-                    return Err(country_error(code, &reason));
+                    // 탐침 결과를 기다리는 의심 출구만 남았으면 바로 실패하지 않고 탐침이 끝날 때까지 기다린다.
+                    let checking = pool
+                        .exits
+                        .iter()
+                        .any(|e| e.failure_reason().is_some() && e.removal_reason(now).is_none());
+                    if !checking {
+                        let reason = pool.last_error.clone().unwrap_or_else(|| format!("{code} 후보가 없습니다"));
+                        return Err(country_error(code, &reason));
+                    }
                 }
             } else {
                 return Err(country_error(code, "국가 출구를 시작하지 못했습니다"));
@@ -3222,6 +3246,38 @@ mod tests {
     }
 
     #[test]
+    fn dial_failures_within_grace_after_probe_are_rechecked_not_removed() {
+        let router = TestRouter::new(first_healthy());
+        let (core, clock) =
+            probe_core(2, Arc::clone(&router), vec![("a", Plan::Up(Up::new(0))), ("b", Plan::Up(Up::new(0)))]);
+        core.set_queue(VecDeque::from(vec![server("a", "JP", [10, 0, 0, 1]), server("b", "JP", [10, 0, 0, 2])]));
+        core.fill(0);
+        let a = find_exit(&core, "a");
+        for _ in 0..FAIL_LIMIT {
+            a.record_failure();
+        }
+        tick(&core);
+        assert_eq!(a.fails.load(Ordering::Relaxed), 0, "탐침이 응답하면 실패 수를 지운다");
+
+        *clock.lock().unwrap() += Duration::from_secs(5);
+        for _ in 0..FAIL_LIMIT {
+            a.record_failure();
+        }
+        tick(&core);
+        assert_eq!(exit_hosts(&core), vec!["a", "b"], "탐침 성공 뒤 유예 시간 안의 실패는 늦게 도착한 dial 실패일 수 있어 빼지 않는다");
+        assert_eq!(a.fails.load(Ordering::Relaxed), 0, "다시 탐침해 응답하면 실패 수를 지운다");
+        assert!(router.forgotten.lock().unwrap().is_empty());
+
+        *clock.lock().unwrap() += SUSPECT_GRACE;
+        for _ in 0..FAIL_LIMIT {
+            a.record_failure();
+        }
+        tick(&core);
+        assert_eq!(exit_hosts(&core), vec!["b"], "유예 시간이 지난 뒤 다시 한계에 닿으면 반쯤 죽은 출구로 보고 뺀다");
+        assert_eq!(*router.forgotten.lock().unwrap(), vec![a.id]);
+    }
+
+    #[test]
     fn rtt_is_seeded_from_measured_latency_at_commit_and_updated_by_probe() {
         let router = TestRouter::new(first_healthy());
         let (core, _clock) = probe_core(
@@ -3236,13 +3292,13 @@ mod tests {
         let jp = server("jp", "JP", [10, 0, 0, 3]);
         {
             let mut st = core.lock();
-            st.latency.insert(server_key(&tcp), 20.0);
+            st.latency.insert(server_key(&tcp), 1000.0);
             st.latency.insert(server_key(&jp), 120.0);
         }
         core.set_queue(VecDeque::from(vec![tcp, udp]));
         core.fill(0);
         let rtt = |host: &str| find_exit(&core, host).view().rtt_ms;
-        assert_eq!(rtt("tcp"), Some(20.0), "TCP는 잰 connect 시간으로 시작한다");
+        assert_eq!(rtt("tcp"), Some(1000.0), "TCP는 잰 connect 시간으로 시작한다");
         assert_eq!(rtt("udp"), Some(40.0 + UDP_LATENCY_MARGIN_MS), "UDP는 VPN Gate ping에 여유를 더한다");
 
         set_servers(&core, vec![jp]);
@@ -3253,6 +3309,53 @@ mod tests {
 
         tick(&core);
         let probed = rtt("tcp").unwrap();
-        assert!((14.0..20.0).contains(&probed), "탐침 왕복이 이동 평균으로 들어간다: {probed}");
+        // 시작값 1000에 가중치 0.3을 적용하면 700 + 0.3 × 탐침 왕복(ms)이다. 가짜 탐침 왕복은 200ms 안이면 통과한다.
+        assert!((700.0..760.0).contains(&probed), "탐침 왕복이 이동 평균으로 들어간다: {probed}");
+    }
+
+    #[test]
+    fn country_dial_waits_while_both_country_exits_await_probe_then_uses_them() {
+        let router = TestRouter::new(first_healthy());
+        let (core, _clock) = probe_core(
+            1,
+            Arc::clone(&router),
+            vec![("jp-1", Plan::Up(Up::new(0))), ("jp-2", Plan::Up(Up::new(0)))],
+        );
+        core.set_queue(VecDeque::new());
+        set_servers(&core, vec![server("jp-1", "JP", [10, 0, 0, 1]), server("jp-2", "JP", [10, 0, 0, 2])]);
+        let pool = ExitPool { core: Arc::clone(&core) };
+        let (stream, _) = pool.dial_in("203.0.113.50", 80, Duration::from_secs(5), Some("JP")).unwrap();
+        drop(stream);
+        assert!(
+            wait_until(
+                || core.lock().countries.get("JP").is_some_and(|p| p.exits.len() == 2),
+                Duration::from_secs(3)
+            ),
+            "JP 출구 2개가 붙어야 한다"
+        );
+        for exit in core.lock().countries["JP"].exits.clone() {
+            for _ in 0..FAIL_LIMIT {
+                exit.record_failure();
+            }
+        }
+        assert!(
+            core.lock().countries["JP"].exits.iter().all(|e| !e.view().healthy),
+            "두 JP 출구 모두 dial 실패로 라우팅에서 빠진다"
+        );
+
+        let waiting = Arc::clone(&core);
+        let dialer = thread::spawn(move || {
+            waiting.dial_in("203.0.113.50", 80, Duration::from_secs(5), Some("JP")).map(|(stream, id)| {
+                drop(stream);
+                id
+            })
+        });
+        thread::sleep(Duration::from_millis(150));
+        assert!(!dialer.is_finished(), "의심 출구만 남았을 때는 바로 실패하지 않고 탐침 결과를 기다린다");
+        tick(&core);
+        let id = dialer.join().unwrap().expect("탐침이 응답하면 JP 출구로 dial이 성공한다");
+        let exits = core.lock().countries["JP"].exits.clone();
+        assert!(exits.iter().any(|e| e.id == id), "붙어 있던 JP 출구를 쓴다");
+        assert!(exits.iter().all(|e| e.view().healthy), "탐침이 응답하면 실패 수를 지운다");
     }
 }
