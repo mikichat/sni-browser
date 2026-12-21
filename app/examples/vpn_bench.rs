@@ -1,11 +1,16 @@
 // VPN 출구 풀을 차례로 띄워(1개 새 목록, 3개 새 목록, 3개 캐시), 첫 출구·목표 도달 시간과 동시 6개 평문 다운로드, www.google.com:443 연결 시간을 비교한다.
 //
-// 사용법: vpn_bench <list.csv 경로> [--grid [--cc none|reno|cubic] [--exits 1,2,3] [--conns 1,6,12]] [--country JP]
+// 사용법: vpn_bench <list.csv 경로> [--router rr|site] [--grid [--cc none|reno|cubic] [--exits 1,2,3] [--conns 1,6,12]] [--country JP]
+//         vpn_bench <list.csv 경로> --tail <dial 수> [--router rr|site] [--exits 3] [--conns 6] [--dial-timeout 10]
 //   --grid를 주면 출구 1·2·3·4개 × 동시 연결 1·6·12개 격자와 직접 연결 기준값을 재고 마크다운 표를 낸다(run_grid).
 //   --country <약자>를 주면 그 나라 출구로만 example.com:80 GET과 2MB 다운로드 처리량을 잰다(run_country).
+//   --tail <N>을 주면 풀이 목표 출구 수에 닿은 뒤 일반 웹사이트 목록을 돌며 443 포트로 N번 dial하고,
+//   dial이 돌아올 때까지 걸린 시간의 p50/p90/p99/최대와 5초 초과 수, 출구별 dial 수를 마크다운 표로 낸다(run_tail).
+//   이때 --exits는 풀 크기(기본 3), --conns는 동시 dial 수(기본 6), --dial-timeout은 dial 제한 초(기본 10, 제품 값)다.
 //   --cc는 SNI_NS_CC 환경 변수를 거쳐 NetStackConfig의 혼잡 제어를 바꾼다. --exits·--conns는 격자 크기를 줄인다.
 //   목록은 www.vpngate.net을 직접 받지 않고 파일에서 읽는다(R21에서 직접 GET이 RST를 받았다).
-//   연결은 라운드로빈으로 출구에 나눠 보낸다. 출구가 여럿일 때 동시 연결이 고르게 나가게 하려는 측정용 라우터다.
+//   --router는 모든 모드의 라우터를 고른다. 기본 rr은 연결을 라운드로빈으로 출구에 나눠 보내는 측정용 라우터로,
+//   출구가 여럿일 때 동시 연결이 고르게 나간다. site는 제품과 같은 SiteRouter(사이트 고정, 새 사이트 경쟁, CDN 분산)다.
 
 #[allow(dead_code)]
 #[path = "../src/dns.rs"]
@@ -36,6 +41,7 @@ mod vpngate;
 #[path = "../src/vpn/mod.rs"]
 mod vpn;
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
@@ -55,6 +61,31 @@ const DOWNLOAD_REQUEST: &str =
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
 /// 풀이 목표 출구 수를 채우기를 기다리는 시간.
 const READY_TIMEOUT: Duration = Duration::from_secs(240);
+
+/// 측정에 쓸 라우터 종류. 기본 rr이라 예전 표와 비교할 수 있다.
+#[derive(Clone, Copy)]
+enum RouterKind {
+    /// 건강한 출구에 연결을 번갈아 보낸다(`RoundRobin`).
+    Rr,
+    /// 제품과 같은 `SiteRouter`.
+    Site,
+}
+
+impl RouterKind {
+    fn label(self) -> &'static str {
+        match self {
+            RouterKind::Rr => "rr",
+            RouterKind::Site => "site",
+        }
+    }
+}
+
+fn make_router(kind: RouterKind) -> Arc<dyn Router> {
+    match kind {
+        RouterKind::Rr => Arc::new(RoundRobin { next: AtomicUsize::new(0) }),
+        RouterKind::Site => Arc::new(vpn::router::SiteRouter::new()),
+    }
+}
 
 /// 건강한 출구에 연결을 번갈아 보내는 라우터. 동시에 들어온 연결도 고르게 나간다.
 struct RoundRobin {
@@ -100,17 +131,27 @@ struct BenchArgs {
     list_path: String,
     grid: bool,
     cc: Option<String>,
-    exits: Vec<usize>,
-    conns: Vec<usize>,
+    /// 주지 않으면 모드별 기본값을 쓴다(격자 1,2,3,4, 꼬리 3).
+    exits: Option<Vec<usize>>,
+    /// 주지 않으면 모드별 기본값을 쓴다(격자 1,6,12, 꼬리 6).
+    conns: Option<Vec<usize>>,
     /// 있으면 그 나라 출구 실측만 한다(예: JP).
     country: Option<String>,
+    router: RouterKind,
+    /// 있으면 그 횟수만큼 dial해 연결 시간 꼬리를 잰다.
+    tail: Option<usize>,
+    /// 꼬리 측정의 dial 제한 시간.
+    dial_timeout: Duration,
 }
 
 fn parse_bench_args() -> BenchArgs {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!(
-            "사용법: vpn_bench <list.csv 경로> [--grid [--cc none|reno|cubic] [--exits 1,2,3] [--conns 1,6,12]] [--country JP]"
+            "사용법: vpn_bench <list.csv 경로> [--router rr|site] [--grid [--cc none|reno|cubic] [--exits 1,2,3] [--conns 1,6,12]] [--country JP]"
+        );
+        eprintln!(
+            "        vpn_bench <list.csv 경로> --tail <dial 수> [--router rr|site] [--exits 3] [--conns 6] [--dial-timeout 10]"
         );
         std::process::exit(2);
     }
@@ -118,9 +159,12 @@ fn parse_bench_args() -> BenchArgs {
         list_path: args[0].clone(),
         grid: false,
         cc: None,
-        exits: GRID_EXITS.to_vec(),
-        conns: GRID_CONNS.to_vec(),
+        exits: None,
+        conns: None,
         country: None,
+        router: RouterKind::Rr,
+        tail: None,
+        dial_timeout: Duration::from_secs(TAIL_DIAL_TIMEOUT_SECS),
     };
     let mut i = 1;
     while i < args.len() {
@@ -151,6 +195,33 @@ fn parse_bench_args() -> BenchArgs {
                 }
                 parsed.country = Some(code);
             }
+            "--router" => {
+                i += 1;
+                parsed.router = match args.get(i).map(String::as_str) {
+                    Some("rr") => RouterKind::Rr,
+                    Some("site") => RouterKind::Site,
+                    _ => {
+                        eprintln!("--router 뒤에 rr|site 값이 필요합니다");
+                        std::process::exit(2);
+                    }
+                };
+            }
+            "--tail" | "--dial-timeout" => {
+                let flag = args[i].clone();
+                i += 1;
+                let value = match args.get(i).map(|v| v.trim().parse::<usize>()) {
+                    Some(Ok(n)) if n > 0 => n,
+                    _ => {
+                        eprintln!("{flag} 뒤에 1 이상의 숫자가 필요합니다");
+                        std::process::exit(2);
+                    }
+                };
+                if flag == "--tail" {
+                    parsed.tail = Some(value);
+                } else {
+                    parsed.dial_timeout = Duration::from_secs(value as u64);
+                }
+            }
             "--exits" | "--conns" => {
                 let flag = args[i].clone();
                 i += 1;
@@ -169,9 +240,9 @@ fn parse_bench_args() -> BenchArgs {
                     }
                 }
                 if flag == "--exits" {
-                    parsed.exits = numbers;
+                    parsed.exits = Some(numbers);
                 } else {
-                    parsed.conns = numbers;
+                    parsed.conns = Some(numbers);
                 }
             }
             other => {
@@ -195,17 +266,25 @@ fn main() {
         std::env::set_var("SNI_NS_CC", cc);
     }
     if parsed.grid {
-        run_grid(&text, &parsed.exits, &parsed.conns, parsed.cc.as_deref());
+        let exits = parsed.exits.as_deref().unwrap_or(&GRID_EXITS);
+        let conns = parsed.conns.as_deref().unwrap_or(&GRID_CONNS);
+        run_grid(&text, exits, conns, parsed.cc.as_deref(), parsed.router);
         return;
     }
     if let Some(country) = &parsed.country {
-        run_country(&text, country);
+        run_country(&text, country, parsed.router);
+        return;
+    }
+    if let Some(dials) = parsed.tail {
+        let exits = single_value("--exits", parsed.exits.as_deref(), TAIL_EXITS);
+        let conns = single_value("--conns", parsed.conns.as_deref(), TAIL_CONNS);
+        run_tail(&text, exits, conns, dials, parsed.dial_timeout, parsed.router);
         return;
     }
     // 첫 실행은 캐시를 지우고 새 목록·새 측정으로 돈다. 두 번째 실행은 그 캐시를 그대로 쓴다.
     let mut rows = Vec::new();
     for (exits, label, cold) in [(1usize, "새 목록", true), (3, "새 목록", true), (3, "캐시", false)] {
-        match run(&text, exits, label, cold) {
+        match run(&text, exits, label, cold, parsed.router) {
             Ok(row) => rows.push(row),
             Err(e) => println!("출구 {exits}개({label}): 실패 — {e}"),
         }
@@ -232,7 +311,7 @@ fn main() {
     }
 }
 
-fn run(text: &str, exits: usize, label: &'static str, cold: bool) -> Result<Row, String> {
+fn run(text: &str, exits: usize, label: &'static str, cold: bool, kind: RouterKind) -> Result<Row, String> {
     let (log_tx, log_rx) = mpsc::channel::<String>();
     let owned = text.to_string();
     let appdata_dir = std::env::temp_dir().join("sni-vpn-bench");
@@ -245,8 +324,7 @@ fn run(text: &str, exits: usize, label: &'static str, cold: bool) -> Result<Row,
         appdata_dir,
         list_fetch: Box::new(move |_| Ok(owned.clone())),
     };
-    let router = Arc::new(RoundRobin { next: AtomicUsize::new(0) });
-    let pool = ExitPool::start(opts, router, log_tx);
+    let pool = ExitPool::start(opts, make_router(kind), log_tx);
 
     let started = Instant::now();
     let mut first_secs = None;
@@ -319,7 +397,7 @@ fn run(text: &str, exits: usize, label: &'static str, cold: bool) -> Result<Row,
 
 /// 국가 출구(`--country`) 실측: 그 나라 출구로만 example.com:80 GET과 2MB 다운로드 처리량을 잰다.
 /// 기본 출구 후보는 일부러 비운 국가 필터로 막아 두고, dial_in 국가 경로만 쓴다.
-fn run_country(text: &str, country: &str) {
+fn run_country(text: &str, country: &str, kind: RouterKind) {
     let (log_tx, log_rx) = mpsc::channel::<String>();
     let owned = text.to_string();
     let opts = PoolOptions {
@@ -328,8 +406,7 @@ fn run_country(text: &str, country: &str) {
         appdata_dir: std::env::temp_dir().join("sni-vpn-bench-country"),
         list_fetch: Box::new(move |_| Ok(owned.clone())),
     };
-    let router = Arc::new(RoundRobin { next: AtomicUsize::new(0) });
-    let pool = ExitPool::start(opts, router, log_tx);
+    let pool = ExitPool::start(opts, make_router(kind), log_tx);
     let code = country.to_ascii_uppercase();
 
     let started = Instant::now();
@@ -511,7 +588,7 @@ fn direct_download() -> Result<usize, String> {
 }
 
 /// 격자 측정 전체를 돌리고 마크다운 표를 표준 출력에 낸다. 출구 수마다 풀을 한 번 띄워 그 풀에서 모든 동시 수를 잰다.
-fn run_grid(text: &str, grid_exits: &[usize], grid_conns: &[usize], cc: Option<&str>) {
+fn run_grid(text: &str, grid_exits: &[usize], grid_conns: &[usize], cc: Option<&str>, kind: RouterKind) {
     let mut table = String::new();
     table.push_str("| 구성 |");
     for conns in grid_conns {
@@ -538,8 +615,7 @@ fn run_grid(text: &str, grid_exits: &[usize], grid_conns: &[usize], cc: Option<&
             appdata_dir: std::env::temp_dir().join(format!("sni-vpn-grid-{exits}-{}", std::process::id())),
             list_fetch: Box::new(move |_| Ok(owned.clone())),
         };
-        let router = Arc::new(RoundRobin { next: AtomicUsize::new(0) });
-        let pool = ExitPool::start(opts, router, log_tx);
+        let pool = ExitPool::start(opts, make_router(kind), log_tx);
         let started = Instant::now();
         while pool.status().exits.len() < exits && started.elapsed() < READY_TIMEOUT {
             thread::sleep(Duration::from_millis(500));
@@ -561,7 +637,188 @@ fn run_grid(text: &str, grid_exits: &[usize], grid_conns: &[usize], cc: Option<&
     }
 
     let cc_label = cc.unwrap_or("기본값");
-    println!("# 측정 격자 (처리량 MB/s, 셀마다 {GRID_REPS}회 중앙값, 다운로드 2MB, 혼잡 제어 {cc_label})");
+    println!(
+        "# 측정 격자 (처리량 MB/s, 셀마다 {GRID_REPS}회 중앙값, 다운로드 2MB, 혼잡 제어 {cc_label}, 라우터 {})",
+        kind.label()
+    );
     println!();
     print!("{table}");
+}
+
+/// 꼬리 측정(`--tail`)의 기본 풀 크기와 동시 dial 수.
+const TAIL_EXITS: usize = 3;
+const TAIL_CONNS: usize = 6;
+/// 꼬리 측정의 dial 제한 시간 기본값(초). 제품 프록시의 VPN_DIAL_TIMEOUT과 같다.
+const TAIL_DIAL_TIMEOUT_SECS: u64 = 10;
+/// 이보다 오래 걸린 dial은 사용자가 멈춤으로 느끼는 꼬리로 따로 센다.
+const TAIL_SLOW: Duration = Duration::from_secs(5);
+/// 실패 내용을 보여 줄 최대 건수.
+const TAIL_SHOWN_FAILURES: usize = 5;
+/// 꼬리 측정에서 차례로 돌며 443 포트로 여는 일반 웹사이트. 첫 바퀴는 사이트 고정과 이름 캐시가 비어 있다.
+const TAIL_HOSTS: &[&str] = &[
+    "example.com",
+    "www.wikipedia.org",
+    "www.google.com",
+    "github.com",
+    "www.cloudflare.com",
+    "www.microsoft.com",
+    "www.mozilla.org",
+    "www.rust-lang.org",
+    "docs.rs",
+    "www.python.org",
+    "www.youtube.com",
+    "i.ytimg.com",
+    "www.gstatic.com",
+    "fonts.googleapis.com",
+    "cdnjs.cloudflare.com",
+    "www.bing.com",
+    "duckduckgo.com",
+    "www.naver.com",
+    "www.daum.net",
+    "www.bbc.co.uk",
+    "stackoverflow.com",
+    "www.apple.com",
+    "www.amazon.com",
+    "www.yahoo.co.jp",
+    "en.wikipedia.org",
+    "www.nytimes.com",
+    "www.reddit.com",
+    "www.w3.org",
+    "crates.io",
+    "www.linkedin.com",
+];
+
+/// 꼬리 측정 옵션은 값 하나만 받는다. 주지 않으면 `default`다.
+fn single_value(flag: &str, values: Option<&[usize]>, default: usize) -> usize {
+    match values {
+        None => default,
+        Some([n]) => *n,
+        Some(_) => {
+            eprintln!("--tail에서는 {flag} 값을 하나만 줍니다");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// dial 한 번의 결과. 시간은 dial을 부른 때부터 돌아올 때까지다.
+struct DialSample {
+    host: &'static str,
+    ms: f64,
+    result: Result<ExitId, String>,
+}
+
+/// 정렬된 값의 nearest-rank 백분위. 값이 없으면 0.
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let rank = (p * sorted.len() as f64).ceil() as usize;
+    sorted[rank.clamp(1, sorted.len()) - 1]
+}
+
+/// 꼬리 측정: 풀이 목표 출구 수에 닿으면 `TAIL_HOSTS`를 차례로 돌며 443 포트로 `dials`번 dial한다(동시 `conns`개).
+/// 스트림은 dial 직후 닫고, dial 시간 분포·실패·출구별 dial 수를 마크다운 표로 표준 출력에 낸다.
+fn run_tail(text: &str, exits: usize, conns: usize, dials: usize, dial_timeout: Duration, kind: RouterKind) {
+    let (log_tx, _log_rx) = mpsc::channel::<String>();
+    let owned = text.to_string();
+    let opts = PoolOptions {
+        exits,
+        countries: Vec::new(),
+        appdata_dir: std::env::temp_dir().join(format!("sni-vpn-tail-{exits}-{}", std::process::id())),
+        list_fetch: Box::new(move |_| Ok(owned.clone())),
+    };
+    let pool = ExitPool::start(opts, make_router(kind), log_tx);
+    let started = Instant::now();
+    while pool.status().exits.len() < exits && started.elapsed() < READY_TIMEOUT {
+        thread::sleep(Duration::from_millis(500));
+    }
+    let ready = pool.status();
+    eprintln!("출구 {exits}개 요청: {} ({:.1}초)", ready.summary, started.elapsed().as_secs_f64());
+    if ready.exits.is_empty() {
+        println!("출구 {exits}개 요청: 연결된 출구가 없어 꼬리 측정을 하지 못했습니다 ({})", ready.summary);
+        pool.shutdown();
+        return;
+    }
+
+    let next = AtomicUsize::new(0);
+    let samples: Vec<DialSample> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..conns.min(dials))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut out = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= dials {
+                            break;
+                        }
+                        let host = TAIL_HOSTS[i % TAIL_HOSTS.len()];
+                        let t0 = Instant::now();
+                        let result = pool.dial(host, 443, dial_timeout);
+                        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        // 연결 수립 시간만 재므로 스트림은 바로 닫는다.
+                        let result = result.map(|(stream, id)| {
+                            drop(stream);
+                            id
+                        });
+                        out.push(DialSample { host, ms, result: result.map_err(|e| e.to_string()) });
+                    }
+                    out
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    });
+    let end = pool.status();
+    pool.shutdown();
+
+    let mut times: Vec<f64> = samples.iter().map(|s| s.ms).collect();
+    times.sort_by(f64::total_cmp);
+    let failures: Vec<&DialSample> = samples.iter().filter(|s| s.result.is_err()).collect();
+    let slow = times.iter().filter(|&&ms| ms > TAIL_SLOW.as_secs_f64() * 1000.0).count();
+    let mut per_exit: BTreeMap<ExitId, usize> = BTreeMap::new();
+    for sample in &samples {
+        if let Ok(id) = sample.result {
+            *per_exit.entry(id).or_default() += 1;
+        }
+    }
+
+    println!(
+        "# dial 꼬리 측정 (라우터 {}, 출구 {exits}개 요청 / {}개 연결, 동시 {conns}, 제한 {}초, 443 포트, 호스트 {}개 순환)",
+        kind.label(),
+        ready.exits.len(),
+        dial_timeout.as_secs(),
+        TAIL_HOSTS.len()
+    );
+    println!();
+    println!("| 라우터 | 출구 | 동시 | 시도 | 실패 | p50 | p90 | p99 | 최대 (ms) | 5초 초과 |");
+    println!("|---|---|---|---|---|---|---|---|---|---|");
+    println!(
+        "| {} | {} | {conns} | {} | {} | {:.0} | {:.0} | {:.0} | {:.0} | {slow} |",
+        kind.label(),
+        ready.exits.len(),
+        samples.len(),
+        failures.len(),
+        percentile(&times, 0.50),
+        percentile(&times, 0.90),
+        percentile(&times, 0.99),
+        times.last().copied().unwrap_or(0.0)
+    );
+    println!();
+    println!("| 출구 | 국가 | 서버 | 성공 dial 수 |");
+    println!("|---|---|---|---|");
+    for (id, count) in &per_exit {
+        // 측정 중에 교체된 출구는 시작 때 목록에 없을 수 있어 끝날 때 목록도 본다.
+        let exit = ready.exits.iter().chain(end.exits.iter()).find(|e| e.id == *id);
+        let (country, server) = exit.map_or(("-", "-"), |e| (e.country.as_str(), e.server_host.as_str()));
+        println!("| {id} | {country} | {server} | {count} |");
+    }
+    if !failures.is_empty() {
+        println!();
+        println!("실패 {}건 (처음 {}건)", failures.len(), failures.len().min(TAIL_SHOWN_FAILURES));
+        for sample in failures.iter().take(TAIL_SHOWN_FAILURES) {
+            if let Err(e) = &sample.result {
+                println!("- {} ({:.0} ms): {e}", sample.host, sample.ms);
+            }
+        }
+    }
 }
