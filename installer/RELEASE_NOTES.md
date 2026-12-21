@@ -1,6 +1,8 @@
-# SNI Browser 0.15.0
+# SNI Browser 0.15.1
 
 Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 그리고, 네트워크 연결은 앱 안에서 도는 로컬 프록시(127.0.0.1)가 맡는다. 프록시는 TLS ClientHello의 SNI를 나눠 보내고, 이름은 DNS over HTTPS(DoH)로 해석한다.
+
+0.15.1은 VPN 목록 받기 실패를 고친 릴리스다. VPN Gate 목록 서버가 가끔 30초 넘게 응답하지 않는데, 이때 목록 받기가 한 번 실패하면 앱을 다시 켤 때까지 VPN 출구가 붙지 않았다. 이제 30초부터 간격을 늘려 다시 받는다.
 
 0.15.0은 사이트별로 VPN 출구 나라를 고르게 한 릴리스다. 우회 칩 패널에서 "이 사이트"를 VPN으로 두고 "출구 나라"를 일본·미국 등으로 고르면 그 사이트만 그 나라 VPN 서버를 거쳐 접속한다(다른 나라로 넘어가지 않는다). OpenVPN UDP 서버도 지원해 태국처럼 UDP 서버만 있는 나라도 고를 수 있다. 주소창 칩에 "VPN JP"처럼 나라가 보인다.
 
@@ -46,7 +48,7 @@ Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 
 
 ## 설치 방법
 
-1. `sni-browser-0.15.0-setup.exe`를 실행한다.
+1. `sni-browser-0.15.1-setup.exe`를 실행한다.
 2. 설치 언어를 고른다. 기본은 한국어이고 English도 고를 수 있다.
 3. 설치 위치는 `%LOCALAPPDATA%\Programs\SNI Browser`다. 기본 설치는 현재 사용자만 쓰므로 관리자 권한이 필요 없다.
 4. 바탕 화면 바로가기를 만들지 고른다. 기본값은 체크되어 있다. 시작 메뉴에도 바로가기가 생긴다.
@@ -73,20 +75,20 @@ Windows용 데스크톱 브라우저다. 웹 페이지는 WebView2(Chromium)가 
 
 ## SHA256 확인
 
-받은 설치 파일의 SHA256 값이 아래 값과 릴리스 자산 목록에 적힌 값과 같은지 확인한다. 값이 다르면 설치하지 않는다. 릴리스 자산에는 `sni-browser-0.15.0-setup.exe`와 같은 해시를 적은 `sni-browser-0.15.0-setup.exe.sha256`을 함께 올린다.
+받은 설치 파일의 SHA256 값이 아래 값과 릴리스 자산 목록에 적힌 값과 같은지 확인한다. 값이 다르면 설치하지 않는다. 릴리스 자산에는 `sni-browser-0.15.1-setup.exe`와 같은 해시를 적은 `sni-browser-0.15.1-setup.exe.sha256`을 함께 올린다.
 
-- `sni-browser-0.15.0-setup.exe` SHA256: `7bd7b2223719dfce097047378df7d092b526fe94f6e5079b9a687b9f4b09f310`
+- `sni-browser-0.15.1-setup.exe` SHA256: `6015dc6d892f858de365ce456df4c43c3a1c8862b92f7b353f2136f34b05c875`
 
 PowerShell에서 다음을 실행한다.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\sni-browser-0.15.0-setup.exe
+Get-FileHash -Algorithm SHA256 .\sni-browser-0.15.1-setup.exe
 ```
 
 명령 프롬프트에서는 다음을 실행한다.
 
 ```bat
-certutil -hashfile sni-browser-0.15.0-setup.exe SHA256
+certutil -hashfile sni-browser-0.15.1-setup.exe SHA256
 ```
 
 ## 라이선스

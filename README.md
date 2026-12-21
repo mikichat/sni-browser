@@ -367,7 +367,7 @@ VPN 모드는 웹뷰가 여는 연결을 무료 공개 VPN(VPN Gate) 서버 여�
 
 ### 목록과 캐시
 
-- 목록 주소는 `https://www.vpngate.net/api/iphone/`다. 받은 목록은 `%APPDATA%\SNI Browser\vpngate.csv`에 저장하고 1시간 동안 그대로 쓴다. 캐시가 신선하면 목록 서버에 요청하지 않는다. 받기가 실패하면 1시간이 지난 캐시라도 쓴다.
+- 목록 주소는 `https://www.vpngate.net/api/iphone/`다. 받은 목록은 `%APPDATA%\SNI Browser\vpngate.csv`에 저장하고 1시간 동안 그대로 쓴다. 캐시가 신선하면 목록 서버에 요청하지 않는다. 받기가 실패하면 1시간이 지난 캐시라도 쓴다. 캐시도 없으면 30초 뒤부터 간격을 두 배씩(최대 5분) 늘려 다시 받는다(0.15.1). 그동안 VPN으로 가는 연결은 502로 끝난다.
 - 목록은 앱 프록시의 직접 경로로 먼저 받고, 실패하면 시스템 `curl.exe`로 받는다. VPN Gate 서버는 TLS 1.2 CBC 암호만 받아서 rustls(AEAD 전용)로는 연결되지 않는다. 그래서 `curl.exe`가 Windows 기본 TLS(Schannel)로 받는다. 이 경로는 https만 받고, 응답은 8MiB까지 읽으며, 인증서 검증은 curl 기본값을 그대로 쓴다. `%SystemRoot%\System32\curl.exe`가 필요하고, Windows 10 1803 이상에는 기본으로 들어 있다.
 - 목록에서 TCP·UDP 서버를 고르고 국가 필터를 건 뒤, 측정 캐시(`vpngate-probe.csv`, 1시간)가 후보 절반 이상을 덮으면 그 지연으로, 아니면 전체 후보를 1번씩(제한 0.8초) 동시에 재서 가까운 서버부터 목표 수 + 2곳에 바로 연결한다. 첫 출구는 보통 1초 안팎에 붙는다. 서버마다 2번씩 재는 전체 측정은 뒤에서 돌고 교체 후보 순위에만 쓴다.
 
