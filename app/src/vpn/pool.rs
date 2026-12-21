@@ -166,6 +166,8 @@ struct Core {
     ready: Condvar,
     /// 지금 시각을 읽는 함수. 국가 출구 유휴 정리 테스트에서 시간을 주입한다.
     clock: Box<dyn Fn() -> Instant + Send + Sync>,
+    /// 진행 중인 새 사이트 경쟁. 키는 "<국가>/<등록 도메인>"이고, 같은 사이트의 뒤 연결이 결과를 기다린다.
+    flights: Mutex<HashMap<String, Arc<Flight>>>,
 }
 
 struct State {
@@ -430,6 +432,7 @@ impl Core {
             }),
             ready: Condvar::new(),
             clock,
+            flights: Mutex::new(HashMap::new()),
         }
     }
 
@@ -710,11 +713,12 @@ impl Core {
         }
     }
 
-    /// 건강한 출구가 하나도 없고 시작 단계가 아직 도는 중이면 첫 출구가 붙을 때까지 `timeout`만큼 기다린다.
+    /// 건강한 출구가 하나도 없고 시작 단계가 아직 도는 중이면 첫 출구가 붙을 때까지 `deadline`까지 기다린다.
     /// 그 밖에는 기다리지 않는다. 시작이 끝났는데 출구가 없으면 바로 돌아오고, 호출자가 라우팅에서 실패로 끝낸다.
-    fn wait_for_exit(&self, timeout: Duration) -> io::Result<Vec<Arc<Exit>>> {
-        let deadline = Instant::now() + timeout;
+    /// 실제로 기다린 끝에 건강한 출구가 생겼으면 그때부터 적어도 `POST_WAIT_BUDGET`이 남도록 `deadline`을 늦춘다.
+    fn wait_for_exit(&self, deadline: &mut Instant) -> io::Result<Vec<Arc<Exit>>> {
         let mut st = self.lock();
+        let mut waited = false;
         loop {
             if st.stopped {
                 return Err(not_connected("VPN 풀이 종료되었습니다"));
@@ -726,6 +730,10 @@ impl Core {
                 break;
             };
             st = self.ready.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
+            waited = true;
+        }
+        if waited && st.exits.iter().any(|e| e.failure_reason().is_none()) {
+            extend_after_wait(deadline);
         }
         Ok(st.exits.clone())
     }
@@ -1006,27 +1014,63 @@ impl Core {
     }
 
     fn dial(&self, host: &str, port: u16, timeout: Duration) -> io::Result<(Box<dyn VpnStream>, ExitId)> {
-        let deadline = Instant::now() + timeout;
-        let exits = self.wait_for_exit(timeout)?;
-        let started = Instant::now();
-        let views: Vec<ExitView> = exits.iter().map(|e| e.view()).collect();
-        let ids = match self.router.route(host, &views) {
-            RouteDecision::Single(id) => vec![id],
-            RouteDecision::Race(ids) => ids,
-            RouteDecision::NoExit(reason) => return Err(not_connected(&reason)),
-        };
-        let (stream, id) = match self.dial_legs(&exits, &ids, host, port, time_left(deadline)?) {
-            Ok(done) => done,
-            Err(first) => {
-                // 실패하면 다른 건강한 출구로 한 번만 다시 연다.
-                let Some(other) = fallback(&views, &ids) else {
-                    return Err(first);
-                };
-                self.dial_legs(&exits, &[other], host, port, time_left(deadline)?)?
+        let mut deadline = Instant::now() + timeout;
+        let exits = self.wait_for_exit(&mut deadline)?;
+        self.dial_routed(&exits, host, port, deadline, "", |reason| not_connected(reason))
+    }
+
+    /// 라우터에 출구를 묻고 헤지 다이얼로 연다. dial과 dial_country가 같이 쓴다.
+    /// 새 사이트 경쟁(Race)이 같은 묶음(`scope`)에서 같은 등록 도메인으로 이미 진행 중이면 그 경쟁이 끝나거나
+    /// H가 지날 때까지 한 번 기다린 뒤 다시 묻는다. 보통은 그사이 생긴 고정 출구(Single)로 가서 첫 연결들이 한 출구에 모인다.
+    fn dial_routed(
+        &self,
+        exits: &[Arc<Exit>],
+        host: &str,
+        port: u16,
+        deadline: Instant,
+        scope: &str,
+        no_exit: impl Fn(&str) -> io::Error,
+    ) -> io::Result<(Box<dyn VpnStream>, ExitId)> {
+        let key = format!("{scope}/{}", crate::dns::registrable_domain(host));
+        let mut waited = false;
+        loop {
+            let views: Vec<ExitView> = exits.iter().map(|e| e.view()).collect();
+            let started = Instant::now();
+            // 라우팅과 경쟁 등록을 한 락 안에서 해서, 앞 경쟁이 고정을 남기기 전에 내린 Race 결정이 새 경쟁을 열지 못하게 한다.
+            let mut flights = lock_recover(&self.flights);
+            let (ids, racing) = match self.router.route(host, &views) {
+                RouteDecision::Single(id) => (vec![id], false),
+                RouteDecision::Race(ids) => (ids, true),
+                RouteDecision::NoExit(reason) => return Err(no_exit(&reason)),
+            };
+            let mut lead = None;
+            if racing {
+                match flights.get(&key) {
+                    Some(flight) if !waited => {
+                        let flight = Arc::clone(flight);
+                        drop(flights);
+                        waited = true;
+                        let hedge = views.iter().filter(|v| ids.contains(&v.id)).map(hedge_delay).max();
+                        flight.wait(deadline.min(Instant::now() + hedge.unwrap_or(HEDGE_DEFAULT)));
+                        continue;
+                    }
+                    // 한 번 기다렸는데도 경쟁 중이면 따로 경쟁한다.
+                    Some(_) => {}
+                    None => {
+                        let flight = Arc::new(Flight::default());
+                        flights.insert(key.clone(), Arc::clone(&flight));
+                        lead = Some(FlightGuard { flights: &self.flights, key: key.clone(), flight });
+                    }
+                }
             }
-        };
-        self.router.report_success(host, id, started.elapsed().as_secs_f64() * 1000.0);
-        Ok((stream, id))
+            drop(flights);
+            let (stream, id) =
+                self.dial_legs(exits, &ids, host, port, deadline.saturating_duration_since(Instant::now()))?;
+            self.router.report_success(host, id, started.elapsed().as_secs_f64() * 1000.0);
+            // 고정이 생긴 뒤에 기다리는 연결을 깨운다. 실패하면(위 `?`) 깨어난 연결이 따로 경쟁한다.
+            drop(lead);
+            return Ok((stream, id));
+        }
     }
 
     fn dial_in(
@@ -1051,32 +1095,17 @@ impl Core {
         timeout: Duration,
         code: &str,
     ) -> io::Result<(Box<dyn VpnStream>, ExitId)> {
-        let deadline = Instant::now() + timeout;
-        let exits = self.wait_country(code, deadline)?;
-        let started = Instant::now();
-        let views: Vec<ExitView> = exits.iter().map(|e| e.view()).collect();
-        let ids = match self.router.route(host, &views) {
-            RouteDecision::Single(id) => vec![id],
-            RouteDecision::Race(ids) => ids,
-            RouteDecision::NoExit(reason) => return Err(country_error(code, &reason)),
-        };
-        let (stream, id) = match self.dial_legs(&exits, &ids, host, port, time_left(deadline)?) {
-            Ok(done) => done,
-            Err(first) => {
-                // 같은 나라의 다른 건강한 출구로 한 번만 다시 연다.
-                let Some(other) = fallback(&views, &ids) else {
-                    return Err(first);
-                };
-                self.dial_legs(&exits, &[other], host, port, time_left(deadline)?)?
-            }
-        };
-        self.router.report_success(host, id, started.elapsed().as_secs_f64() * 1000.0);
-        Ok((stream, id))
+        let mut deadline = Instant::now() + timeout;
+        let exits = self.wait_country(code, &mut deadline)?;
+        // 백업 leg도 같은 나라 출구에서만 고른다.
+        self.dial_routed(&exits, host, port, deadline, code, |reason| country_error(code, reason))
     }
 
     /// 그 나라의 건강한 출구를 돌려준다. 없으면 후보 연결을 시작하고 첫 출구가 붙거나
     /// 후보·시간이 다할 때까지 기다린다. 실패하면 "<국가> 출구를 붙이지 못했습니다: <사유>" 오류다.
-    fn wait_country(self: &Arc<Self>, code: &str, deadline: Instant) -> io::Result<Vec<Arc<Exit>>> {
+    /// 실제로 기다린 끝에 출구가 생겼으면 그때부터 적어도 `POST_WAIT_BUDGET`이 남도록 `deadline`을 늦춘다.
+    fn wait_country(self: &Arc<Self>, code: &str, deadline: &mut Instant) -> io::Result<Vec<Arc<Exit>>> {
+        let mut waited = false;
         loop {
             {
                 let mut st = self.lock();
@@ -1085,6 +1114,7 @@ impl Core {
                         return Err(country_error(code, "목록 받는 시간 초과"));
                     };
                     st = self.ready.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
+                    waited = true;
                 }
                 if st.stopped {
                     return Err(country_error(code, "VPN 풀이 종료되었습니다"));
@@ -1112,6 +1142,9 @@ impl Core {
                     .cloned()
                     .collect();
                 if !healthy.is_empty() {
+                    if waited {
+                        extend_after_wait(deadline);
+                    }
                     return Ok(healthy);
                 }
                 if pool.reserved == 0 {
@@ -1131,9 +1164,12 @@ impl Core {
             };
             let (next, _) = self.ready.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner());
             drop(next);
+            waited = true;
         }
     }
 
+    /// `ids`의 출구로 연결을 연다. `exits`는 백업 leg를 고를 출구 묶음이다(기본 출구 또는 한 나라 출구).
+    /// 남은 시간이 `MIN_LEG_BUDGET`보다 짧으면 leg를 띄우지 않고 TimedOut을 돌려준다. 출구 실패와 라우터 실패는 남기지 않는다.
     fn dial_legs(
         &self,
         exits: &[Arc<Exit>],
@@ -1143,51 +1179,104 @@ impl Core {
         timeout: Duration,
     ) -> io::Result<(Box<dyn VpnStream>, ExitId)> {
         let legs: Vec<Arc<Exit>> = exits.iter().filter(|e| ids.contains(&e.id)).cloned().collect();
-        match legs.len() {
-            0 => Err(not_connected("선택한 출구가 없습니다")),
-            1 => {
-                let leg = &legs[0];
-                match run_leg(leg, host, port, timeout) {
-                    Ok(stream) => Ok((stream, leg.id)),
-                    Err(e) => {
-                        self.router.report_failure(host, leg.id);
-                        Err(e)
-                    }
-                }
-            }
-            _ => self.race(legs, host, port, timeout),
+        if legs.is_empty() {
+            return Err(not_connected("선택한 출구가 없습니다"));
         }
+        if timeout < MIN_LEG_BUDGET {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "출구 연결에 남은 시간이 모자랍니다"));
+        }
+        self.race(exits, legs, host, port, Instant::now() + timeout)
     }
 
-    /// 후보 출구마다 스레드를 띄워 먼저 성공한 연결을 쓴다. 늦게 성공한 연결은 받는 쪽이 없어 버려지며 닫힌다.
+    /// 헤지 다이얼. 처음 leg들을 한꺼번에 띄우고 먼저 성공한 연결을 쓴다.
+    /// 마지막으로 띄운 leg부터 H 안에 성공이 없거나 돌던 leg가 모두 출구 탓으로 실패하면, `exits`에서 아직 안 쓴
+    /// 가장 좋은 건강한 출구로 백업 leg를 하나 더 띄운다(dial마다 최대 `MAX_BACKUPS`개). 이름 오류는 출구를 바꿔도 같으니 바로 돌려준다.
+    /// 진 leg는 뒤에서 계속 돈다. 늦게 성공한 연결은 받는 쪽이 없어 버려지며 닫히고, 늦은 실패도 leg 스레드가 라우터에 알린다.
     fn race(
         &self,
+        exits: &[Arc<Exit>],
         legs: Vec<Arc<Exit>>,
         host: &str,
         port: u16,
-        timeout: Duration,
+        deadline: Instant,
     ) -> io::Result<(Box<dyn VpnStream>, ExitId)> {
         let (tx, rx) = mpsc::channel::<(ExitId, io::Result<Box<dyn VpnStream>>)>();
-        for leg in legs {
-            let tx = tx.clone();
-            let host = host.to_string();
-            thread::spawn(move || {
-                let result = run_leg(&leg, &host, port, timeout);
-                let _ = tx.send((leg.id, result));
-            });
-        }
-        drop(tx);
-        let mut errors = Vec::new();
-        while let Ok((id, result)) = rx.recv() {
-            match result {
-                Ok(stream) => return Ok((stream, id)),
-                Err(e) => {
-                    self.router.report_failure(host, id);
-                    errors.push(format!("출구 {id}: {e}"));
+        let mut tried: Vec<ExitId> = legs.iter().map(|e| e.id).collect();
+        let mut running = legs.len();
+        let mut hedge_at = legs.iter().map(|leg| self.spawn_leg(leg, host, port, deadline, &tx)).max();
+        let mut backups = 0;
+        let mut errors: Vec<(ExitId, io::Error)> = Vec::new();
+        while running > 0 {
+            let now = Instant::now();
+            let Some(left) = deadline.checked_duration_since(now).filter(|d| !d.is_zero()) else {
+                break;
+            };
+            let wait = hedge_at.map_or(left, |at| at.saturating_duration_since(now).min(left));
+            let hedge_now = match rx.recv_timeout(wait) {
+                Ok((id, Ok(stream))) => return Ok((stream, id)),
+                Ok((id, Err(e))) => {
+                    running -= 1;
+                    if is_name_error(&e) {
+                        return Err(e);
+                    }
+                    errors.push((id, e));
+                    running == 0
+                }
+                Err(_) => hedge_at.is_some_and(|at| Instant::now() >= at),
+            };
+            if !hedge_now {
+                continue;
+            }
+            hedge_at = None;
+            if backups < MAX_BACKUPS && deadline.saturating_duration_since(Instant::now()) >= MIN_LEG_BUDGET {
+                let views: Vec<ExitView> = exits.iter().map(|e| e.view()).collect();
+                if let Some(next) = fallback(&views, &tried).and_then(|id| exits.iter().find(|e| e.id == id)) {
+                    backups += 1;
+                    running += 1;
+                    tried.push(next.id);
+                    let at = self.spawn_leg(next, host, port, deadline, &tx);
+                    hedge_at = (backups < MAX_BACKUPS).then_some(at);
                 }
             }
         }
-        Err(io::Error::other(errors.join("; ")))
+        if running > 0 {
+            // 마감이 지났는데 아직 도는 leg가 있다. 그 leg의 실패는 leg 스레드가 나중에 알린다.
+            let mut msg: Vec<String> = errors.iter().map(|(id, e)| format!("출구 {id}: {e}")).collect();
+            msg.push("출구 연결 시간 초과".to_string());
+            return Err(io::Error::new(io::ErrorKind::TimedOut, msg.join("; ")));
+        }
+        if errors.len() == 1 {
+            return Err(errors.remove(0).1);
+        }
+        Err(io::Error::other(errors.iter().map(|(id, e)| format!("출구 {id}: {e}")).collect::<Vec<_>>().join("; ")))
+    }
+
+    /// leg 하나를 스레드로 띄우고, 이 leg 다음 백업을 띄울 시각(지금 + H)을 돌려준다. 처음 leg가 여럿이면 race가 그중 가장 늦은 시각을 쓴다.
+    /// leg는 `deadline`까지 남은 시간을 모두 받는다. 이름 오류가 아닌 실패는 dial이 끝난 뒤에 나도 라우터에 알린다.
+    fn spawn_leg(
+        &self,
+        leg: &Arc<Exit>,
+        host: &str,
+        port: u16,
+        deadline: Instant,
+        tx: &Sender<(ExitId, io::Result<Box<dyn VpnStream>>)>,
+    ) -> Instant {
+        let hedge = hedge_delay(&leg.view());
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        let leg = Arc::clone(leg);
+        let router = Arc::clone(&self.router);
+        let host = host.to_string();
+        let tx = tx.clone();
+        thread::spawn(move || {
+            let result = run_leg(&leg, &host, port, timeout);
+            if let Err(e) = &result {
+                if !is_name_error(e) {
+                    router.report_failure(&host, leg.id);
+                }
+            }
+            let _ = tx.send((leg.id, result));
+        });
+        Instant::now() + hedge
     }
 
     fn status(&self) -> VpnStatus {
@@ -1261,8 +1350,24 @@ impl Core {
     }
 }
 
+/// 헤지 대기 시간(H)의 하한·상한·기본값. 마지막 leg를 띄운 뒤 H 안에 성공이 없으면 백업 leg를 띄운다.
+/// 하한 1s는 SYN 한 번 손실이 복구되는 시간(초기 RTO 약 0.7s + RTT)이고, 상한 2.5s면 10s 예산 중 7.5s 이상이 백업에 남는다.
+const HEDGE_MIN: Duration = if cfg!(test) { Duration::from_millis(250) } else { Duration::from_millis(1000) };
+const HEDGE_MAX: Duration = if cfg!(test) { Duration::from_millis(600) } else { Duration::from_millis(2500) };
+/// 출구 품질을 모를 때의 H.
+const HEDGE_DEFAULT: Duration = if cfg!(test) { Duration::from_millis(400) } else { Duration::from_millis(1500) };
+/// dial 하나가 띄우는 백업 leg의 최대 수.
+const MAX_BACKUPS: usize = 2;
+/// leg 하나를 띄우는 데 필요한 최소 남은 시간. 이보다 짧으면 실패가 멀쩡한 출구 탓으로 기록되므로 띄우지 않는다.
+const MIN_LEG_BUDGET: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(1) };
+/// 출구가 붙기를 기다린 dial에 출구가 생긴 시점부터 보장하는 남은 시간. 프록시의 10s 예산은 요청일 뿐이다.
+const POST_WAIT_BUDGET: Duration = Duration::from_secs(3);
+/// 백업 출구 점수에서 부하로 치는 연결 하나의 값(ms). 라우터의 점수와 같은 크기다.
+const BUSY_PENALTY_MS: f64 = 30.0;
+
 /// 출구 하나로 한 연결을 연다. 성공과 실패를 출구의 지연·연속 실패 기록에 남긴다.
-/// 이름이 없어서 난 실패(`NotFound`, `InvalidInput`)는 출구 탓이 아니므로 연속 실패에 세지 않는다.
+/// 이름이 없어서 난 실패(`NotFound`, `InvalidInput`)와 목적지가 거절한 연결(`ConnectionRefused`, 살아 있는 터널을 지나 온 RST)은
+/// 출구 탓이 아니므로 연속 실패에 세지 않는다.
 fn run_leg(exit: &Exit, host: &str, port: u16, timeout: Duration) -> io::Result<Box<dyn VpnStream>> {
     let started = Instant::now();
     match attempt(exit, host, port, timeout) {
@@ -1271,11 +1376,65 @@ fn run_leg(exit: &Exit, host: &str, port: u16, timeout: Duration) -> io::Result<
             Ok(stream)
         }
         Err(e) => {
-            if !matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidInput) {
+            if !is_name_error(&e) && e.kind() != io::ErrorKind::ConnectionRefused {
                 exit.record_failure();
             }
             Err(e)
         }
+    }
+}
+
+/// 목적지 이름 탓 오류다(`NotFound`는 NXDOMAIN·NODATA, `InvalidInput`은 IPv6 리터럴).
+/// 다른 출구로 다시 열어도 결과가 같으므로 백업 leg를 띄우지 않고 라우터에도 알리지 않는다.
+fn is_name_error(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidInput)
+}
+
+/// 출구의 H. 출구 품질(왕복 시간, 없으면 연결 지연)의 3배를 `HEDGE_MIN`..`HEDGE_MAX`로 자르고, 모르면 `HEDGE_DEFAULT`다.
+fn hedge_delay(view: &ExitView) -> Duration {
+    view.rtt_ms
+        .or(view.latency_ms)
+        .and_then(|ms| Duration::try_from_secs_f64(3.0 * ms / 1000.0).ok())
+        .map_or(HEDGE_DEFAULT, |d| d.clamp(HEDGE_MIN, HEDGE_MAX))
+}
+
+/// 출구를 기다린 뒤 지금부터 적어도 `POST_WAIT_BUDGET`이 남도록 마감을 늦춘다. 이미 더 남았으면 그대로 둔다.
+fn extend_after_wait(deadline: &mut Instant) {
+    *deadline = (*deadline).max(Instant::now() + POST_WAIT_BUDGET);
+}
+
+/// 진행 중인 새 사이트 경쟁 하나. 경쟁이 끝나면 `done`을 세우고 기다리는 dial을 깨운다.
+#[derive(Default)]
+struct Flight {
+    done: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Flight {
+    /// 경쟁이 끝나거나 `until`이 될 때까지 기다린다.
+    fn wait(&self, until: Instant) {
+        let mut done = lock_recover(&self.done);
+        while !*done {
+            let Some(left) = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+                return;
+            };
+            done = self.cv.wait_timeout(done, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+}
+
+/// 경쟁을 연 dial이 쥐는 표. 드롭되면(성공·실패 모두) 경쟁을 목록에서 빼고 기다리는 dial을 깨운다.
+struct FlightGuard<'a> {
+    flights: &'a Mutex<HashMap<String, Arc<Flight>>>,
+    key: String,
+    flight: Arc<Flight>,
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        lock_recover(self.flights).remove(&self.key);
+        *lock_recover(&self.flight.done) = true;
+        self.flight.cv.notify_all();
     }
 }
 
@@ -1322,17 +1481,23 @@ fn time_left(deadline: Instant) -> io::Result<Duration> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "출구 연결 시간 초과"))
 }
 
-/// 실패한 출구들을 뺀 건강한 출구 중 가장 한가한 것 하나다. 연결 수, 지연, id 순으로 고른다.
+/// 이미 쓴 출구들을 뺀 건강한 출구 중 점수가 가장 낮은 것 하나다. 같으면 id가 작은 쪽이다.
+/// 점수는 품질(왕복 시간, 없으면 연결 지연) + 부하 연결 수 × `BUSY_PENALTY_MS`다.
+/// 품질을 모르는 출구는 후보 중 아는 품질의 중앙값(하나도 없으면 0)으로 쳐서 맨 앞도 맨 뒤도 아니게 둔다.
 fn fallback(views: &[ExitView], tried: &[ExitId]) -> Option<ExitId> {
-    views
-        .iter()
-        .filter(|v| v.healthy && !tried.contains(&v.id))
-        .min_by(|a, b| {
-            a.open_streams
-                .cmp(&b.open_streams)
-                .then_with(|| a.latency_ms.unwrap_or(f64::MAX).total_cmp(&b.latency_ms.unwrap_or(f64::MAX)))
-                .then_with(|| a.id.cmp(&b.id))
-        })
+    let candidates: Vec<&ExitView> = views.iter().filter(|v| v.healthy && !tried.contains(&v.id)).collect();
+    let mut known: Vec<f64> = candidates.iter().filter_map(|v| v.rtt_ms.or(v.latency_ms)).collect();
+    known.sort_by(f64::total_cmp);
+    let n = known.len();
+    let mid = match n {
+        0 => 0.0,
+        _ if n % 2 == 1 => known[n / 2],
+        _ => (known[n / 2 - 1] + known[n / 2]) / 2.0,
+    };
+    let score = |v: &ExitView| v.rtt_ms.or(v.latency_ms).unwrap_or(mid) + f64::from(v.busy_streams) * BUSY_PENALTY_MS;
+    candidates
+        .into_iter()
+        .min_by(|a, b| score(a).total_cmp(&score(b)).then_with(|| a.id.cmp(&b.id)))
         .map(|v| v.id)
 }
 
@@ -2420,23 +2585,36 @@ mod tests {
 
     #[test]
     fn fallback_picks_least_loaded_healthy_exit_except_tried() {
-        let view = |id, open_streams, latency_ms, healthy| ExitView {
+        // 예전에는 열린 연결 수를 먼저 비교해서, 멀지만 한가한 출구가 가깝고 조금 바쁜 출구를 이겼다.
+        // 이제 백업 출구는 라우터와 같은 점수(품질 + 부하 연결 수 × 30ms)로 고른다. 품질은 출구 왕복 시간이 있으면 그것을 쓴다.
+        let view = |id, busy_streams, latency_ms, healthy| ExitView {
             id,
             country: "JP".to_string(),
             latency_ms,
-            open_streams,
+            open_streams: busy_streams,
             healthy,
             rtt_ms: None,
-            busy_streams: open_streams,
+            busy_streams,
         };
         let views = vec![
             view(1, 2, Some(10.0), true),
-            view(2, 0, Some(50.0), true),
+            view(2, 0, Some(100.0), true),
             view(3, 0, Some(20.0), true),
             view(4, 0, Some(5.0), false),
         ];
-        assert_eq!(fallback(&views, &[1]), Some(3), "연결 수가 같으면 지연이 작은 쪽");
+        assert_eq!(fallback(&views, &[3]), Some(1), "연결 2개(10 + 60 = 70)가 빈 먼 출구(100)를 이긴다");
+        assert_eq!(fallback(&views, &[1]), Some(3), "부하가 같으면 지연이 작은 쪽");
         assert_eq!(fallback(&views, &[1, 2, 3]), None, "건강하지 않은 출구는 고르지 않는다");
+
+        let mut rtt = views.clone();
+        rtt[1].rtt_ms = Some(5.0);
+        assert_eq!(fallback(&rtt, &[]), Some(2), "왕복 시간이 있으면 연결 지연보다 먼저 쓴다");
+
+        // 품질을 모르는 출구는 아는 품질(20, 100)의 중앙값 60으로 친다. 20보다 뒤, 100보다 앞이다.
+        let unknown = vec![view(1, 0, Some(20.0), true), view(2, 0, None, true), view(3, 0, Some(100.0), true)];
+        assert_eq!(fallback(&unknown, &[]), Some(1));
+        assert_eq!(fallback(&unknown, &[1]), Some(2));
+        assert_eq!(fallback(&[view(5, 1, None, true), view(6, 0, None, true)], &[]), Some(6), "모두 모르면 부하로 고른다");
     }
 
     #[test]
@@ -2938,5 +3116,250 @@ mod tests {
         eprintln!("출구 {id} 응답: {head:?}");
         assert!(response.starts_with(b"HTTP/1.1 200"), "{head:?}");
         pool.shutdown();
+    }
+
+    // ---- r26-dial ----
+
+    /// 실제 SiteRouter 같은 임의의 라우터로 풀 상태를 만든다.
+    fn core_with_router(target: usize, router: Arc<dyn Router>, plans: Vec<(&str, Plan)>) -> Arc<Core> {
+        let connector = FakeConnector {
+            plans: plans.into_iter().map(|(h, p)| (h.to_string(), p)).collect(),
+            attempts: Arc::new(Mutex::new(Vec::new())),
+        };
+        let (log_tx, _log_rx) = mpsc::channel();
+        Arc::new(Core::new(target, router, log_tx, Arc::new(connector)))
+    }
+
+    /// 기본 출구 묶음에서 호스트 이름으로 출구를 찾는다.
+    fn exit_named(core: &Core, host: &str) -> Arc<Exit> {
+        core.lock().exits.iter().find(|e| e.host == host).cloned().expect("출구가 있어야 한다")
+    }
+
+    #[test]
+    fn hung_single_exit_is_hedged_to_another_exit_and_its_failure_reported_later() {
+        let a = Up::new(0);
+        let b = Up::new(0);
+        let router = TestRouter::new(by_country("AA"));
+        let core = core_with(2, Arc::clone(&router), vec![("a", Plan::Up(a.clone())), ("b", Plan::Up(b.clone()))]);
+        core.set_queue(VecDeque::from(vec![server("a", "AA", [10, 0, 0, 1]), server("b", "BB", [10, 0, 0, 2])]));
+        core.fill(0);
+        let (a_id, b_id) = (exit_id(&core, "a"), exit_id(&core, "b"));
+        a.hang.store(true, Ordering::Relaxed);
+
+        let pool = ExitPool { core: Arc::clone(&core) };
+        let started = Instant::now();
+        let (_stream, id) = pool
+            .dial("203.0.113.50", 80, Duration::from_millis(1500))
+            .expect("멈춘 출구 대신 백업 출구로 열려야 한다");
+        let took = started.elapsed();
+        assert_eq!(id, b_id);
+        assert!(took >= HEDGE_MIN && took < Duration::from_secs(1), "H 뒤 백업이 이긴다: {took:?}");
+        let fail_a = format!("fail {a_id} 203.0.113.50");
+        assert!(!router.reports.lock().unwrap().contains(&fail_a), "멈춘 leg는 아직 돈다");
+        assert!(router.reports.lock().unwrap().contains(&format!("ok {b_id} 203.0.113.50")));
+        assert!(
+            wait_until(|| router.reports.lock().unwrap().contains(&fail_a), Duration::from_secs(3)),
+            "멈춘 leg의 늦은 실패도 라우터에 알린다: {:?}",
+            router.reports.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn race_with_hung_and_refused_legs_is_won_by_a_backup_exit() {
+        let (a, b, c) = (Up::new(0), Up::new(0), Up::new(0));
+        // 라우터는 AA·BB 출구만 경쟁시킨다. CC 출구는 백업 leg로만 쓰인다.
+        let router = TestRouter::new(Box::new(|_: &str, exits: &[ExitView]| {
+            RouteDecision::Race(exits.iter().filter(|e| e.country != "CC").map(|e| e.id).collect())
+        }));
+        let core = core_with(
+            3,
+            Arc::clone(&router),
+            vec![("a", Plan::Up(a.clone())), ("b", Plan::Up(b.clone())), ("c", Plan::Up(c.clone()))],
+        );
+        core.set_queue(VecDeque::from(vec![
+            server("a", "AA", [10, 0, 0, 1]),
+            server("b", "BB", [10, 0, 0, 2]),
+            server("c", "CC", [10, 0, 0, 3]),
+        ]));
+        core.fill(0);
+        let (a_id, b_id, c_id) = (exit_id(&core, "a"), exit_id(&core, "b"), exit_id(&core, "c"));
+        a.hang.store(true, Ordering::Relaxed);
+        *b.connect_error.lock().unwrap() = Some(io::ErrorKind::ConnectionRefused);
+
+        let pool = ExitPool { core: Arc::clone(&core) };
+        let started = Instant::now();
+        let (_stream, id) = pool
+            .dial("203.0.113.50", 443, Duration::from_millis(1500))
+            .expect("백업 출구 C로 열려야 한다");
+        assert_eq!(id, c_id);
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        assert_eq!(c.dialed.lock().unwrap().len(), 1);
+        let reports = router.reports.lock().unwrap().clone();
+        assert!(reports.contains(&format!("fail {b_id} 203.0.113.50")), "목적지 거절은 라우터에 알린다: {reports:?}");
+        assert_eq!(exit_named(&core, "b").fails.load(Ordering::Relaxed), 0, "목적지 거절은 출구 실패가 아니다");
+        assert!(wait_until(
+            || router.reports.lock().unwrap().contains(&format!("fail {a_id} 203.0.113.50")),
+            Duration::from_secs(3)
+        ));
+    }
+
+    #[test]
+    fn exit_that_connects_within_h_gets_no_backup_leg() {
+        let a = Up::new(50);
+        let b = Up::new(0);
+        let router = TestRouter::new(by_country("AA"));
+        let core = core_with(2, Arc::clone(&router), vec![("a", Plan::Up(a.clone())), ("b", Plan::Up(b.clone()))]);
+        core.set_queue(VecDeque::from(vec![server("a", "AA", [10, 0, 0, 1]), server("b", "BB", [10, 0, 0, 2])]));
+        core.fill(0);
+        let a_id = exit_id(&core, "a");
+
+        let pool = ExitPool { core: Arc::clone(&core) };
+        let (_stream, id) = pool.dial("203.0.113.50", 80, Duration::from_secs(2)).unwrap();
+        assert_eq!(id, a_id);
+        assert!(b.dialed.lock().unwrap().is_empty(), "H 안에 성공하면 백업을 띄우지 않는다");
+        assert_eq!(*router.reports.lock().unwrap(), vec![format!("ok {a_id} 203.0.113.50")]);
+    }
+
+    #[test]
+    fn nxdomain_on_a_pinned_site_keeps_the_pin_and_asks_no_other_exit() {
+        let (a, b) = (Up::new(0), Up::new(0));
+        let router = Arc::new(crate::vpn::router::SiteRouter::new());
+        let core = core_with_router(
+            2,
+            Arc::clone(&router) as Arc<dyn Router>,
+            vec![("a", Plan::Up(a.clone())), ("b", Plan::Up(b.clone()))],
+        );
+        core.set_queue(VecDeque::from(vec![server("a", "AA", [10, 0, 0, 1]), server("b", "BB", [10, 0, 0, 2])]));
+        core.fill(0);
+        let pool = ExitPool { core: Arc::clone(&core) };
+        let (stream, pinned) = pool.dial("www.site.test", 443, Duration::from_secs(2)).expect("첫 연결");
+        drop(stream);
+        assert_eq!(router.pins(), vec![("site.test".to_string(), pinned)]);
+        // 경쟁에서 진 leg도 이름을 한 번 묻는다. 그 질의가 끝난 뒤의 수를 기준으로 삼는다.
+        let queries = || a.dns_queries.load(Ordering::Relaxed) + b.dns_queries.load(Ordering::Relaxed);
+        assert!(wait_until(|| queries() == 2, Duration::from_secs(2)), "{}", queries());
+        let other = if pinned == exit_id(&core, "a") { &b } else { &a };
+        let before = other.dns_queries.load(Ordering::Relaxed);
+        a.dns_nx.store(true, Ordering::Relaxed);
+        b.dns_nx.store(true, Ordering::Relaxed);
+
+        for host in ["nx1.site.test", "nx2.site.test"] {
+            let err = pool.dial(host, 443, Duration::from_secs(2)).err().expect("NXDOMAIN은 실패");
+            assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
+        }
+        assert_eq!(router.pins(), vec![("site.test".to_string(), pinned)], "이름 오류로 고정이 풀리지 않는다");
+        assert_eq!(other.dns_queries.load(Ordering::Relaxed), before, "다른 출구로 이름을 다시 묻지 않는다");
+        assert!(core.lock().exits.iter().all(|e| e.fails.load(Ordering::Relaxed) == 0));
+    }
+
+    #[test]
+    fn tiny_budget_starts_no_leg_and_records_no_failure() {
+        let a = Up::new(0);
+        let router = TestRouter::new(first_healthy());
+        let core = core_with(1, Arc::clone(&router), vec![("a", Plan::Up(a.clone()))]);
+        core.set_queue(VecDeque::from(vec![server("a", "AA", [10, 0, 0, 1])]));
+        core.fill(0);
+        let exits = core.lock().exits.clone();
+        let id = exits[0].id;
+        for _ in 0..3 {
+            let err = core
+                .dial_legs(&exits, &[id], "example.com", 80, Duration::from_millis(5))
+                .err()
+                .expect("시간이 모자라면 실패");
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        }
+        let pool = ExitPool { core: Arc::clone(&core) };
+        let err = pool.dial("example.com", 80, Duration::from_millis(5)).err().expect("시간이 모자라면 실패");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(exits[0].fails.load(Ordering::Relaxed), 0);
+        assert!(exits[0].view().healthy);
+        assert_eq!(a.dns_queries.load(Ordering::Relaxed), 0, "leg를 띄우지 않는다");
+        assert!(router.reports.lock().unwrap().is_empty(), "{:?}", router.reports.lock().unwrap());
+    }
+
+    #[test]
+    fn waiting_for_the_first_exit_leaves_post_wait_budget() {
+        let router = TestRouter::new(first_healthy());
+        let core = core_with(1, router, vec![("a", Plan::Up(Up::new(0)))]);
+        core.set_queue(VecDeque::from(vec![server("a", "AA", [10, 0, 0, 1])]));
+        core.lock().booting = true;
+        let late = Arc::clone(&core);
+        let filler = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            late.fill(0);
+        });
+        let mut deadline = Instant::now() + Duration::from_secs(1);
+        let exits = core.wait_for_exit(&mut deadline).unwrap();
+        filler.join().unwrap();
+        assert_eq!(exits.len(), 1);
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(left > Duration::from_secs(2), "출구가 생긴 뒤 POST_WAIT_BUDGET을 남긴다: {left:?}");
+
+        // 기다리지 않았으면 마감을 늘리지 않는다.
+        let mut short = Instant::now() + Duration::from_millis(5);
+        let before = short;
+        core.wait_for_exit(&mut short).unwrap();
+        assert_eq!(short, before);
+    }
+
+    #[test]
+    fn concurrent_first_dials_to_one_site_share_one_exit() {
+        let router = Arc::new(crate::vpn::router::SiteRouter::new());
+        let core = core_with_router(
+            2,
+            Arc::clone(&router) as Arc<dyn Router>,
+            vec![("a", Plan::Up(Up::new(50))), ("b", Plan::Up(Up::new(50)))],
+        );
+        core.set_queue(VecDeque::from(vec![server("a", "AA", [10, 0, 0, 1]), server("b", "BB", [10, 0, 0, 2])]));
+        core.fill(0);
+        let pool = ExitPool { core: Arc::clone(&core) };
+        let ids: Vec<ExitId> = thread::scope(|s| {
+            let handles: Vec<_> = (0..6)
+                .map(|i| {
+                    let pool = &pool;
+                    s.spawn(move || pool.dial(&format!("h{i}.site.test"), 443, Duration::from_secs(2)).map(|(_, id)| id))
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap().expect("연결")).collect()
+        });
+        assert!(ids.iter().all(|&id| id == ids[0]), "같은 사이트의 첫 연결들은 한 출구로 모인다: {ids:?}");
+        assert_eq!(router.pins(), vec![("site.test".to_string(), ids[0])]);
+    }
+
+    #[test]
+    fn country_dial_hedges_to_the_other_exit_of_the_same_country() {
+        let (jp1, jp2) = (Up::new(0), Up::new(0));
+        let target = Arc::new(AtomicU32::new(0));
+        let want = Arc::clone(&target);
+        // 정해 둔 출구가 있으면 그것으로, 없으면 첫 건강한 출구로 보낸다.
+        let router = TestRouter::new(Box::new(move |_: &str, exits: &[ExitView]| {
+            let want = want.load(Ordering::Relaxed);
+            exits
+                .iter()
+                .find(|e| e.id == want)
+                .or_else(|| exits.iter().find(|e| e.healthy))
+                .map_or_else(|| RouteDecision::NoExit("출구 없음".to_string()), |e| RouteDecision::Single(e.id))
+        }));
+        let core = core_with(1, Arc::clone(&router), vec![("jp-1", Plan::Up(jp1.clone())), ("jp-2", Plan::Up(jp2.clone()))]);
+        core.set_queue(VecDeque::new());
+        set_servers(&core, vec![server("jp-1", "JP", [10, 0, 0, 1]), server("jp-2", "JP", [10, 0, 0, 2])]);
+        let pool = ExitPool { core: Arc::clone(&core) };
+        drop(pool.dial_in("203.0.113.50", 80, Duration::from_secs(2), Some("JP")).expect("JP 출구가 붙는다"));
+        assert!(wait_until(
+            || pool.status().exits.iter().filter(|e| e.country == "JP").count() == 2,
+            Duration::from_secs(2)
+        ));
+        let (jp1_id, jp2_id) = (exit_id(&core, "jp-1"), exit_id(&core, "jp-2"));
+        target.store(jp1_id, Ordering::Relaxed);
+        jp1.hang.store(true, Ordering::Relaxed);
+
+        let started = Instant::now();
+        let (_stream, id) = pool
+            .dial_in("203.0.113.51", 80, Duration::from_millis(1500), Some("JP"))
+            .expect("같은 나라의 다른 출구로 열려야 한다");
+        assert_eq!(id, jp2_id);
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        let fail = format!("fail {jp1_id} 203.0.113.51");
+        assert!(wait_until(|| router.reports.lock().unwrap().contains(&fail), Duration::from_secs(3)));
     }
 }
