@@ -1,7 +1,7 @@
 //! OpenVPN 전송 계층: TCP는 2바이트 길이 프레이밍 스트림으로, UDP는 데이터그램 하나를 패킷 하나로 주고받는다.
 
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::net::{Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::time::Duration;
 
 use super::packet::tcp_frame;
@@ -12,6 +12,9 @@ const UDP_BUFFER_SIZE: usize = 65535;
 const UDP_DRAIN_LIMIT: usize = 64;
 /// UDP 소켓 보내기 제한 시간. 영원히 막히지 않게 한다.
 const UDP_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// TCP 소켓 쓰기 제한 시간. 서버가 읽지 않아(수신 창 0) 쓰기가 막히면 이 시간 뒤 세션 실패로 바꾼다.
+/// 없으면 netstack 스레드가 영원히 막혀 ping-restart 검사도 돌지 않는다.
+const TCP_WRITE_TIMEOUT: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(5) };
 
 /// 전송 계층 종류.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,8 +40,9 @@ pub struct Transport {
 }
 
 impl Transport {
-    /// 이미 연결된 TCP 스트림으로 전송 계층을 만든다.
+    /// 이미 연결된 TCP 스트림으로 전송 계층을 만든다. 쓰기 제한 시간(`TCP_WRITE_TIMEOUT`)을 건다.
     pub fn from_tcp(stream: TcpStream) -> Self {
+        let _ = stream.set_write_timeout(Some(TCP_WRITE_TIMEOUT));
         Self {
             inner: Inner::Tcp(stream),
             rx_buf: Vec::new(),
@@ -98,7 +102,16 @@ impl Transport {
         match &mut self.inner {
             Inner::Tcp(stream) => {
                 let frame = tcp_frame(body)?;
-                stream.write_all(&frame).map_err(|e| format!("TCP 쓰기 오류: {e}"))
+                stream.write_all(&frame).map_err(|e| {
+                    // 프레임 일부만 나갔을 수 있어 길이 프레이밍이 깨진다. 읽기 시간 초과와 달리 다시 쓰지 않도록
+                    // 소켓을 닫아 이후 보내기와 읽기도 실패하게 한다(세션 실패).
+                    let _ = stream.shutdown(Shutdown::Both);
+                    if is_timeout(&e) {
+                        format!("TCP 쓰기 시간 초과({}ms 동안 서버가 읽지 않음): {e}", TCP_WRITE_TIMEOUT.as_millis())
+                    } else {
+                        format!("TCP 쓰기 오류: {e}")
+                    }
+                })
             }
             Inner::Udp(socket) => {
                 if body.is_empty() {
@@ -445,5 +458,56 @@ mod tests {
         }
         assert_eq!(got, vec![b"one".to_vec(), b"two".to_vec()]);
         handle.join().unwrap();
+    }
+
+    // ---- r26-fill ----
+
+    #[test]
+    fn tcp_send_fails_within_write_timeout_when_server_stops_reading() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        // 모의 서버: 연결을 받기만 하고 읽지 않는다(수신 창 0).
+        let server = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let _ = done_rx.recv_timeout(Duration::from_secs(10));
+            drop(s);
+        });
+        let mut transport = Transport::from_tcp(TcpStream::connect(addr).unwrap());
+        // 보내기는 다른 스레드에서 한다. 제한 시간이 없어 영원히 막혀도 테스트가 멈추지 않고 실패하게 한다.
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let body = vec![0x45u8; 60_000];
+            let started = Instant::now();
+            let mut last_ok = Instant::now();
+            let err = loop {
+                match transport.send(&body) {
+                    Ok(()) => last_ok = Instant::now(),
+                    Err(e) => break e,
+                }
+                if started.elapsed() > Duration::from_secs(10) {
+                    let _ = result_tx.send(Err("보내기가 끝없이 성공한다".to_string()));
+                    return;
+                }
+            };
+            let blocked = last_ok.elapsed();
+            // 프레이밍이 깨졌으므로 다음 보내기도 바로 실패해야 한다(읽기 시간 초과처럼 다시 쓰지 않는다).
+            let again = Instant::now();
+            let next_failed = transport.send(b"x").is_err();
+            let _ = result_tx.send(Ok((err, blocked, next_failed, again.elapsed())));
+        });
+        let (err, blocked, next_failed, next_took) = result_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("막힌 TCP 쓰기가 제한 시간 안에 끝나야 한다")
+            .unwrap();
+        assert!(
+            blocked < TCP_WRITE_TIMEOUT + Duration::from_secs(2),
+            "막힌 쓰기는 제한 시간 안에 실패한다: {blocked:?} ({err})"
+        );
+        assert!(err.contains("TCP 쓰기 시간 초과"), "{err}");
+        assert!(next_failed, "쓰기 시간 초과 뒤 보내기는 계속 실패한다");
+        assert!(next_took < Duration::from_millis(200), "{next_took:?}");
+        let _ = done_tx.send(());
+        server.join().unwrap();
     }
 }
