@@ -447,10 +447,11 @@ egui 창 안에 WebView2(wry 자식 웹뷰)를 넣고, 앱 내부 로컬 HTTP �
 
 - [x] 사용자 기록 확인: 유휴 뒤 조용히 죽은 출구 2곳(연속 실패 7·8회 뒤 제외), `os error 997`로 출구 1곳 잃음, SOFT_RESET 0건
 - [x] 계약: `ExitView.rtt_ms`·`busy_streams`, `Exit.rtt_ms`·`busy_streams()` 자리, Windows 997을 읽기 시간 초과로(테스트 1개), `cargo test` 918 통과
-- [ ] r26-dial: 헤지 다이얼·오류 분류·최소 예산·fallback 점수·같은 사이트 동시 첫 연결
-- [ ] r26-busy: 바쁜 연결 수·DNS 재전송
-- [ ] r26-probe: 출구 탐침·rtt_ms·탐침 무응답 제외·실패 한계 확인
-- [ ] r26-fill: 비동기 교체·남는 서버 되돌림·큐 다시 만들기·내리기 분리·TCP 쓰기 제한
-- [ ] r26-route: 점수(rtt·busy)·CDN 점수·vpn_bench 라우터 모드와 연결 꼬리 측정
-- [ ] 병합·`cargo test`·경고 0
-- [ ] 실측: vpn_bench 꼬리·처리량 전후, 격리 앱에서 VPN 사이트 열기
+- [x] r26-dial(구현 Opus, 검토·수정 MiniMax ceb634b): 헤지 다이얼·오류 분류·최소 예산·fallback 점수·같은 사이트 동시 첫 연결
+- [x] r26-busy(cbc4a8e): 바쁜 연결 수·DNS 재전송
+- [x] r26-probe(검토 지적 반영 MiniMax ec627b8): 출구 탐침·rtt_ms·탐침 무응답 제외·실패 한계 확인
+- [x] r26-fill(검토·수정 MiniMax a1e8f29): 비동기 교체·남는 서버 되돌림·큐 다시 만들기·내리기 분리·TCP 쓰기 제한
+- [x] r26-route(MiniMax 마무리 b4e2ef8): 점수(rtt·busy)·CDN 점수·vpn_bench 라우터 모드와 연결 꼬리 측정
+- [x] 병합(3fc0fca, pool.rs 필드·테스트 블록 충돌은 양쪽 유지, 비동기 fill에 맞춰 다른 브랜치 테스트를 `fill_wait`로): `cargo test` 951 통과·경고 0, 전체 4회·VPN 12회 반복 통과. 병합 직후 첫 전체 실행 1회가 10분 넘게 멈춰 강제 종료(재현 안 됨, 원인 미확인)
+- [x] 실측: vpn_bench 꼬리(실패 0, p99 93~122 ms)·처리량(출구 3 동시 6 10.18 → 10.74) 전후, 표는 docs/vpn-mode-plan.md
+- [ ] 격리 앱에서 VPN 사이트 열기

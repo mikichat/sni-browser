@@ -285,3 +285,7 @@
 - SOFT_RESET 재협상은 사용자 기록 1.1 MB에 0건이라 미룬다.
 - 997(ERROR_IO_PENDING): MSDN상 SO_RCVTIMEO 시간 초과 뒤 소켓 상태는 정의되지 않는다고 되어 있지만, 실제로는 읽을 데이터가 아직 없다는 뜻으로 돌아온 것이라 시간 초과로 보고 다음 읽기를 계속한다. 이 값 때문에 출구가 진짜로 죽었다면 ping-restart와 새 탐침이 잡는다.
 - `ExitView`에 필드를 더하는 방식으로 계약을 바꿨다. `open_streams`는 UI·기존 의미 그대로 두고, 라우터 부하 계산만 `busy_streams`로 옮긴다.
+- 사용자 요청으로 실행 중이던 워크플로를 멈추고 남은 검토·수정을 MiniMax(`minimax-code`) Orca 워커 4개로 넘겼다. 기존 워크트리에서 이어 하므로 `--worktree path:<경로>`를 썼고, 이때 `--name`은 새 워크트리 전용 옵션이라 빼야 한다.
+- 병합 순서 route → busy → dial → probe → fill. fill이 `fill()`을 비동기(워커 핸들 반환)로 바꿔, 다른 브랜치가 더한 테스트의 `core.fill(0)`을 `fill_wait`로 바꿨다.
+- probe 워커가 거절한 지적(health_check가 `failure_reason` 대신 `removal_reason(now)`을 씀)은 의도다. dial 실패만으로는 빼지 않고 탐침으로 확인하는 규칙이 그 함수에 있다.
+- 처리량 측정은 출구가 모두 건강할 때라 헤지 효과가 드러나지 않는다. 멈춘 출구를 실서버로 만드는 도구는 없어서(끊기 훅은 cfg(test)) 이번에는 만들지 않았다.

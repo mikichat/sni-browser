@@ -60,7 +60,7 @@ Windows용 Rust 데스크톱 브라우저다. 본문은 WebView2 자식 웹뷰(w
 - `examples/webview_demo.rs`: 웹뷰 래퍼를 단독으로 띄우는 데모다.
 - `examples/dpi_probe.rs`: 분할 전략을 바꿔 가며 차단 여부를 보는 실험 도구다. 제품 코드가 아니다.
 - `examples/ovpn_probe.rs`: VPN Gate OpenVPN 서버에 차례로 접속해 터널 IP와 PUSH_REPLY를 보고, 터널 안으로 DNS 질의(1.1.1.1:53, example.com A)를 보내 응답을 확인한다. 사용법은 `ovpn_probe <list.csv 경로> [개수]`다. `list.csv`와 같은 폴더의 `ranking.csv`에서 `protocol=tcp`, `success=3`인 행을 순위대로 고른다.
-- `examples/vpn_bench.rs`: 출구 1개 풀과 3개 풀을 차례로 띄워 동시 6개 평문 다운로드 시간과 `www.google.com:443` 연결 시간을 잰다. 사용법은 `vpn_bench <list.csv 경로>`다. 목록은 파일에서 읽고, 연결은 출구에 번갈아 보내는 측정용 라우터로 나눈다.
+- `examples/vpn_bench.rs`: VPN 출구 풀 측정 도구다. 기본은 출구 1개·3개 풀의 시작 시간과 동시 6개 평문 다운로드, `--grid`는 출구 수 × 동시 연결 격자 처리량, `--country <약자>`는 나라 출구, `--tail <N>`은 일반 사이트 N번 dial의 연결 시간 꼬리(p50/p90/p99, 제한 `--dial-timeout` 기본 10초)를 잰다. `--router rr|site`로 측정용 라운드로빈과 제품 `SiteRouter`를 고른다. 사용법은 파일 머리 주석에 있다. 목록은 파일에서 읽는다.
 - `src/bookmarks.rs`: 북마크 저장과 불러오기다(`%APPDATA%\SNI Browser\` 아래, 경로는 함수 인자로 받는다).
 - `src/history.rs`: 방문 기록 저장과 조회다.
 - `src/omnibox.rs`: 주소창 입력을 주소와 검색어로 나누고 방문 기록에서 자동완성 후보를 낸다. 검색 엔진은 `settings.json`의 `search_engine`(`google`·`duckduckgo`·`bing`·`naver`, 기본 `google`)이다.
@@ -71,8 +71,8 @@ Windows용 Rust 데스크톱 브라우저다. 본문은 WebView2 자식 웹뷰(w
 - `src/strategy.rs`: 호스트별 우회 전략 기억(`strategy.json`)과 실패 시 다음 전략 선택을 맡는다.
 - `src/vpn_api.rs`: VPN 모드 모듈 사이의 계약이다. `VpnStream`(출구를 지나는 연결 하나), `ExitId`, `ExitView`(라우터가 보는 출구 상태), `RouteDecision`(`Single`·`Race`·`NoExit`), `Router`(출구 선택 정책), `ExitStatus`·`VpnStatus`(UI 표시용), `VpnDialer`(프록시가 여는 입구)를 정의한다. 프록시·출구 풀·라우터·UI는 이 타입만 보고 서로를 모른 채 만들어진다. 계약을 바꾸면 이 타입을 쓰는 `proxy.rs`, `vpn/pool.rs`, `vpn/router.rs`, `main.rs`를 함께 확인한다.
 - `src/vpn/mod.rs`: VPN 모드 하위 모듈(`pool`, `router`, `stream`, `tunnel`)을 선언한다.
-- `src/vpn/router.rs`: `SiteRouter`(`Router` 구현)다. 등록 도메인별로 출구를 고정하고, 고정이 없는 사이트는 점수가 좋은 상위 `race_width`(기본 2, 최대 3)곳에 경쟁시킨다. `CDN_HOSTS`에 든 호스트는 고정하지 않고 열린 연결이 가장 적은 출구로 보낸다. 네트워크를 쓰지 않는 순수 로직이다.
-- `src/vpn/pool.rs`: `ExitPool`(`VpnDialer` 구현)이다. 목록 받기(`acquire_servers`, 캐시 우선), TCP 후보 측정과 순위(`vpngate::probe_all`·`rank`), 출구 채우기와 15초마다 상태 점검, `dial`(라우터 결정에 따라 `Single`·`Race` 연결, 실패하면 다른 출구 한 번 더)과 출구 안 DNS 질의(이름 풀이 캐시 60초)를 맡는다. 상태는 `status()`가 `VpnStatus`로 돌려준다.
+- `src/vpn/router.rs`: `SiteRouter`(`Router` 구현)다. 등록 도메인별로 출구를 고정하고, 고정이 없는 사이트는 점수가 좋은 상위 `race_width`(기본 2, 최대 3)곳에 경쟁시킨다. 점수는 출구 품질(`rtt_ms`, 없으면 `latency_ms`, 모르면 중앙값)에 `busy_streams` × 30ms를 더한 값이다. `CDN_HOSTS`에 든 호스트는 고정하지 않고 점수가 가장 좋은 출구로 보낸다. 네트워크를 쓰지 않는 순수 로직이다.
+- `src/vpn/pool.rs`: `ExitPool`(`VpnDialer` 구현)이다. 목록 받기(`acquire_servers`, 캐시 우선), TCP 후보 측정과 순위(`vpngate::probe_all`·`rank`), 출구 채우기(뒤에서 비동기, 남는 서버는 큐 앞으로, 후보가 바닥나면 큐 재구성)와 5초마다 상태 점검(출구별 15초 DNS 탐침, 2회 무응답이면 제외, dial 실패 3회는 탐침으로 확인), `dial`(라우터 결정에 따른 헤지 다이얼: 늦거나 실패하면 다른 출구를 겹쳐 띄움, 같은 사이트 첫 경쟁 묶기)과 출구 안 DNS 질의(1초 뒤 한 번 재질의, 이름 풀이 캐시 60초)를 맡는다. 상태는 `status()`가 `VpnStatus`로 돌려준다.
 - `src/vpn/tunnel.rs`: OpenVPN 세션(`ovpn::session::Session`)을 `netstack::PacketTunnel`로 감싼다. 세션 실패 사유는 공유 칸에 처음 것만 남기고, 풀이 출구를 뺄 때 그 사유를 쓴다.
 - `src/vpn/stream.rs`: `NetTcpStream`을 `VpnStream` 계약으로 노출하는 구현과 테스트다.
 - `src/vpngate.rs`: VPN Gate 목록 받기 인터페이스(`fetch_list`, 시스템 curl 경로 `http_get_system_curl`), CSV 해석(`parse_list`)과 OpenVPN 설정 해석(`parse_ovpn_config`), 캐시(`vpngate.csv`, `CACHE_MAX_AGE` 1시간), TCP 병렬 측정(`probe_all`, 최대 32 스레드)과 순위(`rank`), 국가 필터(`filter_country`)를 맡는다. 실제 목록 받기는 프록시 경로가 실패한 뒤 시스템 curl이 맡는다(`main.rs`의 `make_vpn_dialer`).
