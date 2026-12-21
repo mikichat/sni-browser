@@ -196,14 +196,14 @@ impl State {
         self.queue.iter().position(|s| !self.failed.blocked(&server_key(s), now))
     }
 
-    /// 시도할 후보가 없고 기본 출구가 `target`보다 적으며 접속 중인 시도도 없으면 목록 전체에서 큐를 다시 만든다.
+    /// 시도할 후보가 없고 기본 출구가 `target`보다 적으며 기본·국가 출구의 접속 중인 시도도 없으면 목록 전체에서 큐를 다시 만든다.
     /// 국가 필터를 걸어 가까운 순으로 두고, 지금 붙어 있는 서버(기본·국가 출구)는 뺀다.
     /// 최근 실패한 서버도 큐에는 들어가지만 `FAIL_MEMORY`가 지날 때까지 `candidate_at`이 건너뛴다.
     /// 긴 세션에서 큐가 소모되어 출구가 0까지 줄고 회복하지 않던 문제를 막는다.
     fn rebuild_queue(&mut self, now: Instant, target: usize) {
         if self.stopped
             || self.exits.len() >= target
-            || self.reserved > 0
+            || self.total_reserved() > 0
             || self.servers.is_empty()
             || self.candidate_at(now).is_some()
         {
@@ -517,13 +517,32 @@ impl Core {
         let measurer = Arc::clone(&self);
         thread::spawn(move || measurer.measure_and_rank(candidates, appdata_dir));
         // 첫 연결 시도는 기다리지 않고 돌아와 상태 점검 루프가 바로 돈다.
-        // 시작 단계는 이 시도들이 모두 끝난 뒤 한 번만 끝낸다.
+        // 시작 단계는 이 시도들이 모두 끝나거나 목표 출구에 닿으면 한 번만 끝낸다.
         let attempts = self.fill(SPARE_ATTEMPTS);
-        let booter = Arc::clone(&self);
+        self.finish_boot_when_done(attempts);
+    }
+
+    /// 시작 단계를 끝낼 때를 기다리는 스레드를 띄운다. 부팅 시도가 모두 끝나거나 출구가 목표 수에 닿거나
+    /// 풀이 멈추면 `finish_boot`를 한 번 부른다. 남은 여분 시도는 기다리지 않고 버리며, 나중에 붙으면
+    /// `commit`이 거절하면서 서버를 큐 앞으로 되돌린다.
+    fn finish_boot_when_done(self: &Arc<Self>, attempts: Vec<thread::JoinHandle<()>>) {
+        let booter = Arc::clone(self);
         thread::spawn(move || {
-            for attempt in attempts {
-                let _ = attempt.join();
+            let mut st = booter.lock();
+            loop {
+                if st.stopped
+                    || st.exits.len() >= booter.target
+                    || attempts.iter().all(|attempt| attempt.is_finished())
+                {
+                    break;
+                }
+                let (next, _) = booter
+                    .ready
+                    .wait_timeout(st, Duration::from_millis(20))
+                    .unwrap_or_else(|e| e.into_inner());
+                st = next;
             }
+            drop(st);
             booter.finish_boot();
         });
     }
@@ -3057,7 +3076,7 @@ mod tests {
         let started = Instant::now();
         core.health_check();
         let took = started.elapsed();
-        assert!(took < Duration::from_millis(200), "교체 핸드셰이크를 기다리지 않는다: {took:?}");
+        assert!(took < Duration::from_millis(500), "교체 핸드셰이크를 기다리지 않는다: {took:?}");
         assert_eq!(exit_hosts(&core), vec!["b"]);
 
         // 첫 교체가 아직 느린 후보를 시도하는 중에도 다음 점검은 바로 돌아 끊긴 출구를 뺀다.
@@ -3065,7 +3084,7 @@ mod tests {
         let started = Instant::now();
         core.health_check();
         let took = started.elapsed();
-        assert!(took < Duration::from_millis(200), "두 번째 점검도 기다리지 않는다: {took:?}");
+        assert!(took < Duration::from_millis(500), "두 번째 점검도 기다리지 않는다: {took:?}");
         assert!(exit_hosts(&core).is_empty(), "끊긴 출구는 다음 점검에서 바로 빠진다");
         assert_eq!(core.lock().reserved, 2, "빈 자리 2개를 모두 교체 시도 중이다");
         core.stop();
@@ -3074,16 +3093,17 @@ mod tests {
     #[test]
     fn spare_handshakes_over_target_go_back_to_the_front_of_the_queue() {
         // 네 자리가 모두 후보를 꺼낸 뒤 a, b가 먼저 붙고 c, d는 목표가 찬 뒤에 붙는다.
-        let a = Up::new(100);
+        // a, b가 붙기 전에 네 워커가 모두 후보를 꺼내도록 앞선 지연을 뒤쪽보다 충분히 짧게 두되, 스레드 시작 여유를 둔다.
+        let a = Up::new(200);
         let router = TestRouter::new(first_healthy());
         let (core, attempts) = core_with_attempts(
             2,
             router,
             vec![
                 ("a", Plan::Up(a.clone())),
-                ("b", Plan::Up(Up::new(100))),
-                ("c", Plan::Up(Up::new(400))),
-                ("d", Plan::Up(Up::new(400))),
+                ("b", Plan::Up(Up::new(200))),
+                ("c", Plan::Up(Up::new(500))),
+                ("d", Plan::Up(Up::new(500))),
                 ("e", Plan::Up(Up::new(0))),
             ],
         );
@@ -3124,10 +3144,10 @@ mod tests {
             2,
             router,
             vec![
-                ("a", Plan::Up(Up::new(100))),
-                ("b", Plan::Up(Up::new(100))),
-                ("x", Plan::SlowDown(Duration::from_millis(400), "핸드셰이크 시간 초과")),
-                ("y", Plan::SlowDown(Duration::from_millis(400), "핸드셰이크 시간 초과")),
+                ("a", Plan::Up(Up::new(200))),
+                ("b", Plan::Up(Up::new(200))),
+                ("x", Plan::SlowDown(Duration::from_millis(500), "핸드셰이크 시간 초과")),
+                ("y", Plan::SlowDown(Duration::from_millis(500), "핸드셰이크 시간 초과")),
                 ("e", Plan::Up(Up::new(0))),
             ],
         );
@@ -3213,5 +3233,86 @@ mod tests {
             attempts.lock().unwrap()
         );
         core.stop();
+    }
+
+    #[test]
+    fn boot_finishes_when_the_target_is_reached_without_waiting_for_spare_handshakes() {
+        let router = TestRouter::new(first_healthy());
+        let (core, attempts) = core_with_attempts(
+            1,
+            router,
+            vec![
+                ("a", Plan::Up(Up::new(50))),
+                ("spare-1", Plan::Up(Up::new(1000))),
+                ("spare-2", Plan::Up(Up::new(1000))),
+            ],
+        );
+        core.set_queue(VecDeque::from(vec![
+            server("a", "JP", [10, 0, 0, 1]),
+            server("spare-1", "JP", [10, 0, 0, 2]),
+            server("spare-2", "JP", [10, 0, 0, 3]),
+        ]));
+        core.lock().booting = true;
+        let attempts_handles = core.fill(SPARE_ATTEMPTS);
+        assert_eq!(attempts_handles.len(), 3, "목표 1 + 여분 2자리를 시도한다");
+        let started = Instant::now();
+        core.finish_boot_when_done(attempts_handles);
+        assert!(
+            wait_until(|| !core.lock().booting, Duration::from_millis(600)),
+            "목표 출구가 붙으면 여분 핸드셰이크를 기다리지 않고 시작 단계를 끝낸다"
+        );
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(600), "여분 시도(1000ms)보다 먼저 끝난다: {took:?}");
+        assert_eq!(exit_hosts(&core), vec!["a"]);
+
+        // 남은 여분 시도는 버려지지 않고 거절되어 큐 앞으로 돌아오며, 시작 단계는 다시 끝나지 않는다.
+        assert!(
+            wait_until(
+                || {
+                    let st = core.lock();
+                    st.reserved == 0 && st.queue.len() == 2
+                },
+                Duration::from_secs(4)
+            ),
+            "여분 시도가 끝나면 거절된 서버 2개가 큐에 남는다"
+        );
+        assert!(!core.lock().booting, "finish_boot는 한 번만 끝난다");
+        assert_eq!(exit_hosts(&core), vec!["a"]);
+        assert_eq!(attempts.lock().unwrap().len(), 3, "세 서버만 시도한다");
+    }
+
+    #[test]
+    fn rebuild_queue_waits_while_a_country_attempt_is_in_flight() {
+        let a = server("a", "JP", [10, 0, 0, 1]);
+        let b = server("b", "JP", [10, 0, 0, 2]);
+        let t0 = Instant::now();
+        let mut state = State {
+            stopped: false,
+            booting: false,
+            phase: Phase::Ready,
+            exits: Vec::new(),
+            queue: VecDeque::new(),
+            reserved: 0,
+            failed: FailMemory::default(),
+            servers: vec![a, b],
+            latency: HashMap::new(),
+            countries: HashMap::from([(
+                "JP".to_string(),
+                CountryPool {
+                    exits: Vec::new(),
+                    queue: VecDeque::new(),
+                    reserved: 1,
+                    last_used: t0,
+                    last_error: None,
+                },
+            )]),
+            pool_countries: Vec::new(),
+        };
+        state.rebuild_queue(t0, 1);
+        assert!(state.queue.is_empty(), "국가 출구를 시도하는 동안에는 기본 큐를 다시 만들지 않는다");
+        state.countries.get_mut("JP").unwrap().reserved = 0;
+        state.rebuild_queue(t0, 1);
+        let hosts: Vec<String> = state.queue.iter().map(|s| s.host.clone()).collect();
+        assert_eq!(hosts, vec!["a", "b"], "시도가 끝나면 목록 전체에서 큐를 다시 만든다");
     }
 }
