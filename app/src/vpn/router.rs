@@ -312,8 +312,8 @@ mod tests {
     }
 
     #[test]
-    fn score_penalizes_open_streams_against_latency() {
-        // 지연 10ms에 연결 5개(점수 160)보다 지연 100ms에 빈 출구(점수 100)가 앞선다.
+    fn score_penalizes_busy_streams_against_latency() {
+        // 지연 10ms에 바쁜 연결 5개(점수 160)보다 지연 100ms에 빈 출구(점수 100)가 앞선다.
         let router = SiteRouter::with_race_width(1);
         let exits = [exit(1, Some(10.0), 5), exit(2, Some(100.0), 0)];
 
