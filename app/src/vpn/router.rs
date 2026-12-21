@@ -1,5 +1,6 @@
 // VPN 출구 선택 정책을 맡는다. 사이트 고정, 새 사이트 경쟁, CDN 호스트 연결 단위 분산이다.
-//! 네트워크를 쓰지 않는 순수 로직이다. 출구의 건강 상태와 열린 연결 수는 풀이 `ExitView`로 넘기고, 이 모듈은 사이트 고정 맵과 출구별 지연 이동 평균만 메모리에 둔다.
+//! 네트워크를 쓰지 않는 순수 로직이다. 출구의 건강 상태, 왕복 시간, 바쁜 연결 수는 풀이 `ExitView`로 넘기고, 이 모듈은 사이트 고정 맵과 출구별 지연 이동 평균만 메모리에 둔다.
+//! 새 사이트 경쟁과 CDN 호스트는 같은 점수(출구 품질 + 바쁜 연결 수 × `LOAD_PENALTY_MS`)로 출구를 고른다.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
@@ -14,7 +15,8 @@ const FAIL_LIMIT: u32 = 2;
 /// 새 사이트 경쟁 폭의 기본값과 상한.
 const DEFAULT_RACE_WIDTH: usize = 2;
 const MAX_RACE_WIDTH: usize = 3;
-/// 열린 연결 하나가 점수에 더하는 지연(ms). 같은 지연이면 연결이 적은 출구가 앞선다.
+/// 바쁜 연결 하나가 점수에 더하는 지연(ms). 같은 품질이면 바쁜 연결이 적은 출구가 앞서고,
+/// 가까운 출구는 '품질 차이 ÷ 30ms'개보다 바쁜 연결이 더 많아져야 먼 출구에 자리를 내준다.
 const LOAD_PENALTY_MS: f64 = 30.0;
 /// 지연 이동 평균에서 새 측정값이 차지하는 비율.
 const LATENCY_ALPHA: f64 = 0.3;
@@ -88,17 +90,11 @@ impl Router for SiteRouter {
             return RouteDecision::NoExit("사용할 수 있는 VPN 출구가 없습니다".to_string());
         }
         let host = normalize(host);
-        let mid = median_latency(&healthy);
+        let mid = median_quality(&healthy);
 
         if is_cdn(&host) {
-            let mut ranked = healthy;
-            ranked.sort_by(|a, b| {
-                a.open_streams
-                    .cmp(&b.open_streams)
-                    .then_with(|| latency_or(a, mid).total_cmp(&latency_or(b, mid)))
-                    .then(a.id.cmp(&b.id))
-            });
-            return RouteDecision::Single(ranked[0].id);
+            // CDN은 고정 없이 연결마다 점수가 가장 낮은 출구 하나로 보낸다.
+            return RouteDecision::Single(ranked(healthy, mid)[0].id);
         }
 
         let site = registrable_domain(&host);
@@ -120,13 +116,7 @@ impl Router for SiteRouter {
         drop(st);
 
         // 고정이 없거나 고정 출구가 건강하지 않으면 새 사이트처럼 상위 출구에 경쟁시킨다.
-        let mut ranked = healthy;
-        ranked.sort_by(|a, b| {
-            score(a, mid)
-                .total_cmp(&score(b, mid))
-                .then(a.id.cmp(&b.id))
-        });
-        let ids: Vec<ExitId> = ranked.iter().take(self.race_width).map(|e| e.id).collect();
+        let ids: Vec<ExitId> = ranked(healthy, mid).iter().take(self.race_width).map(|e| e.id).collect();
         if ids.len() == 1 {
             RouteDecision::Single(ids[0])
         } else {
@@ -202,9 +192,14 @@ fn is_cdn(host: &str) -> bool {
         .any(|cdn| host.strip_suffix(cdn).is_some_and(|rest| rest.is_empty() || rest.ends_with('.')))
 }
 
-/// 지연을 알 수 없는 출구는 건강한 출구들의 지연 중간값으로 본다. 알려진 지연이 없으면 0.
-fn median_latency(healthy: &[&ExitView]) -> f64 {
-    let mut known: Vec<f64> = healthy.iter().filter_map(|e| e.latency_ms).collect();
+/// 출구 품질(ms). 목적지 거리와 DNS 캐시가 섞이지 않은 출구 왕복 시간을 먼저 쓰고, 없으면 연결 수립 시간 이동 평균을 쓴다.
+fn quality(exit: &ExitView) -> Option<f64> {
+    exit.rtt_ms.or(exit.latency_ms)
+}
+
+/// 품질을 알 수 없는 출구는 건강한 출구들의 품질 중간값으로 본다. 알려진 품질이 없으면 0.
+fn median_quality(healthy: &[&ExitView]) -> f64 {
+    let mut known: Vec<f64> = healthy.iter().filter_map(|e| quality(e)).collect();
     if known.is_empty() {
         return 0.0;
     }
@@ -217,13 +212,20 @@ fn median_latency(healthy: &[&ExitView]) -> f64 {
     }
 }
 
-fn latency_or(exit: &ExitView, mid: f64) -> f64 {
-    exit.latency_ms.unwrap_or(mid)
+fn quality_or(exit: &ExitView, mid: f64) -> f64 {
+    quality(exit).unwrap_or(mid)
 }
 
-/// 새 사이트 경쟁의 점수. 낮을수록 좋다. 지연과 열린 연결 수 부담을 더한다.
+/// 새 사이트 경쟁과 CDN 호스트의 점수. 낮을수록 좋다. 출구 품질에 바쁜 연결 수 부담을 더한다.
+/// 유휴 keep-alive 연결은 바쁜 연결에 들지 않으므로 벌점을 받지 않는다.
 fn score(exit: &ExitView, mid: f64) -> f64 {
-    latency_or(exit, mid) + f64::from(exit.open_streams) * LOAD_PENALTY_MS
+    quality_or(exit, mid) + f64::from(exit.busy_streams) * LOAD_PENALTY_MS
+}
+
+/// 건강한 출구를 점수가 낮은 순으로, 점수가 같으면 id 순으로 늘어놓는다.
+fn ranked(mut healthy: Vec<&ExitView>, mid: f64) -> Vec<&ExitView> {
+    healthy.sort_by(|a, b| score(a, mid).total_cmp(&score(b, mid)).then(a.id.cmp(&b.id)));
+    healthy
 }
 
 /// 고정 맵이 가득 찼으면 가장 오래 안 쓴 항목 하나를 지운다.
@@ -359,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn cdn_hosts_spread_to_fewest_open_streams_then_latency() {
+    fn cdn_hosts_go_to_the_lowest_scoring_exit() {
         let router = SiteRouter::new();
         let exits = [
             exit(1, Some(10.0), 3),
@@ -367,7 +369,8 @@ mod tests {
             exit(3, Some(50.0), 1),
         ];
 
-        // 열린 연결 1개가 가장 적고, 그 가운데 지연이 짧은 3번이 고른다.
+        // R26 전에는 열린 연결 수를 먼저 비교했다. 이제는 race와 같은 점수(지연 + 바쁜 연결 × 30ms)를 쓴다.
+        // 점수는 1번 100, 2번 230, 3번 80이라 3번을 고른다.
         assert_eq!(router.route("rr1.googlevideo.com", &exits), RouteDecision::Single(3));
         assert_eq!(router.route("googlevideo.com", &exits), RouteDecision::Single(3));
     }
@@ -519,5 +522,55 @@ mod tests {
     fn router_is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<SiteRouter>();
+    }
+
+    // ---- r26-route ----
+
+    /// 왕복 시간, 연결 수립 지연, 열린 연결 수, 바쁜 연결 수를 따로 정한 출구.
+    fn view(id: ExitId, rtt_ms: Option<f64>, latency_ms: Option<f64>, open_streams: u32, busy_streams: u32) -> ExitView {
+        ExitView { rtt_ms, busy_streams, ..exit(id, latency_ms, open_streams) }
+    }
+
+    #[test]
+    fn cdn_prefers_near_exit_unless_much_busier() {
+        let router = SiteRouter::new();
+
+        // 가까운 출구 40ms + 바쁜 연결 2개(100)가 먼 빈 출구 250ms보다 낫다.
+        let exits = [exit(1, Some(40.0), 2), exit(2, Some(250.0), 0)];
+        assert_eq!(router.route("rr1.googlevideo.com", &exits), RouteDecision::Single(1));
+
+        // 바쁜 연결이 8개(280)가 되면 먼 출구로 넘긴다.
+        let exits = [exit(1, Some(40.0), 8), exit(2, Some(250.0), 0)];
+        assert_eq!(router.route("rr1.googlevideo.com", &exits), RouteDecision::Single(2));
+    }
+
+    #[test]
+    fn rtt_beats_destination_polluted_latency() {
+        // A는 출구 RTT 20ms지만 먼 목적지에 고정돼 연결 지연이 230ms로 올랐다. B는 RTT 120ms에 가까운 CDN만 써서 90ms다.
+        let exits = [view(1, Some(20.0), Some(230.0), 0, 0), view(2, Some(120.0), Some(90.0), 0, 0)];
+
+        assert_eq!(SiteRouter::with_race_width(1).route("a.example.org", &exits), RouteDecision::Single(1));
+        assert_eq!(SiteRouter::new().route("i.ytimg.com", &exits), RouteDecision::Single(1));
+    }
+
+    #[test]
+    fn missing_quality_sits_at_the_median_of_rtt_or_latency() {
+        // 품질은 1번 RTT 10, 3번 지연 100이고, 3번의 RTT가 없어 지연을 쓴다. 2번은 둘 다 없어 중간값 55다.
+        let exits = [
+            view(1, Some(10.0), Some(500.0), 0, 0),
+            view(2, None, None, 0, 0),
+            view(3, None, Some(100.0), 0, 0),
+        ];
+
+        assert_eq!(race_ids(SiteRouter::new().route("a.example.org", &exits)), vec![1, 2]);
+    }
+
+    #[test]
+    fn idle_open_streams_are_not_penalised() {
+        // 1번은 유휴 keep-alive 터널 8개가 열려 있지만 바쁜 연결은 없다. 열린 연결 수로는 벌점을 받지 않는다.
+        let exits = [view(1, Some(40.0), None, 8, 0), view(2, Some(120.0), None, 0, 0)];
+
+        assert_eq!(SiteRouter::with_race_width(1).route("a.example.org", &exits), RouteDecision::Single(1));
+        assert_eq!(SiteRouter::new().route("rr1.googlevideo.com", &exits), RouteDecision::Single(1));
     }
 }
