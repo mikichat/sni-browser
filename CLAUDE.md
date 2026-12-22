@@ -1,12 +1,12 @@
-# unicornhttps 프로젝트 지침 — Orca 멀티 병렬 에이전트 오케스트레이션 규칙
+프로젝트 지침 — Orca 멀티 병렬 에이전트 오케스트레이션 규칙
 
 ## 역할 고정 및 토큰 배분 (Claude Pro 30% : MCode 70%)
 
-- **지휘자(Coordinator)**: **Opus 5.5 (`claude-opus-5-5`)**. 이 워크스페이스에서 사용자와 대화하는 메인 세션이 지휘자다.
-- **작업자(Worker)**: **Haiku 5.5 (`claude-haiku-5-5`)**와 **MCode(`minimax-code`)**. 모든 실제 작업은 Orca 워커가 수행한다.
+- **지휘자(Coordinator)**: **Opus 5.6 (`claude-opus-5-5`)**. 이 워크스페이스에서 사용자와 대화하는 메인 세션이 지휘자다.
+- **작업자(Worker)**: **Haiku 5.6 (`claude-haiku-5-5`)**와 **MCode(`minimax-code`)**. 모든 실제 작업은 Orca 워커가 수행한다.
 - **토큰 배분 (30 : 70 비율)**:
   - **MCode (약 70%)**: 핵심 구현·리팩토링·멀티턴 코딩 워커를 전담한다. 워크스페이스에 열린 MCode 터미널이 있으면 `--terminal <핸들>`로 그 창에 큰 작업(통합·병합·빌드·리뷰 등)을 맡기고, 새 워커가 필요하면 `--agent minimax-code`로 시작한다. *(MCode 내에서는 5시간 제한이 없는 `MiniMax-M4`와 오프피크 50% 할인이 적용되는 `DeepSeek-Flash`를 주력으로 활용한다.)*
-  - **Claude Pro — Haiku 5.5 (약 30%)**: 지휘자(Opus 5.5)의 5시간 세션 한도를 침범하지 않는 선에서 빠른 코드베이스 탐색, 정밀 포맷팅, 소규모 보조 검증 워커를 맡는다.
+  - **Claude Pro — Haiku 5.6 (약 30%)**: 지휘자(Opus 5.6)의 5시간 세션 한도를 침범하지 않는 선에서 빠른 코드베이스 탐색, 정밀 포맷팅, 소규모 보조 검증 워커를 맡는다.
 
 ## 자동 병렬 오케스트레이션 (필수)
 
@@ -15,13 +15,13 @@
 1. 지휘자는 먼저 `orchestration` 스킬을 로드하고 `orca skills get orchestration` 가이드를 따른다.
 2. **작업 분해 (30:70 비중 및 Go 플랜 쿼터 최적화)**:
    - 작업을 **최소 3개, 최대 8개**의 독립 Task로 분해한다(소규모 작업은 중복 컨텍스트 소모를 막기 위해 3~4개로 유지하고, 대형 작업은 최대 8개까지 확장한다).
-   - 전체 워커 중 **약 70%(예: 4개 중 3개, 6개 중 4~5개)는 MCode**에, **나머지 약 30%(1~2개)는 Haiku 5.5**에 배정한다.
+   - 전체 워커 중 **약 70%(예: 4개 중 3개, 6개 중 4~5개)는 MCode**에, **나머지 약 30%(1~2개)는 Haiku 5.6**에 배정한다.
 3. 각 워커는 담당 에이전트에 맞춰 다음 옵션으로 시작한다.
    ```text
    # MCode 워커 (전체 작업의 약 70% 배정)
    orca orchestration worker-start --environment local --spec-file <task>.md --worktree new-child --name <이름> --agent minimax-code
 
-   # Haiku 5.5 워커 (전체 작업의 약 30% 배정, 읽기 전용 조사는 --worktree current)
+   # Haiku 5.6 워커 (전체 작업의 약 30% 배정, 읽기 전용 조사는 --worktree current)
    orca orchestration worker-start --environment local --spec-file <task>.md --worktree current --agent claude --model claude-haiku-5-5
    ```
 4. 모든 워커는 한 번의 셸 명령으로 동시에 시작한다(`orca skills get orchestration --reference references/parallel-start.md`의 형식 및 Windows 터미널 호환 구문 사용). 시작 후 턴을 종료하고 Orca가 깨워줄 때까지 폴링하지 않는다.
