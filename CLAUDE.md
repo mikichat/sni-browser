@@ -2,8 +2,8 @@
 
 ## 역할 고정 및 토큰 배분 (Claude Pro 30% : MCode 70%)
 
-- **지휘자(Coordinator)**: **Opus 5.6 (`claude-opus-5-5`)**. 이 워크스페이스에서 사용자와 대화하는 메인 세션이 지휘자다.
-- **작업자(Worker)**: **Haiku 5.6 (`claude-haiku-5-5`)**와 **MCode(`minimax-code`)**. 모든 실제 작업은 Orca 워커가 수행한다.
+- **지휘자(Coordinator)**: **Opus 5.6 (`claude-opus-5-6`)**. 이 워크스페이스에서 사용자와 대화하는 메인 세션이 지휘자다.
+- **작업자(Worker)**: **Haiku 5.6 (`claude-haiku-5-6`)**와 **MCode(`minimax-code`)**. 모든 실제 작업은 Orca 워커가 수행한다.
 - **토큰 배분 (30 : 70 비율)**:
   - **MCode (약 70%)**: 핵심 구현·리팩토링·멀티턴 코딩 워커를 전담한다. 워크스페이스에 열린 MCode 터미널이 있으면 `--terminal <핸들>`로 그 창에 큰 작업(통합·병합·빌드·리뷰 등)을 맡기고, 새 워커가 필요하면 `--agent minimax-code`로 시작한다. *(MCode 내에서는 5시간 제한이 없는 `MiniMax-M4`와 오프피크 50% 할인이 적용되는 `DeepSeek-Flash`를 주력으로 활용한다.)*
   - **Claude Pro — Haiku 5.6 (약 30%)**: 지휘자(Opus 5.6)의 5시간 세션 한도를 침범하지 않는 선에서 빠른 코드베이스 탐색, 정밀 포맷팅, 소규모 보조 검증 워커를 맡는다.
@@ -22,7 +22,7 @@
    orca orchestration worker-start --environment local --spec-file <task>.md --worktree new-child --name <이름> --agent minimax-code
 
    # Haiku 5.6 워커 (전체 작업의 약 30% 배정, 읽기 전용 조사는 --worktree current)
-   orca orchestration worker-start --environment local --spec-file <task>.md --worktree current --agent claude --model claude-haiku-5-5
+   orca orchestration worker-start --environment local --spec-file <task>.md --worktree current --agent claude --model claude-haiku-5-6
    ```
 4. 모든 워커는 한 번의 셸 명령으로 동시에 시작한다(`orca skills get orchestration --reference references/parallel-start.md`의 형식 및 Windows 터미널 호환 구문 사용). 시작 후 턴을 종료하고 Orca가 깨워줄 때까지 폴링하지 않는다.
 5. 코드를 수정하는 워커는 `--worktree new-child --name <이름>`으로 각자 브랜치에서 작업하고 커밋하며(푸시 금지), 지휘자가 병합해 푸시한다. 읽기 전용 워커는 `--worktree current`를 쓴다. 어느 경우든 각 Task 스펙에 **수정 가능한 파일 범위를 서로 겹치지 않게** 명시한다. 진행 상황은 `checklist.md`, 결정은 `context-notes.md`에 기록한다.
